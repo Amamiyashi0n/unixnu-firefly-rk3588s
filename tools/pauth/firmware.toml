@@ -1,0 +1,14 @@
+version = 1
+
+[boot]
+timeout = 3
+default = "pauth"
+
+[kits]
+autoload = false
+
+[[entry]]
+id = "pauth"
+title = "Firefly early EL1 PAuth test"
+type = "efi"
+path = "Payloads/PauthProbe.efi"

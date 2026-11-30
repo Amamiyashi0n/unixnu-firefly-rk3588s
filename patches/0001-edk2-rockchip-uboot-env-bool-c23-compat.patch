@@ -1,0 +1,12 @@
+--- a/edk2-rockchip/Silicon/Rockchip/Include/Library/uboot-env.h
++++ b/edk2-rockchip/Silicon/Rockchip/Include/Library/uboot-env.h
+@@ -21,7 +21,9 @@
+ 
+ #include <Uefi.h>
+ 
+-typedef BOOLEAN bool;
++#if !defined(__cplusplus) && (!defined(__STDC_VERSION__) || __STDC_VERSION__ < 202311L)
++typedef BOOLEAN bool;
++#endif
+ 
+ #define __set_bit(nr, addr)  (*(addr) |= (1 << (nr)))

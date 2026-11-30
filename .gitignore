@@ -1,0 +1,14 @@
+.env
+build/
+inputs/
+refs/
+inventory/
+*.img
+*.raw
+*.log
+*.o
+*.so
+*.a
+*.elf
+*.bin
+__pycache__/

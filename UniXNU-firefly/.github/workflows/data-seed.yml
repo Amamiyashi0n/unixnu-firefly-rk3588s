@@ -1,0 +1,38 @@
+# 生成首装 Data 种子（需 macOS 的 hdiutil/diskutil；Linux 主机无法本地完成）。
+# 用法：把 UniXNU 与本仓库推到 GitHub 后，Actions 里手动运行；产物 data.dbr
+# 下载后放回 Linux 主机，./unixnu build payload --data-ramdisk data.dbr 即可。
+name: data-seed
+on:
+  workflow_dispatch:
+    inputs:
+      gib:
+        description: 'Data volume size (GiB)'
+        default: '8'
+jobs:
+  seed:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          path: UniXNU-firefly
+      - uses: actions/checkout@v4
+        with:
+          repository: UniXNU/UniXNU
+          submodules: recursive
+          path: UniXNU
+      - name: Toolchain deps
+        run: brew install lzfse
+      - name: Generate seed
+        working-directory: UniXNU
+        env:
+          UNIXNU_TOOLCHAIN: skip   # 内核不在 runner 上重建
+        run: |
+          ./unixnu defconfig firefly_defconfig -D ../UniXNU-firefly
+          ./unixnu fetch
+          ./unixnu build kernel
+          ./unixnu build payload --init-data
+      - uses: actions/upload-artifact@v4
+        with:
+          name: data.dbr
+          path: UniXNU/out/firefly/ipados-17.7.11-21H461/firefly/runtime/data.dbr

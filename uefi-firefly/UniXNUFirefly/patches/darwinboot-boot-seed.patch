@@ -1,0 +1,159 @@
+--- a/DarwinBootPkg/Driver/DarwinBoot.c
++++ b/DarwinBootPkg/Driver/DarwinBoot.c
+@@ -43,6 +43,8 @@
+ VOID EFIAPI DarwinEnter (UINT64 Args, UINT64 Entry, UINT64 Memory, UINT64 Size, UINT64 VideoBase, UINT64 VideoBytes);
+ 
+ #define READ_SYSREG(Name)  ({ UINT64 Value_; __asm__ volatile ("mrs %0, " #Name : "=r" (Value_)); Value_; })
++
++#include "BootSeed.h"
+ 
+ STATIC UINT32 U32 (CONST VOID *P) { return ReadUnaligned32 ((CONST UINT32 *)P); }
+ STATIC UINT64 U64 (CONST VOID *P) { return ReadUnaligned64 ((CONST UINT64 *)P); }
+@@ -273,7 +275,7 @@
+ 
+ STATIC
+ BOOLEAN
+-AdtNode (CONST UINT8 *Data, UINTN Size, UINTN *Offset, UINTN Depth, UINTN ParentPath, UINTN *RamdiskOffset, UINTN *TrustCacheOffset, UINTN *AddonOffset, UINTN *PolicyOffset, UINT64 *WindowSize, BOOLEAN *KeepPacked)
++AdtNode (CONST UINT8 *Data, UINTN Size, UINTN *Offset, UINTN Depth, UINTN ParentPath, UINTN *RamdiskOffset, UINTN *TrustCacheOffset, UINTN *AddonOffset, UINTN *PolicyOffset, UINT64 *WindowSize, BOOLEAN *KeepPacked, UINTN *SeedOffset, UINT32 *SeedLength)
+ {
+   UINT32 Properties;
+   UINT32 Children;
+@@ -285,6 +287,8 @@
+   UINTN  AddonCandidate;
+   UINTN  PolicyCandidate;
+   UINTN  MemoryCandidate;
++  UINTN  SeedCandidate;
++  UINT32 SeedCandidateLength;
+   CONST UINT8 *Name;
+   UINTN  NameLength;
+ 
+@@ -295,6 +299,8 @@
+   AddonCandidate = MAX_UINTN;
+   PolicyCandidate = MAX_UINTN;
+   MemoryCandidate = MAX_UINTN;
++  SeedCandidate = MAX_UINTN;
++  SeedCandidateLength = 0;
+   if ((Depth > 64) || (Size - *Offset < 8)) { return FALSE; }
+   Properties = U32 (Data + *Offset);
+   Children = U32 (Data + *Offset + 4);
+@@ -336,6 +342,11 @@
+       if ((MemoryCandidate != MAX_UINTN) || (Length != 8)) { return FALSE; }
+       MemoryCandidate = *Offset;
+     }
++    if (AsciiStrCmp ((CONST CHAR8 *)(Data + *Offset - 36), "random-seed") == 0) {
++      if (SeedCandidate != MAX_UINTN) { return FALSE; }
++      SeedCandidate = *Offset;
++      SeedCandidateLength = Length;
++    }
+     *Offset += Length;
+     if (ALIGN_VALUE (*Offset, 4) > Size) { return FALSE; }
+     *Offset = ALIGN_VALUE (*Offset, 4);
+@@ -365,9 +376,14 @@
+     *WindowSize = U64 (Data + MemoryCandidate);
+     if (!DarwinWindowSizeValid (*WindowSize)) { return FALSE; }
+   }
++  if ((Path == 1) && (SeedCandidate != MAX_UINTN)) {
++    if (*SeedOffset != MAX_UINTN) { return FALSE; }
++    *SeedOffset = SeedCandidate;
++    *SeedLength = SeedCandidateLength;
++  }
+   if (Children > (Size - *Offset) / 8) { return FALSE; }
+   for (Index = 0; Index < Children; Index++) {
+-    if (!AdtNode (Data, Size, Offset, Depth + 1, Path, RamdiskOffset, TrustCacheOffset, AddonOffset, PolicyOffset, WindowSize, KeepPacked)) { return FALSE; }
++    if (!AdtNode (Data, Size, Offset, Depth + 1, Path, RamdiskOffset, TrustCacheOffset, AddonOffset, PolicyOffset, WindowSize, KeepPacked, SeedOffset, SeedLength)) { return FALSE; }
+   }
+   return TRUE;
+ }
+@@ -571,6 +587,10 @@
+   VOID                            *Addon;
+   UINTN                           ImageSize;
+   UINTN                           TreeSize;
++  UINTN                           SeedOffset;
++  UINT32                          SeedLength;
++  BOOLEAN                         NeedsBootSeed;
++  UINT8                           *LiveSeed;
+   UINTN                           TrustCacheSize;
+   UINTN                           AddonSize;
+   CHAR16                          *TreePath;
+@@ -640,6 +660,7 @@
+   TreePath = NULL;
+   Map = NULL;
+   Address = 0;
++  LiveSeed = NULL;
+   Capacity = 0;
+   Status = gBS->HandleProtocol (Request->Volume, &gEfiSimpleFileSystemProtocolGuid, (VOID **)&Fs);
+   if (EFI_ERROR (Status)) { return Status; }
+@@ -657,13 +678,17 @@
+   Status = ReadFile (Root, TreePath, SIZE_16MB, &Tree, &TreeSize);
+   if (EFI_ERROR (Status)) { goto Fail; }
+   Offset = 0;
++  SeedOffset = MAX_UINTN;
++  SeedLength = 0;
+   RamdiskOffset = MAX_UINTN;
+   TrustCacheOffset = MAX_UINTN;
+   AddonOffset = MAX_UINTN;
+   PolicyOffset = MAX_UINTN;
+   WindowSize = 0;
+   KeepPacked = FALSE;
+-  if (!AdtNode (Tree, TreeSize, &Offset, 0, 3, &RamdiskOffset, &TrustCacheOffset, &AddonOffset, &PolicyOffset, &WindowSize, &KeepPacked) || (Offset != TreeSize)) { Status = EFI_COMPROMISED_DATA; goto Fail; }
++  if (!AdtNode (Tree, TreeSize, &Offset, 0, 3, &RamdiskOffset, &TrustCacheOffset, &AddonOffset, &PolicyOffset, &WindowSize, &KeepPacked, &SeedOffset, &SeedLength) || (Offset != TreeSize)) { Status = EFI_COMPROMISED_DATA; goto Fail; }
++  NeedsBootSeed = (SeedOffset != MAX_UINTN) && IsZeroBuffer ((UINT8 *)Tree + SeedOffset, SeedLength);
++  if (NeedsBootSeed && (SeedLength != DARWIN_BOOT_SEED_SIZE)) { Status = EFI_COMPROMISED_DATA; goto Fail; }
+   if (KeepPacked && (!RamdiskPacked || (RamdiskOffset == MAX_UINTN))) { Status = EFI_COMPROMISED_DATA; goto Fail; }
+   if (WindowSize == 0) { WindowSize = WINDOW_SIZE; }
+   if (Kernel.Base > MAX_UINT64 - WindowSize) { Status = EFI_LOAD_ERROR; goto Fail; }
+@@ -760,6 +785,11 @@
+   Args->DeviceTreeLength = (UINT32)TreeSize;
+   CopyMem (Args->CommandLine, CommandLine, sizeof (CommandLine));
+   CopyMem ((VOID *)(UINTN)TreeAddress, Tree, TreeSize);
++  if (NeedsBootSeed) {
++    LiveSeed = (UINT8 *)(UINTN)(TreeAddress + SeedOffset);
++    Status = FillBootSeed (LiveSeed);
++    if (EFI_ERROR (Status)) { goto Fail; }
++  }
+   if (Request->Ramdisk != NULL) {
+     if (KeepPacked) { CopyMem ((VOID *)(UINTN)RamdiskAddress, Request->Ramdisk, Request->RamdiskSize); }
+     else { CopyRamdisk ((VOID *)(UINTN)RamdiskAddress, Request->Ramdisk, Request->RamdiskSize, RamdiskPacked); }
+@@ -842,7 +872,10 @@
+   if (Policies != NULL) { FreePool (Policies); }
+   if (TreePath != NULL) { FreePool (TreePath); }
+   if (Map != NULL) { FreePool (Map); }
+-  if (Address != 0) { gBS->FreePages (Address, EFI_SIZE_TO_PAGES (WindowSize)); }
++  if (Address != 0) {
++    if (LiveSeed != NULL) { ZeroMem (LiveSeed, DARWIN_BOOT_SEED_SIZE); }
++    gBS->FreePages (Address, EFI_SIZE_TO_PAGES (WindowSize));
++  }
+   Print (L"DARWINBOOT: boot refused: %r; firmware retained\n", Status);
+   return Status;
+ }
+--- a/DarwinBootPkg/Driver/DarwinBoot.inf
++++ b/DarwinBootPkg/Driver/DarwinBoot.inf
+@@ -11,6 +11,7 @@
+   DarwinBoot.c
+   PackedRamdisk.h
+   BootArgs.h
++  BootSeed.h
+   BootVideo.h
+   DiagFont.h
+   Entry.S
+@@ -23,8 +24,11 @@
+   BaseLib
+   BaseMemoryLib
+   DebugLib
++  FdtLib
++  IoLib
+   MemoryAllocationLib
+   PrintLib
++  TimerLib
+   UefiBootServicesTableLib
+   UefiDriverEntryPoint
+   UefiLib
+@@ -34,6 +38,8 @@
+   gEfiSimpleFileSystemProtocolGuid ## CONSUMES
+   gEfiLoadedImageProtocolGuid ## CONSUMES
+   gEfiGraphicsOutputProtocolGuid ## CONSUMES
++  gEfiRngProtocolGuid ## CONSUMES
+ 
+ [Guids]
+   gEfiFileInfoGuid
++  gEfiRngAlgorithmRaw

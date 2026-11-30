@@ -1,0 +1,164 @@
+schema_version = 2
+
+[board]
+name = "firefly"
+soc = "RK3588"
+description = "Firefly ROC-RK3588S-PC V12"
+kit = "evb10"   # vendored evb10 scripts address kits/evb10 in the build tree
+soc_source = "rk3588"
+# Historical, board-verified iPadOS bootstrap. The project target is macOS Sequoia 15.8.3;
+# no macOS 15 profile or matching image inputs are selected yet. See README.md and porting.toml.
+os_profile = "ipados-17.7.11-21H461"
+
+# The raw image `unixnu build userdata` writes for the configured `userdata` eMMC range below
+# (LBA 21864448 to 122159039, 512 bytes each): a manifest, the OS image and the SystemOS cryptex image of the IPSW. Rk3588Emmc
+# publishes each window as a read-only block device; XNU selects the root volume by
+# [payload.adt] root_match_volume_uuid. Nothing here is flashed by the build.
+[userdata]
+first_lba = 21864448
+last_lba = 122159039
+lba_bytes = 512
+windows = [
+  { name = "OS", component = "OS" },
+  { name = "SystemOS", component = "Cryptex1,SystemOS" },
+]
+
+[kernel]
+defconfig = "firefly_defconfig"
+config_fragments = ["arch:configs/common.config", "soc:configs/rk3588.config", "os:configs/ipados.config"]
+patch_series = ["arch:patches/xnu/series", "soc:patches/xnu/series", "os:patches/xnu/series", "device:patches/xnu/series"]
+# Archive builders of the kernel step, in order. `component:<ID>` entries build a catalog driver; the others
+# are scripts of the build tree (this repository's scripts/ and the SoC's).
+archives = [
+  "build-libpthread-kernel.py",
+  "build-corecrypto-14.py",
+  "build-corecrypto-14.py --namespace",
+  "component:ArmDTPlatform",
+  # ArmCpu has no patch channel: the SoC's script applies its RK3588 fixes to the checkout first.
+  "apply-armcpu-patches.py",
+  "component:ArmCpu",
+  "component:AppleKeyStoreState",
+  # IOAESAccelerator, which the original AppleImage4 waits for while it starts on /defaults.
+  "component:SoftwareAES",
+  "build-software-aes-bindings.py",
+  # The eMMC host subclasses the original IOBlockStorageDevice (vendored from UniXNU-evb10).
+  "build-evb10-drivers.py Rk3588Emmc",
+  "bind-emmc-storage.py",
+  # The userland-mounts patch references mali_gpu_addon/mali_test_file, so the Mali driver
+  # archive is linked even by the console kernel; it stays inert without mali=8.
+  "build-mali-firmware.py",
+  "build-evb10-drivers.py Mali",
+]
+
+[payload]
+volume = "FIREFLYESP"
+# 96 MiB fits the 238 MiB ext4 /boot partition and matches the U-Boot manual boot
+# script's initrd declaration. A 500 MiB experiment once exceeded /boot; do not
+# raise this without updating that script and re-measuring /boot free space.
+size_mib = 96
+loader = "firmware"
+title = "UniXNU Firefly ROC-RK3588S-PC"
+dram_size = "0x100000000"
+panic_screen = false
+# The profile's list ends with a different second digest: the second one here covers the SystemOS cryptex of the
+# owner image. The first is the profile's own.
+# Pinned to the members the live 21H461 IPSW serves today (revision -038, fetched 2026-11-08);
+# Apple bumped the member revisions since UniXNU-evb10 recorded 7416ca4f... for its -03x copy.
+trust_cache_sha256 = ["7416ca4f8377146626bb284e2133c76bee6cb4e3ee0af5d648b186235a7323a7"]
+# Boot arguments. Groups:
+#   console    -v verbose; serial=3 UART only; vc_mirror=1 also draw the console on the frame buffer;
+#              debug=0x10014e lifts the serial-output lock and restarts after a panic instead of parking in KDP;
+#              -enable_kprintf_spam makes this DEVELOPMENT kernel print early kprintf lines.
+#   storage    emmc=4 publishes the OS and SystemOS windows of `userdata`; emmc-root-trust, emmc-systemos-union,
+#              emmc-data-mount, emmc-data-size (MiB) and emmc-data-persist=1 keep the Data volume on the card.
+#   cpu        sheng-smp=1 starts the secondary cores (ArmCpu); armcpu-self-ipi=1 and armcpu-mmio-sgi=0 select the IPI
+#              path; wdt-kick keeps the firmware watchdog fed; rk3588-dvfs=6 runs the frequency governors of UniXNU-rk3588-common
+#              (rates and voltages of the three CPU clusters and the DSU, an over-temperature limit, and the GPU's clock and voltage;
+#              rk3588-dvfs=0 leaves them where the firmware and the Mali driver set them: 2.4 GHz for the Cortex-A76 cores, 1.8 GHz for the
+#              Cortex-A55 cores, 750 MHz for the GPU; rk3588-gpu=0 leaves only the GPU alone).
+#   display    offline-* and sheng-* arguments are the ones of UniXNU's GOP-backed legacy display; evb10-fb-w/-h give the
+#              kernel's own frame buffer (1072x1904 of the 1080x1920 panel), evb10-vop=2 selects the VOP2 scanout.
+#   input      evb10-touch*, evb10-hid*, sheng-touch-hid.
+#   gpu        mali=8 starts the Mali-G610 firmware and registers the service; mali-metal=1 registers the accelerator for
+#              Metal discovery; evb10-gpu-addon=1 makes the payload tool carry the Metal plug-in.
+#   frame rate evb10-vop-direct=1 scans out the render server's buffer without a copy and evb10-vop-fence=1 waits for its GPU job before the flip;
+#              mali-pll=1 mali-div=1 runs the GPU at 750 MHz (the 0.75 V rail of the firmware's default build; 1 GHz is mali-pll=3 mali-div=0
+#              mali-npll=1000 on a firmware built with GPU_RAIL_UV=850000, docs/reproduce.md); mali-ycbcr-filter=device uses the device's own linear
+#              filter for converted YCbCr textures; mali-aflush=1 flushes a command buffer's surfaces beside its replay; cpumask=31 runs the four
+#              Cortex-A76 cores (logical 0..3, the device tree lists them first) and the boot core; mali-epri=50 raises the encoding thread of the
+#              render server to priority 50 and sched-slowcpus=240 keeps the interactive threads off the Cortex-A55 cores while a fast core is free.
+#   audio      evb10-audio=4 starts the audio service (an IOService that audiomxd opens; its thread feeds the ES8388 over I2S0);
+#              evb10-audio-hal=1 makes the payload carry the audio server plug-in and the kernel mount it over /System/Library/Audio/Plug-Ins/HAL
+#              (needs evb10-gpu-addon=1: the plug-in travels in the same addon). Tuning, not in the list: evb10-audio-out, -vol, -linger, -selftest.
+#   debugging  not in the list below, add them with EXTRA_KERNEL_ARGS (the command line is limited to 1000 bytes): evb10-ps=N (process table every
+#              N seconds), evb10-bt=NAME (evb10-bt2..4; user stacks of the named processes at each table), mali-timeline=1, mali-profile=1,
+#              evb10-touch-demo=SECS (scripted swipes), evb10-touch-khz=400 (touch bus clock).
+kernel_args = [
+  "-v",
+  "serial=3",
+  "debug=0x10014e",
+  "-enable_kprintf_spam",
+  "emmc=4",
+  "offline-apfs-load=1",
+  "emmc-root-trust=1",
+  "emmc-systemos-union=1",
+  "emmc-data-mount=1",
+  "emmc-data-size=2048",
+  "emmc-data-persist=1",
+  "sheng-smp=1",
+  "armcpu-self-ipi=1",
+  "armcpu-mmio-sgi=0",
+  "cpumask=31",
+  "wdt-kick=1800",
+]
+
+[payload.adt]
+chip_id = "0x1"
+unique_chip_id = "required"
+# The memory the kernel owns: DarwinBoot takes this many contiguous bytes from the UEFI memory map. 2 GiB fits the
+# firmware's low bank; 3 GiB was refused ("Out of Resources"). Every page sits below 4 GiB, where the eMMC
+# controller's 32-bit DMA addresses reach.
+owned_memory_size = "0x80000000"
+# The Data seed is a raw APFS container, so the ADT carries the RAMDisk placeholder, not the packed one.
+packed_data_ramdisk = false
+# The 24H241 System volume inside the flashed SHNGROOT OS window. The generator
+# writes this UUID to /chosen/root-matching for IOMedia root discovery.
+root_match_volume_uuid = "057CA5B1-909A-4BF5-9603-87651CF38BB7"
+
+[device_tree]
+source = "device:dts/firefly.dts"
+include_dirs = ["soc:dts"]
+
+[components]
+include = ["ArmDTPlatform", "ArmCpu", "SoftwareAES", "GopFramebuffer", "AppleKeyStoreState", "XnuPrelink", "DarwinBoot"]
+
+[adt]
+
+[adt.defaults]
+
+# sleep-disabled: suspend and resume are not implemented. vmm-present backs sysctl kern.hv_vmm_present, which
+# makes watchdogd (no hardware watchdog it could drive) exit cleanly; without it watchdogd traps, launchd restarts
+# it and the kernel panics when the third instance dies. kern.maxvnodes comes from the OS profile.
+[adt.defaults.u32]
+sleep-disabled = 1
+vmm-present = 1
+
+[adt.product]
+
+[adt.product.string]
+model = "firefly,roc-rk3588s-pc"
+
+[adt.product.u32]
+thin-bezel = 1
+
+[adt.buttons]
+
+[adt.buttons.string]
+compatible = "buttons"
+device_type = "buttons"
+
+[adt.buttons.strings]
+button-names = ["hold", "voldown", "volup"]
+
+[adt.buttons.u32]
+home-button-type = 2

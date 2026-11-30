@@ -1,0 +1,127 @@
+--- a/DarwinBootPkg/Driver/DarwinBoot.c
++++ b/DarwinBootPkg/Driver/DarwinBoot.c
+@@ -35,6 +35,7 @@
+   UINT64   Base;
+   UINT64   End;
+   UINT64   Entry;
++  UINT64   Alignment;
+ } KERNEL;
+ 
+ STATIC EFI_HANDLE  mImage;
+@@ -111,7 +112,7 @@
+ 
+ STATIC
+ EFI_STATUS
+-ParseKernelHeader (CONST UINT8 *Data, UINTN Size, UINTN Header, KERNEL *Kernel)
++ParseKernelHeader (CONST UINT8 *Data, UINTN Size, UINTN Header, UINT64 FilesetEntry, KERNEL *Kernel)
+ {
+   UINTN    Offset;
+   UINTN    End;
+@@ -134,6 +135,8 @@
+   }
+   if (U32 (Data + Header + 20) > Size - Header - 32) { return EFI_LOAD_ERROR; }
+   ZeroMem (Kernel, sizeof (*Kernel));
++  Kernel->Alignment = U32 (Data + Header + 12) == 12 &&
++                      (U32 (Data + Header + 8) & 0x00ffffff) == 2 ? SIZE_32MB : BLOCK_SIZE;
+   Count = U32 (Data + Header + 16);
+   End = Header + 32 + U32 (Data + Header + 20);
+   Offset = Header + 32;
+@@ -160,7 +163,10 @@
+     } else if (Command == 5) {
+       if (HasEntry || (Length != 288) || (U32 (Data + Offset + 8) != 6) ||
+           (U32 (Data + Offset + 12) != 68)) { return EFI_LOAD_ERROR; }
+-      Kernel->Entry = U64 (Data + Offset + 272);
++      if (U64 (Data + Offset + 272) & 3) { return EFI_LOAD_ERROR; }
++      // The member thread state retains its pre-collection link address.
++      // Validate the actual fileset entry against this member's executable segment.
++      Kernel->Entry = Header == 0 ? U64 (Data + Offset + 272) : FilesetEntry;
+       HasEntry = TRUE;
+     }
+     Offset += Length;
+@@ -205,7 +211,7 @@
+   SEGMENT    *Child;
+   SEGMENT    *Parent;
+ 
+-  Status = ParseKernelHeader (Data, Size, 0, Kernel);
++  Status = ParseKernelHeader (Data, Size, 0, 0, Kernel);
+   if (EFI_ERROR (Status) || (U32 (Data + 12) != 12)) { return Status; }
+   Offset = 32;
+   End = 32 + U32 (Data + 20);
+@@ -235,11 +241,11 @@
+       if ((Index - Name == sizeof ("com.apple.kernel") - 1) &&
+           (CompareMem (Data + Offset + Name, "com.apple.kernel", sizeof ("com.apple.kernel")) == 0)) {
+         if (Found || (U32 (Data + Header + 12) != 2) ||
+-            (U32 (Data + Header + 8) != U32 (Data + 8)) ||
++            ((U32 (Data + Header + 8) & 0x00ffffff) != (U32 (Data + 8) & 0x00ffffff)) ||
+             ((U32 (Data + Header + 24) & 0x80000000) == 0)) { return EFI_LOAD_ERROR; }
+         Found = TRUE;
+-        Status = ParseKernelHeader (Data, Size, Header, &Member);
+-        if (EFI_ERROR (Status) || (Member.Entry != Kernel->Entry)) { return EFI_LOAD_ERROR; }
++        Status = ParseKernelHeader (Data, Size, Header, Kernel->Entry, &Member);
++        if (EFI_ERROR (Status)) { return EFI_LOAD_ERROR; }
+         for (Index = 0; Index < Member.Count; Index++) {
+           Child = &Member.Segments[Index];
+           Covered = FALSE;
+@@ -523,7 +529,9 @@
+                   Descriptor->PhysicalStart + EFI_PAGES_TO_SIZE (Descriptor->NumberOfPages));
+     RunBytes = End - Descriptor->PhysicalStart;
+     if (RunBytes > BestBytes) { BestBytes = RunBytes; BestStart = Descriptor->PhysicalStart; }
+-    Candidate = ALIGN_VALUE (Descriptor->PhysicalStart, BLOCK_SIZE) + (Kernel->Base & (BLOCK_SIZE - 1));
++    // Match the kernel virtual address's offset within a bootstrap block.
++    Candidate = Descriptor->PhysicalStart +
++                ((Kernel->Base - Descriptor->PhysicalStart) & (Kernel->Alignment - 1));
+     if ((Candidate < Descriptor->PhysicalStart) || (End < Candidate) || (End - Candidate < WindowSize)) { continue; }
+     Status = gBS->AllocatePages (AllocateAddress, EfiLoaderCode, EFI_SIZE_TO_PAGES (WindowSize), &Candidate);
+     if (!EFI_ERROR (Status)) { *Address = Candidate; break; }
+--- a/Test/test-kernel-parser.py
++++ b/Test/test-kernel-parser.py
+@@ -26,6 +26,8 @@
+ #define MAX_UINT64 UINT64_MAX
+ #define WINDOW_SIZE 0x10000000ULL
+ #define SIZE_2MB 0x200000ULL
++#define SIZE_32MB 0x2000000ULL
++#define BLOCK_SIZE SIZE_2MB
+ #define EFI_PAGE_MASK 4095
+ #define MAX_SEGMENTS 64
+ #define MIN(a,b) ((a)<(b)?(a):(b))
+@@ -62,6 +64,40 @@
+         struct.pack_into(fmt, bad, offset, value)
+         assert check(bad) == status, (offset, value)
+     assert check(blob[:31]) == 3
++
++    # Stock macOS filesets encode CPU capabilities on the kernel member and
++    # retain the member's original entry address in its saved thread state.
++    member_offset = 0x1000
++    member_base = base + member_offset
++    collection = bytearray(0x2000)
++    parent_segment = struct.pack('<II16sQQQQiiII', 0x19, 72, b'__TEXT', base,
++                                 len(collection), 0, len(collection), 5, 5, 0, 0)
++    member_command = struct.pack('<IIQQII24s', 0x80000035, 56, member_base, member_offset,
++                                 32, 0, b'com.apple.kernel')
++    member_segment = struct.pack('<II16sQQQQiiII', 0x19, 72, b'__TEXT', member_base,
++                                 4096, member_offset, 4096, 5, 5, 0, 0)
++    parent_thread = bytearray(thread)
++    struct.pack_into('<Q', parent_thread, 272, member_base + 1024)
++    member_thread = bytearray(thread)
++    struct.pack_into('<Q', member_thread, 272, 0xfffffc000e2dc6d0)
++    parent = parent_segment + parent_thread + member_command
++    child = member_segment + member_thread
++    struct.pack_into('<8I', collection, 0, 0xfeedfacf, 0x100000c, 2, 12, 3, len(parent), 0, 0)
++    struct.pack_into('<8I', collection, member_offset, 0xfeedfacf, 0x100000c, 0xc0000002,
++                     2, 2, len(child), 0x80000000, 0)
++    collection[32:32 + len(parent)] = parent
++    collection[member_offset + 32:member_offset + 32 + len(child)] = child
++    assert check(collection) == 0
++
++    for offset, fmt, value in (
++        (member_offset + 8, '<I', 0xc0000000),
++        (32 + len(parent_segment) + 272, '<Q', base + 1024),
++        (member_offset + 32 + len(member_segment) + 272, '<Q', 0xfffffc000e2dc6d1),
++    ):
++        bad = bytearray(collection)
++        struct.pack_into(fmt, bad, offset, value)
++        assert check(bad) == 1, (offset, value)
++
+     for filename in sys.argv[1:]:
+         assert check(Path(filename).read_bytes()) == 0, filename
+         print('PASS: actual kernel', filename)
