@@ -67,6 +67,11 @@
   - Persisted 31 non-essential background daemon disables (`symptomsd`, `symptomsd-diag`, `locationd`, `mobileassetd`, `softwareupdated`, `modelcatalogd`, `coreduetd`, `biomed`, `triald`, `ospredictiond`, `backupd`, `cameracaptured`, `UVCAssistant`, `analyticsd`, `cloudd`, `mds*`, etc.) into Data volume `/private/var/db/com.apple.xpc.launchd/disabled.plist` (34 total entries, verified persisted across cold reboot).
   - Hardware-verified on Probe 162 (`inventory/sequoia-probe-162-sip-pruned-daemons-20261201.log`): `ALL_PRUNED_CLEAN` (0 of 31 pruned daemons running), `WindowServer` first frame accelerated to `T+372.2s` (~36–51s faster than Probes 160–161), 1-min load dropped to `4.54` at 16m uptime, `mali-fence` sync `1325–1459 us` (`timeouts=0`), 240+ VOP2 zero-copy flips, and physical USB mouse `HIDIdleTime` continuously reset (`0.77s`).
 
+- **Strict Single-Layer `validateSwap()` Eliminating Cursor-Plane `verify_swap` Spam (2026-12-01, Probe 163):**
+  - Restored strict single-layer validation in `NativeLegacyDisplay::validateSwap()` (`primaryIdx == 0 && !surfaces[1..3] && native_legacy_single_layer_state(...)`, with `firefly-allow-multi=1` opt-in override), preventing SkyLight/`WindowServer` from entering the unsupported hardware cursor plane mode (`upd=0x2`, `s0=0, s1=128x128`) that previously spammed 68,000+ `AppleCLCD: verify_swap failed` lines.
+  - Re-patched all 17 `blraa`/`braa` call-site PAC diversifiers (`DIRECT_ZTV` +0 / `VPTR` +16) in `NativeLegacyDisplay.late.o` and rebuilt 64-kext prelink (`unresolved: 0`).
+  - Hardware-verified on Probe 163 (`inventory/sequoia-probe-163-strict-single-layer-20261201.log`): `AppleUserHIDEventDriver` ready at `T+325.9s`, `WindowServer` first frame at `T+375.4s`, `verify_swap failed` permanently frozen after initial probe (`91` total vs `68,350+` in Probe 162, 0 growth thereafter), `mali-fence` sync `3429–4207 us` (`timeouts=0`), `adb shell` responsive, `HIDIdleTime` continuously reset by physical USB mouse, and `ALL_PRUNED_CLEAN` persisted.
+
 ## Prioritized Next Steps
 
 1. **USB Host & HID (Keyboard/Mouse) Bring-up**
