@@ -56,6 +56,12 @@
   - Wired `FireflyDisplayProbe.cpp` (`native_adreno_fences_detail` / `native_adreno_fences`) to real Mali GPU fences with 250 ms timeout guard and `firefly-no-mali-fence=1` fallback boot-arg.
   - Hardware-verified on Probe 160 (`inventory/sequoia-probe-160-mali-fence-vop2-20261201.log`): 1h18m+ continuous uptime, zero panics, zero fence timeouts, real Mali sync latencies (`236–7364 us`), and 600+ zero-copy VOP2 flips (`remaps=3 zap_to=0`).
 
+- **Mali Fence Telemetry Isolation & Power Management Baseline (2026-12-01, Probe 161):**
+  - Fixed `FireflyDisplayProbe.cpp` so the 2-arg `native_adreno_fences()` telemetry query from `NativeLegacyDisplay::note()` is pure read-only and does not mutate the `gpuWrote()` Mali fence state machine, eliminating spurious multi-second fence wait readings.
+  - Persisted AC Power no-sleep settings (`Display Sleep Timer = 0`, `System Sleep Timer = 0`, `PowerNap = 0`) in `/Library/Preferences/com.apple.PowerManagement.plist`.
+  - Verified on Probe 161 (`inventory/sequoia-probe-161-mali-fence-clean-20261201.log`): 516 ms U-Boot load, 120+ zero-copy VOP2 flips (`remaps=3 zap_to=0`), zero panics, and clean `AppleUserHIDEventDriver` bring-up.
+  - Confirmed SIP (`enabled`) blocks runtime/plist overrides of system LaunchDaemons (`symptomsd`, `locationd`, `mds`, etc.) in `/private/var/db/com.apple.xpc.launchd/disabled.plist`; disabling them requires clearing SIP (`csr-active-config`) in the bootloader DT/NVRAM.
+
 ## Prioritized Next Steps
 
 1. **USB Host & HID (Keyboard/Mouse) Bring-up**
