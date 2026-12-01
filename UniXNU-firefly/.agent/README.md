@@ -20,3 +20,7 @@ Board integration repository for **Firefly ROC-RK3588S-PC V12** targeting **macO
 ## Type-C USB 2.0 ADB (2026-12-01, Probe 145)
 - `package/Rk3588UsbAdb/Rk3588Dwc3Adb.cpp` + `firefly-adbd.c` implement RK3588S DWC3 USB 2.0 HS Device mode (`0xfc000000`), `/dev/firefly_adb`, and native ARM64 `adbd`.
 - Verified on hardware (`../inventory/sequoia-probe-145-usb-adb-20261201.log`): `adb devices`, `adb shell` (`macOS 15.8.3 / Darwin 24.6.0`), and 256 KiB `adb push`/`pull` SHA-256 exact match.
+
+## GMAC1 Ethernet & HID Input (2026-12-01, Probes 147–149)
+- `package/Rk3588Gmac1/Rk3588Gmac1.cpp`: Native DWC EQoS 4.20a + RTL8211F-VD `en0` driver (`../inventory/sequoia-probe-147-gmac1-20261201.log`).
+- `package/Rk3588Hid/FireflyHid.cpp`: Native `IOHIDDevice` subclass + `/dev/firefly_hid` + OHCI0/1 USB Boot HID poller (`../inventory/sequoia-probe-149-hid-20261201.log`).

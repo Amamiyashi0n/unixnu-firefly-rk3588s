@@ -43,3 +43,9 @@ BootROM -> eMMC idblock (SPL v1.13 / BL31 v1.44 / OP-TEE v1.15 / DDR v1.15)
 ### Type-C USB 2.0 Device & Native ADB (`UniXNU-firefly/package/Rk3588UsbAdb/`)
 - **Kernel Driver (`Rk3588Dwc3Adb.cpp`):** Drives `usbdrd_dwc3_0` (`0xfc000000`) in USB 2.0 High-Speed Device mode (disables `GPIO1_PB1` 5V VBUS output, forces USB2-only via `USB_GRF + 0x01c = 0xffff0188`, sets Device B-Valid in `USB2PHY0_GRF`), exposes `VID 0x2207 / PID 0x0006` ADB interface (`0xFF/0x42/0x01`), and registers `/dev/firefly_adb` (`cdevsw_add` + `devfs_make_node`) with full `DCTL.CSFTRST` soft-reconnect on open.
 - **Userspace Daemon (`firefly-adbd.c`):** Native ARM64 macOS binary (`-target arm64-apple-macos15.0 -Wl,-adhoc_codesign`, cdhash registered in `cdhashes.json` / TrustCache) auto-written to `/private/etc/firefly-adbd` and launched by `/private/etc/rc.server`, providing `adb shell`, `adb push`, `adb pull`, and `adb reboot`.
+
+### Gigabit Ethernet (`UniXNU-firefly/package/Rk3588Gmac1/`)
+- **Kernel Driver (`Rk3588Gmac1.cpp`):** Drives RK3588S GMAC1 (`0xfe1c0000`, DWC EQoS 4.20a) with 32-slot TX/RX DMA rings (< 4 GiB contiguous DMA), polls Realtek RTL8211F-VD PHY (`0x001c:0xc878` @ addr 1), switches `PHP_GRF_CLK_CON1` (`0xfd5b0070`) for 10/100/1000M RGMII clocks, and attaches BSD `en0` via `ifnet_allocate_extended` + `bpf_attach`.
+
+### USB Host & HID Input (`UniXNU-firefly/package/Rk3588Hid/`)
+- **Kernel Driver (`FireflyHid.cpp`):** Subclasses `IOHIDDevice` (`com.apple.iokit.IOHIDFamily`, 334-slot vtable, `sizeof=0xd0`) via late-init + `hid-vtable-divs.json` PAC patching, exposes a 3-in-1 HID descriptor (Boot Keyboard + Relative Mouse + Absolute Pointer), registers `/dev/firefly_hid` for ADB/userspace injection, and polls RK3588S OHCI0/1 (`0xfc840000` / `0xfc8c0000`) for physical USB Boot HID devices.

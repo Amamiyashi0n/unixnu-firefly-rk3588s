@@ -1,0 +1,314 @@
+.text
+.p2align 2
+.globl __ZN11IOHIDDevice10handleOpenEP9IOServicejPv
+__ZN11IOHIDDevice10handleOpenEP9IOServicejPv:
+ bti c
+ b __ZN11IOHIDDevice10handleOpenEP9IOServicejPv.original
+.globl __ZN11IOHIDDevice10handleStopEP9IOService
+__ZN11IOHIDDevice10handleStopEP9IOService:
+ bti c
+ b __ZN11IOHIDDevice10handleStopEP9IOService.original
+.globl __ZN11IOHIDDevice11handleCloseEP9IOServicej
+__ZN11IOHIDDevice11handleCloseEP9IOServicej:
+ bti c
+ b __ZN11IOHIDDevice11handleCloseEP9IOServicej.original
+.globl __ZN11IOHIDDevice11handleStartEP9IOService
+__ZN11IOHIDDevice11handleStartEP9IOService:
+ bti c
+ b __ZN11IOHIDDevice11handleStartEP9IOService.original
+.globl __ZN11IOHIDDevice11setPropertyEPK8OSSymbolP8OSObject
+__ZN11IOHIDDevice11setPropertyEPK8OSSymbolP8OSObject:
+ bti c
+ b __ZN11IOHIDDevice11setPropertyEPK8OSSymbolP8OSObject.original
+.globl __ZN11IOHIDDevice12handleReportEP18IOMemoryDescriptor15IOHIDReportTypej
+__ZN11IOHIDDevice12handleReportEP18IOMemoryDescriptor15IOHIDReportTypej:
+ bti c
+ b __ZN11IOHIDDevice12handleReportEP18IOMemoryDescriptor15IOHIDReportTypej.original
+.globl __ZN11IOHIDDevice12updateReportEP19IOReportChannelListjPvS2_
+__ZN11IOHIDDevice12updateReportEP19IOReportChannelListjPvS2_:
+ bti c
+ b __ZN11IOHIDDevice12updateReportEP19IOReportChannelListjPvS2_.original
+.globl __ZN11IOHIDDevice13newUserClientEP4taskPvjP12OSDictionaryPP12IOUserClient
+__ZN11IOHIDDevice13newUserClientEP4taskPvjP12OSDictionaryPP12IOUserClient:
+ bti c
+ b __ZN11IOHIDDevice13newUserClientEP4taskPvjP12OSDictionaryPP12IOUserClient.original
+.globl __ZN11IOHIDDevice13willTerminateEP9IOServicej
+__ZN11IOHIDDevice13willTerminateEP9IOServicej:
+ bti c
+ b __ZN11IOHIDDevice13willTerminateEP9IOServicej.original
+.globl __ZN11IOHIDDevice15configureReportEP19IOReportChannelListjPvS2_
+__ZN11IOHIDDevice15configureReportEP19IOReportChannelListjPvS2_:
+ bti c
+ b __ZN11IOHIDDevice15configureReportEP19IOReportChannelListjPvS2_.original
+.globl __ZN11IOHIDDevice17publishPropertiesEP9IOService
+__ZN11IOHIDDevice17publishPropertiesEP9IOService:
+ bti c
+ b __ZN11IOHIDDevice17publishPropertiesEP9IOService.original
+.globl __ZN11IOHIDDevice18matchPropertyTableEP12OSDictionaryPi
+__ZN11IOHIDDevice18matchPropertyTableEP12OSDictionaryPi:
+ bti c
+ b __ZN11IOHIDDevice18matchPropertyTableEP12OSDictionaryPi.original
+.globl __ZN11IOHIDDevice4freeEv
+__ZN11IOHIDDevice4freeEv:
+ bti c
+ b __ZN11IOHIDDevice4freeEv.original
+.globl __ZN11IOHIDDevice4initEP12OSDictionary
+__ZN11IOHIDDevice4initEP12OSDictionary:
+ bti c
+ b __ZN11IOHIDDevice4initEP12OSDictionary.original
+.globl __ZN11IOHIDDevice4stopEP9IOService
+__ZN11IOHIDDevice4stopEP9IOService:
+ bti c
+ b __ZN11IOHIDDevice4stopEP9IOService.original
+.globl __ZN11IOHIDDevice5startEP9IOService
+__ZN11IOHIDDevice5startEP9IOService:
+ bti c
+ b __ZN11IOHIDDevice5startEP9IOService.original
+.globl __ZN11IOHIDDevice7messageEjP9IOServicePv
+__ZN11IOHIDDevice7messageEjP9IOServicePv:
+ bti c
+ b __ZN11IOHIDDevice7messageEjP9IOServicePv.original
+.globl __ZN11IOHIDDevice8DispatchE5IORPC
+__ZN11IOHIDDevice8DispatchE5IORPC:
+ bti c
+ b __ZN11IOHIDDevice8DispatchE5IORPC.original
+.globl __ZN11IOHIDDevice9opaque286Ev
+__ZN11IOHIDDevice9opaque286Ev:
+ bti c
+ b __ZN11IOHIDDevice9opaque286Ev.original
+.globl __ZN11IOHIDDevice9opaque287Ev
+__ZN11IOHIDDevice9opaque287Ev:
+ bti c
+ b __ZN11IOHIDDevice9opaque287Ev.original
+.globl __ZN11IOHIDDevice9opaque288Ev
+__ZN11IOHIDDevice9opaque288Ev:
+ bti c
+ b __ZN11IOHIDDevice9opaque288Ev.original
+.globl __ZN11IOHIDDevice9opaque289Ev
+__ZN11IOHIDDevice9opaque289Ev:
+ bti c
+ b __ZN11IOHIDDevice9opaque289Ev.original
+.globl __ZN11IOHIDDevice9opaque290Ev
+__ZN11IOHIDDevice9opaque290Ev:
+ bti c
+ b __ZN11IOHIDDevice9opaque290Ev.original
+.globl __ZN11IOHIDDevice9opaque291Ev
+__ZN11IOHIDDevice9opaque291Ev:
+ bti c
+ b __ZN11IOHIDDevice9opaque291Ev.original
+.globl __ZN11IOHIDDevice9opaque292Ev
+__ZN11IOHIDDevice9opaque292Ev:
+ bti c
+ b __ZN11IOHIDDevice9opaque292Ev.original
+.globl __ZN11IOHIDDevice9opaque293Ev
+__ZN11IOHIDDevice9opaque293Ev:
+ bti c
+ b __ZN11IOHIDDevice9opaque293Ev.original
+.globl __ZN11IOHIDDevice9opaque294Ev
+__ZN11IOHIDDevice9opaque294Ev:
+ bti c
+ b __ZN11IOHIDDevice9opaque294Ev.original
+.globl __ZN11IOHIDDevice9opaque295Ev
+__ZN11IOHIDDevice9opaque295Ev:
+ bti c
+ b __ZN11IOHIDDevice9opaque295Ev.original
+.globl __ZN11IOHIDDevice9opaque296Ev
+__ZN11IOHIDDevice9opaque296Ev:
+ bti c
+ b __ZN11IOHIDDevice9opaque296Ev.original
+.globl __ZN11IOHIDDevice9opaque297Ev
+__ZN11IOHIDDevice9opaque297Ev:
+ bti c
+ b __ZN11IOHIDDevice9opaque297Ev.original
+.globl __ZN11IOHIDDevice9opaque298Ev
+__ZN11IOHIDDevice9opaque298Ev:
+ bti c
+ b __ZN11IOHIDDevice9opaque298Ev.original
+.globl __ZN11IOHIDDevice9opaque299Ev
+__ZN11IOHIDDevice9opaque299Ev:
+ bti c
+ b __ZN11IOHIDDevice9opaque299Ev.original
+.globl __ZN11IOHIDDevice9opaque300Ev
+__ZN11IOHIDDevice9opaque300Ev:
+ bti c
+ b __ZN11IOHIDDevice9opaque300Ev.original
+.globl __ZN11IOHIDDevice9opaque301Ev
+__ZN11IOHIDDevice9opaque301Ev:
+ bti c
+ b __ZN11IOHIDDevice9opaque301Ev.original
+.globl __ZN11IOHIDDevice9opaque302Ev
+__ZN11IOHIDDevice9opaque302Ev:
+ bti c
+ b __ZN11IOHIDDevice9opaque302Ev.original
+.globl __ZN11IOHIDDevice9opaque303Ev
+__ZN11IOHIDDevice9opaque303Ev:
+ bti c
+ b __ZN11IOHIDDevice9opaque303Ev.original
+.globl __ZN11IOHIDDevice9opaque304Ev
+__ZN11IOHIDDevice9opaque304Ev:
+ bti c
+ b __ZN11IOHIDDevice9opaque304Ev.original
+.globl __ZN11IOHIDDevice9opaque305Ev
+__ZN11IOHIDDevice9opaque305Ev:
+ bti c
+ b __ZN11IOHIDDevice9opaque305Ev.original
+.globl __ZN11IOHIDDevice9opaque306Ev
+__ZN11IOHIDDevice9opaque306Ev:
+ bti c
+ b __ZN11IOHIDDevice9opaque306Ev.original
+.globl __ZN11IOHIDDevice9opaque307Ev
+__ZN11IOHIDDevice9opaque307Ev:
+ bti c
+ b __ZN11IOHIDDevice9opaque307Ev.original
+.globl __ZN11IOHIDDevice9opaque308Ev
+__ZN11IOHIDDevice9opaque308Ev:
+ bti c
+ b __ZN11IOHIDDevice9opaque308Ev.original
+.globl __ZN11IOHIDDevice9opaque309Ev
+__ZN11IOHIDDevice9opaque309Ev:
+ bti c
+ b __ZN11IOHIDDevice9opaque309Ev.original
+.globl __ZN11IOHIDDevice9opaque310Ev
+__ZN11IOHIDDevice9opaque310Ev:
+ bti c
+ b __ZN11IOHIDDevice9opaque310Ev.original
+.globl __ZN11IOHIDDevice9opaque311Ev
+__ZN11IOHIDDevice9opaque311Ev:
+ bti c
+ b __ZN11IOHIDDevice9opaque311Ev.original
+.globl __ZN11IOHIDDevice9opaque312Ev
+__ZN11IOHIDDevice9opaque312Ev:
+ bti c
+ b __ZN11IOHIDDevice9opaque312Ev.original
+.globl __ZN11IOHIDDevice9opaque313Ev
+__ZN11IOHIDDevice9opaque313Ev:
+ bti c
+ b __ZN11IOHIDDevice9opaque313Ev.original
+.globl __ZN11IOHIDDevice9opaque314Ev
+__ZN11IOHIDDevice9opaque314Ev:
+ bti c
+ b __ZN11IOHIDDevice9opaque314Ev.original
+.globl __ZN11IOHIDDevice9opaque315Ev
+__ZN11IOHIDDevice9opaque315Ev:
+ bti c
+ b __ZN11IOHIDDevice9opaque315Ev.original
+.globl __ZN11IOHIDDevice9opaque316Ev
+__ZN11IOHIDDevice9opaque316Ev:
+ bti c
+ b __ZN11IOHIDDevice9opaque316Ev.original
+.globl __ZN11IOHIDDevice9opaque317Ev
+__ZN11IOHIDDevice9opaque317Ev:
+ bti c
+ b __ZN11IOHIDDevice9opaque317Ev.original
+.globl __ZN11IOHIDDevice9opaque318Ev
+__ZN11IOHIDDevice9opaque318Ev:
+ bti c
+ b __ZN11IOHIDDevice9opaque318Ev.original
+.globl __ZN11IOHIDDevice9opaque319Ev
+__ZN11IOHIDDevice9opaque319Ev:
+ bti c
+ b __ZN11IOHIDDevice9opaque319Ev.original
+.globl __ZN11IOHIDDevice9opaque320Ev
+__ZN11IOHIDDevice9opaque320Ev:
+ bti c
+ b __ZN11IOHIDDevice9opaque320Ev.original
+.globl __ZN11IOHIDDevice9opaque321Ev
+__ZN11IOHIDDevice9opaque321Ev:
+ bti c
+ b __ZN11IOHIDDevice9opaque321Ev.original
+.globl __ZN11IOHIDDevice9opaque322Ev
+__ZN11IOHIDDevice9opaque322Ev:
+ bti c
+ b __ZN11IOHIDDevice9opaque322Ev.original
+.globl __ZN11IOHIDDevice9opaque323Ev
+__ZN11IOHIDDevice9opaque323Ev:
+ bti c
+ b __ZN11IOHIDDevice9opaque323Ev.original
+.globl __ZN11IOHIDDevice9opaque324Ev
+__ZN11IOHIDDevice9opaque324Ev:
+ bti c
+ b __ZN11IOHIDDevice9opaque324Ev.original
+.globl __ZN11IOHIDDevice9opaque325Ev
+__ZN11IOHIDDevice9opaque325Ev:
+ bti c
+ b __ZN11IOHIDDevice9opaque325Ev.original
+.globl __ZN11IOHIDDevice9opaque326Ev
+__ZN11IOHIDDevice9opaque326Ev:
+ bti c
+ b __ZN11IOHIDDevice9opaque326Ev.original
+.globl __ZN11IOHIDDevice9opaque327Ev
+__ZN11IOHIDDevice9opaque327Ev:
+ bti c
+ b __ZN11IOHIDDevice9opaque327Ev.original
+.globl __ZN11IOHIDDevice9opaque328Ev
+__ZN11IOHIDDevice9opaque328Ev:
+ bti c
+ b __ZN11IOHIDDevice9opaque328Ev.original
+.globl __ZN11IOHIDDevice9opaque329Ev
+__ZN11IOHIDDevice9opaque329Ev:
+ bti c
+ b __ZN11IOHIDDevice9opaque329Ev.original
+.globl __ZN11IOHIDDevice9opaque330Ev
+__ZN11IOHIDDevice9opaque330Ev:
+ bti c
+ b __ZN11IOHIDDevice9opaque330Ev.original
+.globl __ZN11IOHIDDevice9opaque331Ev
+__ZN11IOHIDDevice9opaque331Ev:
+ bti c
+ b __ZN11IOHIDDevice9opaque331Ev.original
+.globl __ZN11IOHIDDevice9opaque332Ev
+__ZN11IOHIDDevice9opaque332Ev:
+ bti c
+ b __ZN11IOHIDDevice9opaque332Ev.original
+.globl __ZN11IOHIDDevice9opaque333Ev
+__ZN11IOHIDDevice9opaque333Ev:
+ bti c
+ b __ZN11IOHIDDevice9opaque333Ev.original
+.globl __ZN11IOHIDDeviceC2EPK11OSMetaClass
+__ZN11IOHIDDeviceC2EPK11OSMetaClass:
+ bti c
+ b __ZN11IOHIDDeviceC2EPK11OSMetaClass.original
+.globl __ZN11IOHIDDeviceD2Ev
+__ZN11IOHIDDeviceD2Ev:
+ bti c
+ b __ZN11IOHIDDeviceD2Ev.original
+.globl __ZNK11IOHIDDevice12handleIsOpenEPK9IOService
+__ZNK11IOHIDDevice12handleIsOpenEPK9IOService:
+ bti c
+ b __ZNK11IOHIDDevice12handleIsOpenEPK9IOService.original
+.globl __ZNK11IOHIDDevice15newSerialNumberEv
+__ZNK11IOHIDDevice15newSerialNumberEv:
+ bti c
+ b __ZNK11IOHIDDevice15newSerialNumberEv.original
+.globl __ZNK11IOHIDDevice16newProductStringEv
+__ZNK11IOHIDDevice16newProductStringEv:
+ bti c
+ b __ZNK11IOHIDDevice16newProductStringEv.original
+.globl __ZNK11IOHIDDevice16newVersionNumberEv
+__ZNK11IOHIDDevice16newVersionNumberEv:
+ bti c
+ b __ZNK11IOHIDDevice16newVersionNumberEv.original
+.globl __ZNK11IOHIDDevice17newVendorIDNumberEv
+__ZNK11IOHIDDevice17newVendorIDNumberEv:
+ bti c
+ b __ZNK11IOHIDDevice17newVendorIDNumberEv.original
+.globl __ZNK11IOHIDDevice18newProductIDNumberEv
+__ZNK11IOHIDDevice18newProductIDNumberEv:
+ bti c
+ b __ZNK11IOHIDDevice18newProductIDNumberEv.original
+.globl __ZNK11IOHIDDevice18newTransportStringEv
+__ZNK11IOHIDDevice18newTransportStringEv:
+ bti c
+ b __ZNK11IOHIDDevice18newTransportStringEv.original
+.globl __ZNK11IOHIDDevice21newManufacturerStringEv
+__ZNK11IOHIDDevice21newManufacturerStringEv:
+ bti c
+ b __ZNK11IOHIDDevice21newManufacturerStringEv.original
+.globl __ZNK11IOHIDDevice21newPrimaryUsageNumberEv
+__ZNK11IOHIDDevice21newPrimaryUsageNumberEv:
+ bti c
+ b __ZNK11IOHIDDevice21newPrimaryUsageNumberEv.original
+.globl __ZNK11IOHIDDevice25newPrimaryUsagePageNumberEv
+__ZNK11IOHIDDevice25newPrimaryUsagePageNumberEv:
+ bti c
+ b __ZNK11IOHIDDevice25newPrimaryUsagePageNumberEv.original

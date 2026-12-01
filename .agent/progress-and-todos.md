@@ -17,6 +17,15 @@
   - Implemented `UniXNU-firefly/package/Rk3588UsbAdb/Rk3588Dwc3Adb.cpp` (DWC3 Device @ `0xfc000000`, `GPIO1_PB1` VBUS off, `USB2PHY0_GRF` / `USB_GRF` USB2-only HS 480 Mbps, `/dev/firefly_adb` BSD char device) and `firefly-adbd.c` (native ARM64 `shell:` / `sync:` / `reboot:`, TrustCache cdhash integrated, auto-deployed to `/private/etc/firefly-adbd`).
   - Hardware-verified on Probe 145 (`inventory/sequoia-probe-145-usb-adb-20261201.log`): `adb devices`, 5x consecutive `adb shell` (`Darwin 24.6.0` / `macOS 15.8.3`), and 256 KiB random binary `adb push`/`pull` SHA-256 exact match.
 
+- **ADB-Aware Watchdog Hold (2026-12-01, Probe 146):**
+  - Exported `firefly_usb_adb_is_alive()` (`userspaceOpen && configured && !sessionDisconnected` + `usbPollThread` heartbeat) and updated `NativeEmmc` `wdtKicker()` to hold WDT0 indefinitely while ADB is alive after the initial grace window.
+- **Native RK3588S GMAC1 Gigabit Ethernet (2026-12-01, Probe 147):**
+  - Implemented `UniXNU-firefly/package/Rk3588Gmac1/Rk3588Gmac1.cpp` (DWC EQoS 4.20a @ `0xfe1c0000`, 32-slot TX/RX DMA rings, Realtek RTL8211F-VD PHY `0x001c:0xc878` @ MDIO addr 1, `PHP_GRF` RGMII 10/100/1000M clock switching, BSD `ifnet`/`bpf` `en0`).
+  - Hardware-verified on Probe 147 (`inventory/sequoia-probe-147-gmac1-20261201.log`).
+- **Native `IOHIDDevice` + `/dev/firefly_hid` + OHCI0/1 USB HID (2026-12-01, Probes 148–149):**
+  - Implemented `UniXNU-firefly/package/Rk3588Hid/` (`FireflyHid.cpp` + `24H241` 334-slot `IOHIDDevice` ABI + `hid-vtable-divs.json`).
+  - Hardware-verified on Probe 149 (`inventory/sequoia-probe-149-hid-20261201.log`): `FireflyHid` + `IOHIDInterface` active in `ioreg`, OHCI0/1 (`rev=0x10`) initialized, and `/dev/firefly_hid` relative mouse, absolute pointer, and keyboard reports dispatched cleanly via `adb shell`.
+
 ## Prioritized Next Steps
 
 1. **USB Host & HID (Keyboard/Mouse) Bring-up**
