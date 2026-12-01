@@ -16,3 +16,8 @@ Synopsys DWC3 USB 2.0 High-Speed (480 Mbps) peripheral driver and zero-dependenc
 
 - Log: `inventory/sequoia-probe-145-usb-adb-20261201.log`
 - Verified `adb devices` (`522485aca1eb578e device`), 5 consecutive `adb shell` invocations (`exit=0`, `Darwin 24.6.0` / `macOS 15.8.3 24H241`), and 256 KiB random binary `adb push` + `adb pull` SHA-256 exact match.
+
+## Watchdog Hold (Probe 146)
+
+- `firefly_usb_adb_is_alive()` checks `userspaceOpen && configured && !sessionDisconnected` together with the `usbPollThread` heartbeat.
+- `NativeEmmc` `wdtKicker()` feeds unconditionally during the initial `wdt-kick` grace window (default 1800 s) and then holds the watchdog indefinitely as long as ADB remains alive; 3 consecutive dead checks (15 s) release the watchdog so the board still auto-recovers on hangs.

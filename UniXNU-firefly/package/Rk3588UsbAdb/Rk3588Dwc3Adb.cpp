@@ -236,6 +236,7 @@ struct Dwc3State {
 
   int      devMajor;
   bool     devRegistered;
+  volatile uint64_t pollHeartbeat;
 };
 
 static Dwc3State gUsb = {};
@@ -934,6 +935,7 @@ void usbPollThread(void *, wait_result_t) {
 
   uint32_t idleSpins = 0;
   while (true) {
+    ++gUsb.pollHeartbeat;
     // 1. Check reconnect request from open("/dev/firefly_adb")
     bool reconnect = false;
     bool needRearmRx = false;
@@ -1020,4 +1022,16 @@ extern "C" void firefly_usb_adb_register_dev(void) {
   gUsb.devMajor = major;
   gUsb.devRegistered = (node != nullptr);
   IOLog("FireflyUsb: registered /dev/firefly_adb (major=%d node=%p)\n", major, node);
+}
+
+extern "C" bool firefly_usb_adb_is_alive(void) {
+  if (!gUsbStarted || !gUsb.lock) return false;
+  static uint64_t lastBeat = 0;
+  uint64_t beat = gUsb.pollHeartbeat;
+  bool progressing = (beat != lastBeat);
+  lastBeat = beat;
+  IOLockLock(gUsb.lock);
+  bool alive = gUsb.userspaceOpen && gUsb.configured && !gUsb.sessionDisconnected;
+  IOLockUnlock(gUsb.lock);
+  return alive && progressing;
 }
