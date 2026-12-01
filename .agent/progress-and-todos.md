@@ -51,6 +51,11 @@
   - Hardened `Rk3588VopDirect.cpp`: rounded up 16 KiB page count in `pmap_set_cache_attributes` (`(bytes + PAGE_SIZE - 1) >> PAGE_SHIFT`).
   - Hardware-verified on Probe 159 (`inventory/sequoia-probe-159-usb-hid-12bit-mouse-20261201.log`): continuous zero-copy VOP2 flips, zero panics, `AppleUserHIDEventDriver` clean start, and `IOHIDSystem` `HIDIdleTime` continuously reset below ~1s by the physical USB mouse.
 
+- **Real Mali-G610 GPU Fence Sync for VOP2 Direct Scanout (2026-12-01, Probe 160):**
+  - Updated `FireflyMali.cpp` (`mali_fence_take` / `mali_fence_done`) to track `"WindowServer"` in addition to `"backboardd"`.
+  - Wired `FireflyDisplayProbe.cpp` (`native_adreno_fences_detail` / `native_adreno_fences`) to real Mali GPU fences with 250 ms timeout guard and `firefly-no-mali-fence=1` fallback boot-arg.
+  - Hardware-verified on Probe 160 (`inventory/sequoia-probe-160-mali-fence-vop2-20261201.log`): 1h18m+ continuous uptime, zero panics, zero fence timeouts, real Mali sync latencies (`236–7364 us`), and 600+ zero-copy VOP2 flips (`remaps=3 zap_to=0`).
+
 ## Prioritized Next Steps
 
 1. **USB Host & HID (Keyboard/Mouse) Bring-up**
