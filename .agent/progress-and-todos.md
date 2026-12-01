@@ -45,6 +45,12 @@
   - Fixed `NativeLegacyDisplay.late.o` call-site PAC patcher to distinguish direct `__ZTV25IOMobileFramebufferLegacy` super-calls (`+0` offset: `0x42b8` -> `0xdcfc`, `0x4b10` -> `0x0caa`) from `vptr` virtual calls (`+16` offset), eliminating the post-flip `completeCurrentSwap()` PAC panic (Probe 157).
   - Hardware-verified on Probe 157 (`inventory/sequoia-probe-157-vop2-direct-flip-20261201.log`): autonomous `extlinux.conf` boot (`524 ms` U-Boot load, 8 cores, Mali 750 MHz), continuous zero-copy VOP2 flips (`FireflyVop: flip #1/#2/#3 iova=0xf3000000 stride=7680 remaps=1 zap_to=0`), zero panics, physical USB Hub HID `1a81:101c` ready, and ADB online.
 
+- **Physical USB HID Mouse 12-bit Report Decoder + VOP2 IOMMU Tail Page Fix (2026-12-01, Probes 158–159):**
+  - Identified why physical USB mouse `1a81:101c` (Holtek) failed to move the cursor or prevent idle display sleep (`powerstate 0`): despite returning success to `SET_PROTOCOL(0)`, it transmits 7-byte 12-bit packed Report Protocol packets (`[id=0x01, btns, x_lo, (y_lo<<4)|x_hi, y_hi, wheel, pan]`).
+  - Fixed `FireflyHid.cpp`: removed conflicting Report ID 3 (Absolute Pointer) from `kHidReportDescriptor` (clean 2-in-1 Keyboard + Relative Mouse), upgraded `ohciIntIn` to full endpoint MPS with actual transfer length & CC error handling, and added a 7-byte 12-bit packed mouse decoder.
+  - Hardened `Rk3588VopDirect.cpp`: rounded up 16 KiB page count in `pmap_set_cache_attributes` (`(bytes + PAGE_SIZE - 1) >> PAGE_SHIFT`).
+  - Hardware-verified on Probe 159 (`inventory/sequoia-probe-159-usb-hid-12bit-mouse-20261201.log`): continuous zero-copy VOP2 flips, zero panics, `AppleUserHIDEventDriver` clean start, and `IOHIDSystem` `HIDIdleTime` continuously reset below ~1s by the physical USB mouse.
+
 ## Prioritized Next Steps
 
 1. **USB Host & HID (Keyboard/Mouse) Bring-up**
