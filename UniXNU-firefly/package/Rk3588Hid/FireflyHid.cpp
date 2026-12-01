@@ -3,8 +3,9 @@
 // FireflyHid: Native macOS Sequoia 15.8.3 IOHIDDevice subclass for Firefly ROC-RK3588S-PC
 //   1. Exposes 3-in-1 HID descriptor (Boot Keyboard + Relative Mouse + Absolute Pointer)
 //   2. Registers /dev/firefly_hid BSD char device for direct userspace/ADB HID injection
-//   3. Polls RK3588S OHCI0 (0xfc840000) & OHCI1 (0xfc8c0000) USB Host ports for physical
-//      USB Boot Keyboard / Mouse devices and forwards reports into IOHIDFamily.
+//   3. Polls RK3588S OHCI0 (0xfc840000) & OHCI1 (0xfc8c0000) USB Host ports — including
+//      downstream ports behind USB Hubs (e.g. onboard Terminus 4-port Hub 1a40:0101 on OHCI1)
+//      and composite USB Boot Keyboard / Mouse devices — forwarding reports into IOHIDFamily.
 
 #include "OriginalHidDeviceABI.h"
 #include <IOKit/IOBufferMemoryDescriptor.h>
@@ -239,7 +240,6 @@ namespace {
 // ---- /dev/firefly_hid BSD char device ----
 int hidDevOpen(dev_t, int, int, struct proc *) { return 0; }
 int hidDevClose(dev_t, int, int, struct proc *) { return 0; }
-
 int hidDevRead(dev_t, struct uio *, int) { return 0; }
 
 int hidDevWrite(dev_t, struct uio *uio, int) {
@@ -274,14 +274,14 @@ static const struct cdevsw gHidCdevsw = {
   0
 };
 
-// ---- Minimal RK3588S OHCI0/1 USB 1.1 Host Poller for Physical Boot Keyboard/Mouse ----
+// ---- RK3588S OHCI0/1 USB 1.1 Host + USB Hub Poller ----
+constexpr uint64_t kGpio1Phys    = 0xfec20000ULL;
 constexpr uint64_t kOhciBases[2] = { 0xfc840000ULL, 0xfc8c0000ULL };
 constexpr uint64_t kEhciBases[2] = { 0xfc800000ULL, 0xfc880000ULL };
 
 constexpr uint32_t kHcRevision       = 0x00;
 constexpr uint32_t kHcControl        = 0x04;
 constexpr uint32_t kHcCommandStatus  = 0x08;
-constexpr uint32_t kHcInterruptSts   = 0x0c;
 constexpr uint32_t kHcInterruptDis   = 0x14;
 constexpr uint32_t kHcHCCA           = 0x18;
 constexpr uint32_t kHcControlHeadED  = 0x20;
@@ -291,6 +291,8 @@ constexpr uint32_t kHcPeriodicStart  = 0x40;
 constexpr uint32_t kHcRhDescriptorA  = 0x48;
 constexpr uint32_t kHcRhStatus       = 0x50;
 constexpr uint32_t kHcRhPortStatus0  = 0x54;
+
+constexpr int kMaxHubPorts = 7;
 
 struct alignas(16) OhciEd {
   uint32_t info;
@@ -306,6 +308,23 @@ struct alignas(16) OhciTd {
   uint32_t be;
 };
 
+struct HidEpState {
+  uint8_t ep;
+  uint8_t mps;
+  uint8_t toggle;
+  uint8_t lastReport[8];
+};
+
+struct UsbHidDev {
+  bool present;
+  bool lowSpeed;
+  uint8_t devAddr;
+  uint16_t vid;
+  uint16_t pid;
+  HidEpState kbd;
+  HidEpState mouse;
+};
+
 struct OhciCtrl {
   int id;
   volatile uint32_t *ohci;
@@ -314,14 +333,15 @@ struct OhciCtrl {
   uint8_t *dmaVirt;
   uint32_t dmaBus;
   bool ready;
-  bool devPresent;
-  bool lowSpeed;
-  uint8_t devAddr;
-  uint8_t intEp;
-  uint8_t intMps;
-  uint8_t hidProto; // 1 = Keyboard, 2 = Mouse
-  uint8_t toggle;
-  uint8_t lastReport[8];
+
+  bool rootPresent;
+  bool isHub;
+  uint8_t hubAddr;
+  uint8_t hubMps;
+  uint8_t hubPorts;
+
+  UsbHidDev rootDev;
+  UsbHidDev hubDev[kMaxHubPorts];
 };
 
 static OhciCtrl gOhci[2] = {};
@@ -351,14 +371,25 @@ void dmaCleanInv(void *virt, size_t bytes) {
 
 // DMA offsets per OHCI controller (16 KiB each)
 constexpr uint32_t kOhciDmaSize   = 16384;
-constexpr uint32_t kOffHcca       = 0x0000; // 256B aligned
-constexpr uint32_t kOffEd         = 0x0200; // 64B
-constexpr uint32_t kOffTd0        = 0x0300; // Setup / Int
-constexpr uint32_t kOffTd1        = 0x0340; // Data
-constexpr uint32_t kOffTd2        = 0x0380; // Status
-constexpr uint32_t kOffTdDummy    = 0x03c0; // Dummy tail
-constexpr uint32_t kOffSetupBuf   = 0x0400; // 64B
-constexpr uint32_t kOffDataBuf    = 0x0500; // 512B
+constexpr uint32_t kOffHcca       = 0x0000;
+constexpr uint32_t kOffEd         = 0x0200;
+constexpr uint32_t kOffTd0        = 0x0300;
+constexpr uint32_t kOffTd1        = 0x0340;
+constexpr uint32_t kOffTd2        = 0x0380;
+constexpr uint32_t kOffTdDummy    = 0x03c0;
+constexpr uint32_t kOffSetupBuf   = 0x0400;
+constexpr uint32_t kOffDataBuf    = 0x0500;
+
+void enableHostVbusAndHubReset() {
+  volatile uint32_t *gpio1 = reinterpret_cast<volatile uint32_t *>(ml_io_map(kGpio1Phys, 0x1000));
+  if (!gpio1) return;
+  // GPIO1_PB6 (bit 14 = 0x4000): vcc5v0_host (USB-A 5V VBUS)
+  // GPIO1_PB0 (bit 8  = 0x0100): vcc_hub_reset (onboard Terminus Hub reset release)
+  // Do NOT touch bit 9 (GPIO1_PB1 = Type-C 5V VBUS, kept OFF for ADB Device mode).
+  constexpr uint32_t kMask = (1u << 14) | (1u << 8);
+  wr32(gpio1, 0x000, (kMask << 16) | kMask); // SWPORT_DR_L = 1
+  wr32(gpio1, 0x008, (kMask << 16) | kMask); // SWPORT_DDR_L = output
+}
 
 bool ohciInitController(OhciCtrl &c, int id) {
   c.id = id;
@@ -366,10 +397,10 @@ bool ohciInitController(OhciCtrl &c, int id) {
   c.ehci = reinterpret_cast<volatile uint32_t *>(ml_io_map(kEhciBases[id], 0x1000));
   if (!c.ohci || !c.ehci) return false;
 
-  // Clear EHCI CONFIGFLAG so LS/FS ports route to companion OHCI
+  // Clear EHCI CONFIGFLAG so all ports route to companion OHCI (Full/Low-Speed)
   uint32_t caplen = rd32(c.ehci, 0x00) & 0xffu;
   if (caplen >= 0x10 && caplen <= 0x40) {
-    wr32(c.ehci, caplen + 0x40, 0); // CONFIGFLAG = 0
+    wr32(c.ehci, caplen + 0x40, 0);
   }
 
   uint32_t rev = rd32(c.ohci, kHcRevision);
@@ -407,11 +438,19 @@ bool ohciInitController(OhciCtrl &c, int id) {
 
   // Operational state + Control List Enable
   wr32(c.ohci, kHcControl, (2u << 6) | (1u << 4));
-  // Power on all root hub ports
-  wr32(c.ohci, kHcRhStatus, (1u << 16)); // SetGlobalPower
+  wr32(c.ohci, kHcRhStatus, (1u << 16));    // SetGlobalPower
   wr32(c.ohci, kHcRhPortStatus0, (1u << 8)); // SetPortPower
   c.ready = true;
   return true;
+}
+
+void ohciStopControlEd(OhciCtrl &c) {
+  // Pause control list briefly so OHCI isn't reading the ED while we repurpose it
+  wr32(c.ohci, kHcControl, (2u << 6)); // CLE = 0
+  wr32(c.ohci, kHcControlHeadED, 0);
+  wr32(c.ohci, kHcControlCurrED, 0);
+  IODelay(1100); // > 1 USB frame (1 ms)
+  wr32(c.ohci, kHcControl, (2u << 6) | (1u << 4)); // CLE = 1
 }
 
 bool ohciControlXfer(OhciCtrl &c, uint8_t addr, uint8_t mps, bool lowSpeed,
@@ -429,24 +468,21 @@ bool ohciControlXfer(OhciCtrl &c, uint8_t addr, uint8_t mps, bool lowSpeed,
     else bzero(c.dmaVirt + kOffDataBuf, len);
     dmaCleanInv(c.dmaVirt + kOffDataBuf, len);
   }
-
   bzero(tdDum, sizeof(OhciTd));
 
-  // Setup TD (DATA0, PID=SETUP=0)
-  td0->info   = (0xfu << 28) | (2u << 24) | (0u << 19) | (1u << 18);
+  td0->info   = (0xfu << 28) | (2u << 24) | (0u << 19) | (1u << 18); // SETUP, DATA0
   td0->cbp    = c.dmaBus + kOffSetupBuf;
   td0->be     = c.dmaBus + kOffSetupBuf + 7;
   td0->nextTD = (len > 0) ? (c.dmaBus + kOffTd1) : (c.dmaBus + kOffTd2);
 
   if (len > 0) {
     uint32_t pid = dirIn ? (2u << 19) : (1u << 19);
-    td1->info   = (0xfu << 28) | (3u << 24) | pid | (1u << 18); // DATA1, bufferRounding
+    td1->info   = (0xfu << 28) | (3u << 24) | pid | (1u << 18); // DATA1 + bufferRounding
     td1->cbp    = c.dmaBus + kOffDataBuf;
     td1->be     = c.dmaBus + kOffDataBuf + len - 1;
     td1->nextTD = c.dmaBus + kOffTd2;
   }
 
-  // Status TD (DATA1, opposite direction)
   uint32_t stPid = (len > 0 && dirIn) ? (1u << 19) : (2u << 19);
   td2->info   = (0xfu << 28) | (3u << 24) | stPid;
   td2->cbp    = 0;
@@ -464,53 +500,7 @@ bool ohciControlXfer(OhciCtrl &c, uint8_t addr, uint8_t mps, bool lowSpeed,
   wr32(c.ohci, kHcCommandStatus, (1u << 1)); // ControlListFilled
 
   bool ok = false;
-  for (int i = 0; i < 200; ++i) {
-    IOSleep(1);
-    dmaCleanInv(ed, sizeof(OhciEd));
-    if ((ed->headP & ~0xfu) == ed->tailP) {
-      ok = true;
-      break;
-    }
-    if (ed->headP & 1u) break; // Halted
-  }
-  wr32(c.ohci, kHcControlHeadED, 0);
-  wr32(c.ohci, kHcControlCurrED, 0);
-
-  if (ok && len > 0 && dirIn && data) {
-    dmaCleanInv(c.dmaVirt + kOffDataBuf, len);
-    memcpy(data, c.dmaVirt + kOffDataBuf, len);
-  }
-  return ok;
-}
-
-bool ohciIntIn(OhciCtrl &c, uint8_t *out, uint8_t len) {
-  auto *ed    = reinterpret_cast<OhciEd *>(c.dmaVirt + kOffEd);
-  auto *td0   = reinterpret_cast<OhciTd *>(c.dmaVirt + kOffTd0);
-  auto *tdDum = reinterpret_cast<OhciTd *>(c.dmaVirt + kOffTdDummy);
-
-  bzero(c.dmaVirt + kOffDataBuf, len);
-  dmaCleanInv(c.dmaVirt + kOffDataBuf, len);
-  bzero(tdDum, sizeof(OhciTd));
-
-  uint32_t tgl = c.toggle ? (3u << 24) : (2u << 24);
-  td0->info   = (0xfu << 28) | tgl | (2u << 19) | (1u << 18); // IN + bufferRounding
-  td0->cbp    = c.dmaBus + kOffDataBuf;
-  td0->be     = c.dmaBus + kOffDataBuf + len - 1;
-  td0->nextTD = c.dmaBus + kOffTdDummy;
-
-  ed->info   = (static_cast<uint32_t>(c.intMps) << 16) | (c.lowSpeed ? (1u << 13) : 0u) |
-               (static_cast<uint32_t>(c.intEp & 0xfu) << 7) | (c.devAddr & 0x7fu);
-  ed->tailP  = c.dmaBus + kOffTdDummy;
-  ed->headP  = c.dmaBus + kOffTd0;
-  ed->nextED = 0;
-
-  dmaCleanInv(ed, 0x200);
-  wr32(c.ohci, kHcControlHeadED, c.dmaBus + kOffEd);
-  wr32(c.ohci, kHcControlCurrED, 0);
-  wr32(c.ohci, kHcCommandStatus, (1u << 1));
-
-  bool ok = false;
-  for (int i = 0; i < 6; ++i) {
+  for (int i = 0; i < 150; ++i) {
     IOSleep(1);
     dmaCleanInv(ed, sizeof(OhciEd));
     if ((ed->headP & ~0xfu) == ed->tailP) {
@@ -519,60 +509,119 @@ bool ohciIntIn(OhciCtrl &c, uint8_t *out, uint8_t len) {
     }
     if (ed->headP & 1u) break;
   }
-  wr32(c.ohci, kHcControlHeadED, 0);
+  if (!ok) {
+    ohciStopControlEd(c);
+  } else {
+    wr32(c.ohci, kHcControlHeadED, 0);
+    wr32(c.ohci, kHcControlCurrED, 0);
+  }
+
+  if (ok && len > 0 && dirIn && data) {
+    dmaCleanInv(c.dmaVirt + kOffDataBuf, len);
+    memcpy(data, c.dmaVirt + kOffDataBuf, len);
+  }
+  return ok;
+}
+
+bool ohciIntIn(OhciCtrl &c, uint8_t devAddr, bool lowSpeed, HidEpState &ep, uint8_t *out, uint8_t len) {
+  auto *ed    = reinterpret_cast<OhciEd *>(c.dmaVirt + kOffEd);
+  auto *td0   = reinterpret_cast<OhciTd *>(c.dmaVirt + kOffTd0);
+  auto *tdDum = reinterpret_cast<OhciTd *>(c.dmaVirt + kOffTdDummy);
+
+  bzero(c.dmaVirt + kOffDataBuf, len);
+  dmaCleanInv(c.dmaVirt + kOffDataBuf, len);
+  bzero(tdDum, sizeof(OhciTd));
+
+  // Use ED toggle carry (TD toggle bits = 00 -> take from ED.headP bit 1)
+  td0->info   = (0xfu << 28) | (0u << 24) | (2u << 19) | (1u << 18); // IN + bufferRounding
+  td0->cbp    = c.dmaBus + kOffDataBuf;
+  td0->be     = c.dmaBus + kOffDataBuf + len - 1;
+  td0->nextTD = c.dmaBus + kOffTdDummy;
+
+  ed->info   = (static_cast<uint32_t>(ep.mps) << 16) | (lowSpeed ? (1u << 13) : 0u) |
+               (static_cast<uint32_t>(ep.ep & 0xfu) << 7) | (devAddr & 0x7fu);
+  ed->tailP  = c.dmaBus + kOffTdDummy;
+  ed->headP  = (c.dmaBus + kOffTd0) | (ep.toggle ? 2u : 0u);
+  ed->nextED = 0;
+
+  dmaCleanInv(ed, 0x200);
+  wr32(c.ohci, kHcControlHeadED, c.dmaBus + kOffEd);
   wr32(c.ohci, kHcControlCurrED, 0);
+  wr32(c.ohci, kHcCommandStatus, (1u << 1));
+
+  bool ok = false;
+  for (int i = 0; i < 4; ++i) {
+    IOSleep(1);
+    dmaCleanInv(ed, sizeof(OhciEd));
+    if ((ed->headP & ~0xfu) == ed->tailP) {
+      ep.toggle = static_cast<uint8_t>((ed->headP >> 1) & 1u);
+      ok = true;
+      break;
+    }
+    if (ed->headP & 1u) break;
+  }
+
+  if (!ok) {
+    ohciStopControlEd(c);
+    // Re-check in case TD completed right as we stopped the list
+    dmaCleanInv(ed, sizeof(OhciEd));
+    if ((ed->headP & ~0xfu) == ed->tailP) {
+      ep.toggle = static_cast<uint8_t>((ed->headP >> 1) & 1u);
+      ok = true;
+    }
+  } else {
+    wr32(c.ohci, kHcControlHeadED, 0);
+    wr32(c.ohci, kHcControlCurrED, 0);
+  }
 
   if (ok) {
-    c.toggle ^= 1;
     dmaCleanInv(c.dmaVirt + kOffDataBuf, len);
     memcpy(out, c.dmaVirt + kOffDataBuf, len);
   }
   return ok;
 }
 
-void ohciEnumeratePort(OhciCtrl &c) {
-  // Port reset
-  wr32(c.ohci, kHcRhPortStatus0, (1u << 4)); // SetPortReset
-  IOSleep(50);
-  wr32(c.ohci, kHcRhPortStatus0, (1u << 20)); // ClearPortResetStatusChange
-  IOSleep(20);
+void enumerateHidDevice(OhciCtrl &c, UsbHidDev &dev, uint8_t newAddr, bool lowSpeed, int hubPort) {
+  bzero(&dev, sizeof(dev));
+  dev.lowSpeed = lowSpeed;
 
-  uint32_t ps = rd32(c.ohci, kHcRhPortStatus0);
-  if ((ps & 1u) == 0) return;
-  c.lowSpeed = (ps & (1u << 9)) != 0;
-
-  // GET_DESCRIPTOR (Device, 8 bytes)
   uint8_t devDesc[18] = {};
-  uint8_t setupGetDev[8] = { 0x80, 0x06, 0x00, 0x01, 0x00, 0x00, 8, 0 };
-  if (!ohciControlXfer(c, 0, 8, c.lowSpeed, setupGetDev, devDesc, 8, true)) return;
+  uint8_t setupGetDev8[8] = { 0x80, 0x06, 0x00, 0x01, 0x00, 0x00, 8, 0 };
+  if (!ohciControlXfer(c, 0, 8, lowSpeed, setupGetDev8, devDesc, 8, true)) {
+    IOLog("FireflyHid: OHCI%d p%d GET_DEV_DESC(8) failed (ls=%d)\n", c.id, hubPort, lowSpeed ? 1 : 0);
+    return;
+  }
   uint8_t mps0 = devDesc[7] ? devDesc[7] : 8;
 
-  // SET_ADDRESS = 2
-  uint8_t setupSetAddr[8] = { 0x00, 0x05, 2, 0, 0, 0, 0, 0 };
-  if (!ohciControlXfer(c, 0, mps0, c.lowSpeed, setupSetAddr, nullptr, 0, false)) return;
+  uint8_t setupSetAddr[8] = { 0x00, 0x05, newAddr, 0, 0, 0, 0, 0 };
+  if (!ohciControlXfer(c, 0, mps0, lowSpeed, setupSetAddr, nullptr, 0, false)) return;
   IOSleep(10);
-  c.devAddr = 2;
+  dev.devAddr = newAddr;
 
-  // GET_DESCRIPTOR (Config, 128 bytes)
-  uint8_t cfg[128] = {};
-  uint8_t setupGetCfg[8] = { 0x80, 0x06, 0x00, 0x02, 0x00, 0x00, 128, 0 };
-  if (!ohciControlXfer(c, c.devAddr, mps0, c.lowSpeed, setupGetCfg, cfg, 128, true)) return;
+  uint8_t setupGetDev18[8] = { 0x80, 0x06, 0x00, 0x01, 0x00, 0x00, 18, 0 };
+  if (ohciControlXfer(c, newAddr, mps0, lowSpeed, setupGetDev18, devDesc, 18, true)) {
+    dev.vid = static_cast<uint16_t>(devDesc[8] | (devDesc[9] << 8));
+    dev.pid = static_cast<uint16_t>(devDesc[10] | (devDesc[11] << 8));
+  }
 
+  uint8_t cfg[256] = {};
+  uint8_t setupGetCfg9[8] = { 0x80, 0x06, 0x00, 0x02, 0x00, 0x00, 9, 0 };
+  if (!ohciControlXfer(c, newAddr, mps0, lowSpeed, setupGetCfg9, cfg, 9, true)) return;
   uint16_t totLen = static_cast<uint16_t>(cfg[2] | (cfg[3] << 8));
   if (totLen > sizeof(cfg)) totLen = sizeof(cfg);
+  uint8_t setupGetCfg[8] = { 0x80, 0x06, 0x00, 0x02, 0x00, 0x00,
+                             static_cast<uint8_t>(totLen & 0xff), static_cast<uint8_t>(totLen >> 8) };
+  if (!ohciControlXfer(c, newAddr, mps0, lowSpeed, setupGetCfg, cfg, totLen, true)) return;
   uint8_t cfgVal = cfg[5];
 
-  // Parse HID Boot Keyboard (proto=1) or Mouse (proto=2) interface + Interrupt IN EP
-  uint8_t curProto = 0;
-  uint8_t curIf = 0;
-  c.intEp = 0;
-  c.hidProto = 0;
+  uint8_t curProto = 0, curIf = 0;
+  uint8_t kbdIf = 0xff, mouseIf = 0xff;
   for (uint16_t o = 0; o + 2 <= totLen; ) {
     uint8_t dlen = cfg[o];
     uint8_t dtype = cfg[o + 1];
     if (dlen < 2 || o + dlen > totLen) break;
     if (dtype == 0x04 && dlen >= 9) { // Interface
-      if (cfg[o + 5] == 0x03 && cfg[o + 6] == 0x01 && (cfg[o + 7] == 0x01 || cfg[o + 7] == 0x02)) {
+      if (cfg[o + 5] == 0x03 && (cfg[o + 7] == 0x01 || cfg[o + 7] == 0x02)) {
         curIf = cfg[o + 2];
         curProto = cfg[o + 7];
       } else {
@@ -580,82 +629,224 @@ void ohciEnumeratePort(OhciCtrl &c) {
       }
     } else if (dtype == 0x05 && dlen >= 7 && curProto != 0) { // Endpoint
       if ((cfg[o + 2] & 0x80) && (cfg[o + 3] & 0x03) == 0x03) {
-        c.intEp = cfg[o + 2] & 0x0fu;
-        c.intMps = cfg[o + 4] ? cfg[o + 4] : 8;
-        c.hidProto = curProto;
-        break;
+        uint8_t ep = cfg[o + 2] & 0x0fu;
+        uint8_t mps = cfg[o + 4] ? cfg[o + 4] : 8;
+        if (curProto == 1 && !dev.kbd.ep) {
+          dev.kbd.ep = ep; dev.kbd.mps = mps; kbdIf = curIf;
+        } else if (curProto == 2 && !dev.mouse.ep) {
+          dev.mouse.ep = ep; dev.mouse.mps = mps; mouseIf = curIf;
+        }
+        curProto = 0;
       }
     }
     o += dlen;
   }
 
-  if (!c.intEp || !c.hidProto) {
-    IOLog("FireflyHid: OHCI%d device connected (ls=%d) but no Boot HID interface\n", c.id, c.lowSpeed ? 1 : 0);
-    c.devPresent = true;
+  dev.present = true;
+  if (!dev.kbd.ep && !dev.mouse.ep) {
+    IOLog("FireflyHid: OHCI%d p%d non-HID device %04x:%04x (addr=%u ls=%d)\n",
+          c.id, hubPort, dev.vid, dev.pid, dev.devAddr, lowSpeed ? 1 : 0);
     return;
   }
 
-  // SET_CONFIGURATION
   uint8_t setupSetCfg[8] = { 0x00, 0x09, cfgVal, 0, 0, 0, 0, 0 };
-  ohciControlXfer(c, c.devAddr, mps0, c.lowSpeed, setupSetCfg, nullptr, 0, false);
-  // SET_PROTOCOL (0 = Boot Protocol)
-  uint8_t setupBootProto[8] = { 0x21, 0x0b, 0, 0, curIf, 0, 0, 0 };
-  ohciControlXfer(c, c.devAddr, mps0, c.lowSpeed, setupBootProto, nullptr, 0, false);
-  // SET_IDLE (0)
-  uint8_t setupIdle[8] = { 0x21, 0x0a, 0, 0, curIf, 0, 0, 0 };
-  ohciControlXfer(c, c.devAddr, mps0, c.lowSpeed, setupIdle, nullptr, 0, false);
+  ohciControlXfer(c, newAddr, mps0, lowSpeed, setupSetCfg, nullptr, 0, false);
 
-  c.devPresent = true;
-  c.toggle = 0;
-  bzero(c.lastReport, sizeof(c.lastReport));
-  IOLog("FireflyHid: OHCI%d enumerated USB HID %s (addr=%u ep=%u mps=%u ls=%d)\n",
-        c.id, c.hidProto == 1 ? "Keyboard" : "Mouse", c.devAddr, c.intEp, c.intMps, c.lowSpeed ? 1 : 0);
+  if (dev.kbd.ep && kbdIf != 0xff) {
+    uint8_t sBoot[8] = { 0x21, 0x0b, 0, 0, kbdIf, 0, 0, 0 };
+    uint8_t sIdle[8] = { 0x21, 0x0a, 0, 0, kbdIf, 0, 0, 0 };
+    ohciControlXfer(c, newAddr, mps0, lowSpeed, sBoot, nullptr, 0, false);
+    ohciControlXfer(c, newAddr, mps0, lowSpeed, sIdle, nullptr, 0, false);
+  }
+  if (dev.mouse.ep && mouseIf != 0xff) {
+    uint8_t sBoot[8] = { 0x21, 0x0b, 0, 0, mouseIf, 0, 0, 0 };
+    uint8_t sIdle[8] = { 0x21, 0x0a, 0, 0, mouseIf, 0, 0, 0 };
+    ohciControlXfer(c, newAddr, mps0, lowSpeed, sBoot, nullptr, 0, false);
+    ohciControlXfer(c, newAddr, mps0, lowSpeed, sIdle, nullptr, 0, false);
+  }
+
+  IOLog("FireflyHid: OHCI%d p%d USB HID %04x:%04x ready (addr=%u ls=%d kbd_ep=%u mouse_ep=%u)\n",
+        c.id, hubPort, dev.vid, dev.pid, dev.devAddr, lowSpeed ? 1 : 0, dev.kbd.ep, dev.mouse.ep);
+}
+
+void ohciEnumerateRoot(OhciCtrl &c) {
+  wr32(c.ohci, kHcRhPortStatus0, (1u << 4));  // SetPortReset
+  IOSleep(50);
+  wr32(c.ohci, kHcRhPortStatus0, (1u << 20)); // ClearPortResetStatusChange
+  IOSleep(20);
+
+  uint32_t ps = rd32(c.ohci, kHcRhPortStatus0);
+  if ((ps & 1u) == 0) return;
+  bool lowSpeed = (ps & (1u << 9)) != 0;
+
+  uint8_t devDesc[18] = {};
+  uint8_t setupGetDev8[8] = { 0x80, 0x06, 0x00, 0x01, 0x00, 0x00, 8, 0 };
+  if (!ohciControlXfer(c, 0, 8, lowSpeed, setupGetDev8, devDesc, 8, true)) return;
+  uint8_t mps0 = devDesc[7] ? devDesc[7] : 8;
+
+  // Check if this is a USB Hub (bDeviceClass == 0x09)
+  if (devDesc[4] == 0x09) {
+    uint8_t setupSetAddr[8] = { 0x00, 0x05, 2, 0, 0, 0, 0, 0 };
+    if (!ohciControlXfer(c, 0, mps0, lowSpeed, setupSetAddr, nullptr, 0, false)) return;
+    IOSleep(10);
+
+    uint8_t cfg[64] = {};
+    uint8_t setupGetCfg[8] = { 0x80, 0x06, 0x00, 0x02, 0x00, 0x00, 64, 0 };
+    if (!ohciControlXfer(c, 2, mps0, lowSpeed, setupGetCfg, cfg, 64, true)) return;
+    uint8_t cfgVal = cfg[5] ? cfg[5] : 1;
+    uint8_t setupSetCfg[8] = { 0x00, 0x09, cfgVal, 0, 0, 0, 0, 0 };
+    ohciControlXfer(c, 2, mps0, lowSpeed, setupSetCfg, nullptr, 0, false);
+
+    uint8_t hubDesc[9] = {};
+    uint8_t setupHubDesc[8] = { 0xa0, 0x06, 0x00, 0x29, 0x00, 0x00, 9, 0 };
+    uint8_t nPorts = 4;
+    if (ohciControlXfer(c, 2, mps0, lowSpeed, setupHubDesc, hubDesc, 9, true) && hubDesc[2] > 0) {
+      nPorts = hubDesc[2];
+      if (nPorts > kMaxHubPorts) nPorts = kMaxHubPorts;
+    }
+
+    for (uint8_t p = 1; p <= nPorts; ++p) {
+      uint8_t sPwr[8] = { 0x23, 0x03, 0x08, 0x00, p, 0x00, 0x00, 0x00 }; // SET_FEATURE(PORT_POWER)
+      ohciControlXfer(c, 2, mps0, lowSpeed, sPwr, nullptr, 0, false);
+    }
+    IOSleep(120);
+
+    c.rootPresent = true;
+    c.isHub = true;
+    c.hubAddr = 2;
+    c.hubMps = mps0;
+    c.hubPorts = nPorts;
+    bzero(c.hubDev, sizeof(c.hubDev));
+    IOLog("FireflyHid: OHCI%d detected USB Hub (%u ports powered on)\n", c.id, nPorts);
+    return;
+  }
+
+  // Otherwise re-reset and enumerate as direct HID device at addr 2
+  wr32(c.ohci, kHcRhPortStatus0, (1u << 4));
+  IOSleep(50);
+  wr32(c.ohci, kHcRhPortStatus0, (1u << 20));
+  IOSleep(20);
+  c.rootPresent = true;
+  c.isHub = false;
+  enumerateHidDevice(c, c.rootDev, 2, lowSpeed, 0);
+}
+
+void pollHubPorts(OhciCtrl &c) {
+  for (uint8_t p = 1; p <= c.hubPorts; ++p) {
+    uint8_t st[4] = {};
+    uint8_t sGetSt[8] = { 0xa3, 0x00, 0x00, 0x00, p, 0x00, 4, 0x00 };
+    if (!ohciControlXfer(c, c.hubAddr, c.hubMps, false, sGetSt, st, 4, true)) continue;
+    uint16_t status = static_cast<uint16_t>(st[0] | (st[1] << 8));
+    uint16_t change = static_cast<uint16_t>(st[2] | (st[3] << 8));
+    if (change & 0x0001u) {
+      uint8_t sClrConn[8] = { 0x23, 0x01, 16, 0, p, 0, 0, 0 }; // CLEAR_FEATURE(C_PORT_CONNECTION)
+      ohciControlXfer(c, c.hubAddr, c.hubMps, false, sClrConn, nullptr, 0, false);
+    }
+
+    bool conn = (status & 0x0001u) != 0;
+    UsbHidDev &dev = c.hubDev[p - 1];
+    if (conn && !dev.present) {
+      uint8_t sRst[8] = { 0x23, 0x03, 4, 0, p, 0, 0, 0 }; // SET_FEATURE(PORT_RESET)
+      ohciControlXfer(c, c.hubAddr, c.hubMps, false, sRst, nullptr, 0, false);
+      IOSleep(60);
+      uint8_t sClrRst[8] = { 0x23, 0x01, 20, 0, p, 0, 0, 0 }; // CLEAR_FEATURE(C_PORT_RESET)
+      ohciControlXfer(c, c.hubAddr, c.hubMps, false, sClrRst, nullptr, 0, false);
+      IOSleep(20);
+
+      if (!ohciControlXfer(c, c.hubAddr, c.hubMps, false, sGetSt, st, 4, true)) continue;
+      status = static_cast<uint16_t>(st[0] | (st[1] << 8));
+      if ((status & 0x0001u) == 0) continue;
+      bool ls = (status & 0x0200u) != 0;
+      enumerateHidDevice(c, dev, static_cast<uint8_t>(3 + p), ls, p);
+    } else if (!conn && dev.present) {
+      IOLog("FireflyHid: OHCI%d hub port %u disconnected\n", c.id, p);
+      bzero(&dev, sizeof(dev));
+    }
+  }
+}
+
+bool pollHidDev(OhciCtrl &c, UsbHidDev &dev) {
+  if (!dev.present || !gHidDevice) return false;
+  bool hasHid = false;
+  if (dev.kbd.ep) {
+    hasHid = true;
+    uint8_t raw[8] = {};
+    uint8_t rlen = (dev.kbd.mps < 8) ? dev.kbd.mps : 8;
+    if (ohciIntIn(c, dev.devAddr, dev.lowSpeed, dev.kbd, raw, rlen)) {
+      if (memcmp(raw, dev.kbd.lastReport, 8) != 0) {
+        memcpy(dev.kbd.lastReport, raw, 8);
+        uint8_t rep[9];
+        rep[0] = 1;
+        memcpy(rep + 1, raw, 8);
+        IOLockLock(gHidLock);
+        gHidDevice->dispatchReport(rep, sizeof(rep));
+        IOLockUnlock(gHidLock);
+      }
+    }
+  }
+  if (dev.mouse.ep) {
+    hasHid = true;
+    uint8_t raw[8] = {};
+    uint8_t rlen = (dev.mouse.mps < 8) ? dev.mouse.mps : 8;
+    if (ohciIntIn(c, dev.devAddr, dev.lowSpeed, dev.mouse, raw, rlen)) {
+      uint8_t btns  = static_cast<uint8_t>(raw[0] & 0x07u);
+      uint8_t dx    = raw[1];
+      uint8_t dy    = raw[2];
+      uint8_t wheel = static_cast<uint8_t>((rlen >= 4) ? raw[3] : 0);
+      if (btns != dev.mouse.lastReport[0] || dx != 0 || dy != 0 || wheel != 0) {
+        dev.mouse.lastReport[0] = btns;
+        uint8_t rep[5] = { 2, btns, dx, dy, wheel };
+        IOLockLock(gHidLock);
+        gHidDevice->dispatchReport(rep, sizeof(rep));
+        IOLockUnlock(gHidLock);
+      }
+    }
+  }
+  return hasHid;
 }
 
 void ohciPollThread(void *, wait_result_t) {
   IOSleep(2000);
+  enableHostVbusAndHubReset();
+  IOSleep(50);
   ohciInitController(gOhci[0], 0);
   ohciInitController(gOhci[1], 1);
 
+  uint32_t hubPollMs = 250;
   while (true) {
-    bool active = false;
+    bool activeHid = false;
+    bool scanHubs = (hubPollMs >= 250);
+    if (scanHubs) hubPollMs = 0;
+
     for (int i = 0; i < 2; ++i) {
       OhciCtrl &c = gOhci[i];
       if (!c.ready) continue;
       uint32_t ps = rd32(c.ohci, kHcRhPortStatus0);
       bool conn = (ps & 1u) != 0;
-      if (conn && !c.devPresent) {
-        ohciEnumeratePort(c);
-      } else if (!conn && c.devPresent) {
-        IOLog("FireflyHid: OHCI%d device disconnected\n", i);
-        c.devPresent = false;
-        c.hidProto = 0;
+      if (conn && !c.rootPresent) {
+        ohciEnumerateRoot(c);
+      } else if (!conn && c.rootPresent) {
+        IOLog("FireflyHid: OHCI%d root disconnected\n", i);
+        c.rootPresent = false;
+        c.isHub = false;
+        bzero(&c.rootDev, sizeof(c.rootDev));
+        bzero(c.hubDev, sizeof(c.hubDev));
       }
 
-      if (c.devPresent && c.hidProto && gHidDevice) {
-        active = true;
-        uint8_t raw[8] = {};
-        uint8_t rlen = (c.hidProto == 1) ? 8 : 4;
-        if (rlen > c.intMps) rlen = c.intMps;
-        if (ohciIntIn(c, raw, rlen)) {
-          if (c.hidProto == 1 && memcmp(raw, c.lastReport, 8) != 0) {
-            memcpy(c.lastReport, raw, 8);
-            uint8_t rep[9];
-            rep[0] = 1;
-            memcpy(rep + 1, raw, 8);
-            IOLockLock(gHidLock);
-            gHidDevice->dispatchReport(rep, sizeof(rep));
-            IOLockUnlock(gHidLock);
-          } else if (c.hidProto == 2) {
-            uint8_t rep[5] = { 2, static_cast<uint8_t>(raw[0] & 0x07), raw[1], raw[2], static_cast<uint8_t>((rlen >= 4) ? raw[3] : 0) };
-            IOLockLock(gHidLock);
-            gHidDevice->dispatchReport(rep, sizeof(rep));
-            IOLockUnlock(gHidLock);
+      if (c.rootPresent) {
+        if (c.isHub) {
+          if (scanHubs) pollHubPorts(c);
+          for (uint8_t p = 0; p < c.hubPorts; ++p) {
+            if (pollHidDev(c, c.hubDev[p])) activeHid = true;
           }
+        } else {
+          if (pollHidDev(c, c.rootDev)) activeHid = true;
         }
       }
     }
-    IOSleep(active ? 8 : 250);
+    const uint32_t dt = activeHid ? 8 : 250;
+    IOSleep(dt);
+    hubPollMs += dt;
   }
 }
 

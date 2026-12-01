@@ -26,6 +26,14 @@
   - Implemented `UniXNU-firefly/package/Rk3588Hid/` (`FireflyHid.cpp` + `24H241` 334-slot `IOHIDDevice` ABI + `hid-vtable-divs.json`).
   - Hardware-verified on Probe 149 (`inventory/sequoia-probe-149-hid-20261201.log`): `FireflyHid` + `IOHIDInterface` active in `ioreg`, OHCI0/1 (`rev=0x10`) initialized, and `/dev/firefly_hid` relative mouse, absolute pointer, and keyboard reports dispatched cleanly via `adb shell`.
 
+- **XNU Block Descriptor PAC Compatibility + DriverKit Stability (2026-12-01, Probe 150):**
+  - Updated `libkern/libkern/Block_private.h` (`_Block_get_descriptor`) and `libkern/libclosure/runtime.cpp` (`_Block_copy`) to detect and `autda`/`pacda` resign `0xC0BB`-signed block descriptors from Apple-built kexts while preserving unsigned Clang-built blocks.
+  - Hardware-verified on Probe 150 (`inventory/sequoia-probe-150-block-pac-20261201.log`): `AppleUserHIDEventDriver::start(IOHIDInterface)` succeeded with 0 crashes and > 1 hr continuous uptime (`adb-hold` watchdog active).
+- **VOP2 Zero-Copy Direct Scanout + USB Hub Physical HID Mouse/Keyboard (2026-12-01, Probes 151–153):**
+  - Added `UniXNU-firefly/package/Rk3588VopDirect/Rk3588VopDirect.cpp` (`VP2`/`Esmart2` + dual-bank `vop_mmu` `paging=on`) wired into `NativeLegacyDisplay.cpp` (with 14 call-site `movk` PAC diversifiers aligned).
+  - Upgraded `UniXNU-firefly/package/Rk3588Hid/FireflyHid.cpp` to enable `GPIO1_PB6` (`vcc5v0_host`) & `GPIO1_PB0` (`vcc_hub_reset`), enumerate USB Hubs (onboard Terminus 4-port Hub `1a40:0101` on OHCI1), skip non-HID devices (`0bda:c820`), and poll composite Boot Keyboard + Mouse endpoints.
+  - Hardware-verified on Probe 153 (`inventory/sequoia-probe-153-usbhub-vop-20261201.log`): `FireflyVop` IOMMU `paging=on`, OHCI1 4-port Hub powered, and physical USB HID `1a81:101c` (`kbd_ep=1 mouse_ep=2`) enumerated on port 2.
+
 ## Prioritized Next Steps
 
 1. **USB Host & HID (Keyboard/Mouse) Bring-up**
