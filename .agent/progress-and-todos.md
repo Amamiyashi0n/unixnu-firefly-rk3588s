@@ -62,6 +62,11 @@
   - Verified on Probe 161 (`inventory/sequoia-probe-161-mali-fence-clean-20261201.log`): 516 ms U-Boot load, 120+ zero-copy VOP2 flips (`remaps=3 zap_to=0`), zero panics, and clean `AppleUserHIDEventDriver` bring-up.
   - Confirmed SIP (`enabled`) blocks runtime/plist overrides of system LaunchDaemons (`symptomsd`, `locationd`, `mds`, etc.) in `/private/var/db/com.apple.xpc.launchd/disabled.plist`; disabling them requires clearing SIP (`csr-active-config`) in the bootloader DT/NVRAM.
 
+- **ADT `/chosen/asmb/lp-sip0` Hook & 31-Daemon Background Pruning (2026-12-01, Probe 162):**
+  - Added `FIREFLY_SIP_CONFIG` ADT injection hook in `build/sequoia-xnu/package-probe.sh` to inject `/device-tree/chosen/asmb/lp-sip0` (verified live in `IODeviceTree` as `<6f00000000000000>`).
+  - Persisted 31 non-essential background daemon disables (`symptomsd`, `symptomsd-diag`, `locationd`, `mobileassetd`, `softwareupdated`, `modelcatalogd`, `coreduetd`, `biomed`, `triald`, `ospredictiond`, `backupd`, `cameracaptured`, `UVCAssistant`, `analyticsd`, `cloudd`, `mds*`, etc.) into Data volume `/private/var/db/com.apple.xpc.launchd/disabled.plist` (34 total entries, verified persisted across cold reboot).
+  - Hardware-verified on Probe 162 (`inventory/sequoia-probe-162-sip-pruned-daemons-20261201.log`): `ALL_PRUNED_CLEAN` (0 of 31 pruned daemons running), `WindowServer` first frame accelerated to `T+372.2s` (~36–51s faster than Probes 160–161), 1-min load dropped to `4.54` at 16m uptime, `mali-fence` sync `1325–1459 us` (`timeouts=0`), 240+ VOP2 zero-copy flips, and physical USB mouse `HIDIdleTime` continuously reset (`0.77s`).
+
 ## Prioritized Next Steps
 
 1. **USB Host & HID (Keyboard/Mouse) Bring-up**
