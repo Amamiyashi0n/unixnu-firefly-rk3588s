@@ -34,6 +34,12 @@
   - Upgraded `UniXNU-firefly/package/Rk3588Hid/FireflyHid.cpp` to enable `GPIO1_PB6` (`vcc5v0_host`) & `GPIO1_PB0` (`vcc_hub_reset`), enumerate USB Hubs (onboard Terminus 4-port Hub `1a40:0101` on OHCI1), skip non-HID devices (`0bda:c820`), and poll composite Boot Keyboard + Mouse endpoints.
   - Hardware-verified on Probe 153 (`inventory/sequoia-probe-153-usbhub-vop-20261201.log`): `FireflyVop` IOMMU `paging=on`, OHCI1 4-port Hub powered, and physical USB HID `1a81:101c` (`kbd_ep=1 mouse_ep=2`) enumerated on port 2.
 
+- **Autonomous Default Boot (`extlinux.conf`) + Fast-Boot Tuning (2026-12-01, Probes 154–155):**
+  - Fixed remaining 3 tail-call `braa` PAC diversifiers (total 17 `blraa`/`braa` call sites in `NativeLegacyDisplay.late.o`, Probe 154).
+  - Enabled Mali-G610 750 MHz (`mali-pll=1 mali-div=1`), all 8 CPU cores (`cpumask=255`), trimmed serial spam (`debug=0x144`, removed `-v` / `-enable_kprintf_spam`), shortened `emmc-probe=16`, and installed `/boot/sequoia-probe.img` non-sparse (`cp --sparse=never`) so U-Boot loads 150 MiB in **520 ms (276.9 MiB/s)** instead of 35.8 s.
+  - Updated `/boot/extlinux/extlinux.conf` with `default macos` (`/uefi-sequoia-fileset.img` + `/roc-rk3588s-pc.dtb` + `/sequoia-probe.img`) and `linux` Safe Linux (`/rk-kernel-no-userdata.dtb`) recovery entry.
+  - Hardware-verified autonomous cold boot on Probe 155 (`inventory/sequoia-probe-155-autoboot-fast-20261201.log`): `T+2.7s` payload loaded, `T+16.3s` XNU started, `T+34.3s` eMMC DMA ON, `T+66.8s` VOP2 `paging=on` + Mali 750 MHz, `T+83.8s` OHCI1 USB Hub + physical HID `1a81:101c` ready, `T+160.7s` ADB `userspace=1` online (`hw.ncpu=8`, `macOS 15.8.3`).
+
 ## Prioritized Next Steps
 
 1. **USB Host & HID (Keyboard/Mouse) Bring-up**
