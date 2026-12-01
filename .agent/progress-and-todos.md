@@ -40,6 +40,11 @@
   - Updated `/boot/extlinux/extlinux.conf` with `default macos` (`/uefi-sequoia-fileset.img` + `/roc-rk3588s-pc.dtb` + `/sequoia-probe.img`) and `linux` Safe Linux (`/rk-kernel-no-userdata.dtb`) recovery entry.
   - Hardware-verified autonomous cold boot on Probe 155 (`inventory/sequoia-probe-155-autoboot-fast-20261201.log`): `T+2.7s` payload loaded, `T+16.3s` XNU started, `T+34.3s` eMMC DMA ON, `T+66.8s` VOP2 `paging=on` + Mali 750 MHz, `T+83.8s` OHCI1 USB Hub + physical HID `1a81:101c` ready, `T+160.7s` ADB `userspace=1` online (`hw.ncpu=8`, `macOS 15.8.3`).
 
+- **VOP2 Zero-Copy Direct Scanout Live Flip + PAC Direct-Call Fix (2026-12-01, Probes 156–157):**
+  - Unblocked `NativeLegacyDisplay::gpuWrote()` by updating `native_adreno_fences` / `native_adreno_fences_detail` stubs in `FireflyDisplayProbe.cpp` to return `true` with `submitted = retired = 0` (Probe 156).
+  - Fixed `NativeLegacyDisplay.late.o` call-site PAC patcher to distinguish direct `__ZTV25IOMobileFramebufferLegacy` super-calls (`+0` offset: `0x42b8` -> `0xdcfc`, `0x4b10` -> `0x0caa`) from `vptr` virtual calls (`+16` offset), eliminating the post-flip `completeCurrentSwap()` PAC panic (Probe 157).
+  - Hardware-verified on Probe 157 (`inventory/sequoia-probe-157-vop2-direct-flip-20261201.log`): autonomous `extlinux.conf` boot (`524 ms` U-Boot load, 8 cores, Mali 750 MHz), continuous zero-copy VOP2 flips (`FireflyVop: flip #1/#2/#3 iova=0xf3000000 stride=7680 remaps=1 zap_to=0`), zero panics, physical USB Hub HID `1a81:101c` ready, and ADB online.
+
 ## Prioritized Next Steps
 
 1. **USB Host & HID (Keyboard/Mouse) Bring-up**
