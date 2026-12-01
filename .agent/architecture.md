@@ -39,3 +39,7 @@ BootROM -> eMMC idblock (SPL v1.13 / BL31 v1.44 / OP-TEE v1.15 / DDR v1.15)
 
 ### Networking (Current Status)
 - `build/sequoia-xnu/tree-sequoia-clean/build/sequoia-net/NativeEthernet.cpp` is currently a minimal virtual `IOEthernetController` placeholder (`en0`, link-local only; no real GMAC1 RX/TX yet).
+
+### Type-C USB 2.0 Device & Native ADB (`UniXNU-firefly/package/Rk3588UsbAdb/`)
+- **Kernel Driver (`Rk3588Dwc3Adb.cpp`):** Drives `usbdrd_dwc3_0` (`0xfc000000`) in USB 2.0 High-Speed Device mode (disables `GPIO1_PB1` 5V VBUS output, forces USB2-only via `USB_GRF + 0x01c = 0xffff0188`, sets Device B-Valid in `USB2PHY0_GRF`), exposes `VID 0x2207 / PID 0x0006` ADB interface (`0xFF/0x42/0x01`), and registers `/dev/firefly_adb` (`cdevsw_add` + `devfs_make_node`) with full `DCTL.CSFTRST` soft-reconnect on open.
+- **Userspace Daemon (`firefly-adbd.c`):** Native ARM64 macOS binary (`-target arm64-apple-macos15.0 -Wl,-adhoc_codesign`, cdhash registered in `cdhashes.json` / TrustCache) auto-written to `/private/etc/firefly-adbd` and launched by `/private/etc/rc.server`, providing `adb shell`, `adb push`, `adb pull`, and `adb reboot`.

@@ -16,3 +16,7 @@ Board integration repository for **Firefly ROC-RK3588S-PC V12** targeting **macO
 ## Pending Integration
 - Unify the standalone `../build/sequoia-xnu/` macOS 15.8.3 profile into `board.toml` and update `porting.toml` schema status/evidence entries.
 - Validate USB HID / desktop login (`Finder`, `Dock`) and evaluate RK3588 VOP2 direct scanout (`Rk3588VopDirect`).
+
+## Type-C USB 2.0 ADB (2026-12-01, Probe 145)
+- `package/Rk3588UsbAdb/Rk3588Dwc3Adb.cpp` + `firefly-adbd.c` implement RK3588S DWC3 USB 2.0 HS Device mode (`0xfc000000`), `/dev/firefly_adb`, and native ARM64 `adbd`.
+- Verified on hardware (`../inventory/sequoia-probe-145-usb-adb-20261201.log`): `adb devices`, `adb shell` (`macOS 15.8.3 / Darwin 24.6.0`), and 256 KiB `adb push`/`pull` SHA-256 exact match.
