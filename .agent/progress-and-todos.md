@@ -72,6 +72,11 @@
   - Re-patched all 17 `blraa`/`braa` call-site PAC diversifiers (`DIRECT_ZTV` +0 / `VPTR` +16) in `NativeLegacyDisplay.late.o` and rebuilt 64-kext prelink (`unresolved: 0`).
   - Hardware-verified on Probe 163 (`inventory/sequoia-probe-163-strict-single-layer-20261201.log`): `AppleUserHIDEventDriver` ready at `T+325.9s`, `WindowServer` first frame at `T+375.4s`, `verify_swap failed` permanently frozen after initial probe (`91` total vs `68,350+` in Probe 162, 0 growth thereafter), `mali-fence` sync `3429–4207 us` (`timeouts=0`), `adb shell` responsive, `HIDIdleTime` continuously reset by physical USB mouse, and `ALL_PRUNED_CLEAN` persisted.
 
+- **Zero-Copy Scatter-Gather ADMA2 eMMC Driver & Mali Pool Tuning (2026-12-02, Probes 164–165):**
+  - Expanded `NativeEmmc` / `EmmcHost` transfer size from 64 KiB (`128` blocks) to 512 KiB (`1024` blocks), implemented zero-copy Scatter-Gather ADMA2 (`readSgDma`/`writeSgDma`, up to 256 descriptors) directly into caller physical pages via `phystokv` + targeted `dc cvac`/`dc ivac` cache maintenance, replaced `mach_absolute_time` + `delayUs(1)` with `cntpct_el0` + tight `yield` polling, enabled DMA for single-block reads, and declared `IOMaximumByteCountRead/Write = 524288` on `NativeEmmcBlock`.
+  - Added `mali-pool=192` in `package-probe.sh` to free 320 MiB wired RAM for macOS userland/APFS cache.
+  - Hardware-verified on Probe 165 (`inventory/sequoia-probe-165-emmc-sg-adma2-20261202.log`): kernel 512 KiB DMA bench hit **273 MiB/s** (`1828 us`), steady-state `/dev/rdisk0` improved to **87.1 MB/s** (`1m`, +2.1× vs 42.2 MB/s) and **1.66 MB/s** (`4k`, +3.5× vs 0.48 MB/s), APFS sealed `dyld_shared_cache` read doubled to **7.89 MB/s** (+2.1× vs 3.72 MB/s), `AppleUserHID` ready at `T+317.2s`, `WindowServer` first frame at `T+359.7s`, Mali fence `2317 us`, zero panics / zero eMMC errors.
+
 ## Prioritized Next Steps
 
 1. **USB Host & HID (Keyboard/Mouse) Bring-up**
