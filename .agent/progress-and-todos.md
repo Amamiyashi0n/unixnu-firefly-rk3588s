@@ -77,6 +77,12 @@
   - Added `mali-pool=192` in `package-probe.sh` to free 320 MiB wired RAM for macOS userland/APFS cache.
   - Hardware-verified on Probe 165 (`inventory/sequoia-probe-165-emmc-sg-adma2-20261202.log`): kernel 512 KiB DMA bench hit **273 MiB/s** (`1828 us`), steady-state `/dev/rdisk0` improved to **87.1 MB/s** (`1m`, +2.1× vs 42.2 MB/s) and **1.66 MB/s** (`4k`, +3.5× vs 0.48 MB/s), APFS sealed `dyld_shared_cache` read doubled to **7.89 MB/s** (+2.1× vs 3.72 MB/s), `AppleUserHID` ready at `T+317.2s`, `WindowServer` first frame at `T+359.7s`, Mali fence `2317 us`, zero panics / zero eMMC errors.
 
+- **4064 MiB High-Memory Scaling, Low-4G Static DMA Pool & Anti-Deadlock Menu (2026-12-02, Probes 166–168):**
+  - Unlocked full 4064 MiB (`FIREFLY_OWNED_MEMORY_SIZE=0xFE000000`, `pa=0x100004000`, leaving 32 MiB alignment/metadata headroom inside the 4096 MiB high bank `0x100000000–0x200000000`) and switched default CPU mask to `cpumask=31` (4× Cortex-A76 big cores + boot core).
+  - Enabled 40-bit PA VOP2 IOMMU page tables in `Rk3588VopDirect.cpp` (`tables=0x10b308000`) and added automatic `< 4 GiB` static write-combining DMA pool fallback (`ml_io_map_wcomb` in unused UEFI free region `0x30000000–0x30400000`) across all 32-bit DMA drivers: `NativeEmmc` (`0x30000000`), `Rk3588Dwc3Adb` (`0x30100000`), `FireflyHid` OHCI0/1 (`0x30200000`/`0x30210000`), and `Rk3588Gmac1` (`0x30300000`).
+  - Added permanent `[[entry]]` `action = "reset"` (`Reboot (Cold Reset)`) to `unixnu.toml` in `package-probe.sh` so UEFI menu fallback can always be remotely cold-reset by sending `2`.
+  - Hardware-verified on Probe 168 (`inventory/sequoia-probe-168-4gib-low-dma-pool-20261202.log`): `hw.memsize = 4261412864` (4064 MiB), `hw.ncpu = 5`, **zero memory compression (`Compressions: 0`, `Decompressions: 0`)**, `1.11 GiB` free + `1.70 GiB` file cache, `Pageins` dropped from `151,054` to `85,002`, APFS `dyld_shared_cache` 32M read jumped to **28.2 MB/s**, kernel eMMC 512 KiB DMA **241 MiB/s**, VOP2 40-bit IOMMU 240+ flips (`remaps=3 zap_to=0`), GMAC1 PHY (`0x001c:0xc878`), OHCI HID (`1a81:101c`), Type-C ADB, and `WindowServer` all operational with zero panics.
+
 ## Prioritized Next Steps
 
 1. **USB Host & HID (Keyboard/Mouse) Bring-up**
