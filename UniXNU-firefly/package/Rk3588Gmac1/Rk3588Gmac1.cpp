@@ -30,6 +30,7 @@ extern "C" {
 errno_t bpf_attach(ifnet_t interface, u_int32_t data_link_type, u_int32_t header_length,
                    void *send_func, void *tap_func);
 vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
+vm_offset_t ml_io_map_wcomb(vm_offset_t phys_addr, vm_size_t size);
 }
 
 namespace {
@@ -592,18 +593,26 @@ void gmacPollThread(void *, wait_result_t) {
       kernel_task,
       static_cast<IOOptionBits>(kIODirectionInOut) | static_cast<IOOptionBits>(kIOMemoryMapperNone) | kIOMemoryPhysicallyContiguous,
       kDmaTotalSize, 0x00000000ffff0000ULL);
-  if (!gNet.dmaMem || gNet.dmaMem->prepare() != kIOReturnSuccess) {
-    IOLog("FireflyGmac1: DMA alloc failed\n");
-    return;
+  if (gNet.dmaMem && gNet.dmaMem->prepare() == kIOReturnSuccess) {
+    IOByteCount len = 0;
+    uint64_t bus = gNet.dmaMem->getPhysicalSegment(0, &len, kIOMemoryMapperNone);
+    gNet.dmaVirt = static_cast<uint8_t *>(gNet.dmaMem->getBytesNoCopy());
+    if (!gNet.dmaVirt || !bus || len < kDmaTotalSize || bus + kDmaTotalSize > 0x100000000ULL) {
+      IOLog("FireflyGmac1: DMA invalid bus=0x%llx len=%llu\n", (unsigned long long)bus, (unsigned long long)len);
+      return;
+    }
+    gNet.dmaBus = static_cast<uint32_t>(bus);
+  } else {
+    constexpr uint64_t kLowStaticGmacPhys = 0x30300000ULL;
+    vm_offset_t mapped = ml_io_map_wcomb(static_cast<vm_offset_t>(kLowStaticGmacPhys), kDmaTotalSize);
+    if (!mapped) {
+      IOLog("FireflyGmac1: DMA alloc failed (and static low-4G map failed)\n");
+      return;
+    }
+    gNet.dmaVirt = reinterpret_cast<uint8_t *>(mapped);
+    gNet.dmaBus = static_cast<uint32_t>(kLowStaticGmacPhys);
+    IOLog("FireflyGmac1: using static low-4G wcomb DMA @ 0x%llx (%u B)\n", (unsigned long long)kLowStaticGmacPhys, kDmaTotalSize);
   }
-  IOByteCount len = 0;
-  uint64_t bus = gNet.dmaMem->getPhysicalSegment(0, &len, kIOMemoryMapperNone);
-  gNet.dmaVirt = static_cast<uint8_t *>(gNet.dmaMem->getBytesNoCopy());
-  if (!gNet.dmaVirt || !bus || len < kDmaTotalSize || bus + kDmaTotalSize > 0x100000000ULL) {
-    IOLog("FireflyGmac1: DMA invalid bus=0x%llx len=%llu\n", (unsigned long long)bus, (unsigned long long)len);
-    return;
-  }
-  gNet.dmaBus = static_cast<uint32_t>(bus);
 
   if (!hwInit()) return;
 

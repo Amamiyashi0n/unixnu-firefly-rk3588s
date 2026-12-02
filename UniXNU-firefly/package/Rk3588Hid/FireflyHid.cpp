@@ -19,6 +19,7 @@
 
 extern "C" {
 vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
+vm_offset_t ml_io_map_wcomb(vm_offset_t phys_addr, vm_size_t size);
 
 struct uio;
 struct proc;
@@ -124,34 +125,7 @@ static const uint8_t kHidReportDescriptor[] = {
   0xc0,             //   End Collection
   0xc0,             // End Collection
 
-  // ---- Report ID 3: Absolute Pointer ----
-  0x05, 0x01,       // Usage Page (Generic Desktop)
-  0x09, 0x02,       // Usage (Mouse)
-  0xa1, 0x01,       // Collection (Application)
-  0x85, 0x03,       //   Report ID (3)
-  0x09, 0x01,       //   Usage (Pointer)
-  0xa1, 0x00,       //   Collection (Physical)
-  0x05, 0x09,       //     Usage Page (Button)
-  0x19, 0x01,       //     Usage Minimum (1)
-  0x29, 0x03,       //     Usage Maximum (3)
-  0x15, 0x00,       //     Logical Minimum (0)
-  0x25, 0x01,       //     Logical Maximum (1)
-  0x95, 0x03,       //     Report Count (3)
-  0x75, 0x01,       //     Report Size (1)
-  0x81, 0x02,       //     Input (Data, Var, Abs)
-  0x95, 0x01,       //     Report Count (1)
-  0x75, 0x05,       //     Report Size (5)
-  0x81, 0x01,       //     Input (Const)
-  0x05, 0x01,       //     Usage Page (Generic Desktop)
-  0x09, 0x30,       //     Usage (X)
-  0x09, 0x31,       //     Usage (Y)
-  0x15, 0x00,       //     Logical Minimum (0)
-  0x26, 0xff, 0x7f, //     Logical Maximum (32767)
-  0x75, 0x10,       //     Report Size (16)
-  0x95, 0x02,       //     Report Count (2)
-  0x81, 0x02,       //     Input (Data, Var, Abs)
-  0xc0,             //   End Collection
-  0xc0              // End Collection
+  // (Report ID 3 removed to avoid duplicate Mouse/Pointer usage conflict)
 };
 
 } // namespace
@@ -318,9 +292,12 @@ struct HidEpState {
 struct UsbHidDev {
   bool present;
   bool lowSpeed;
+  bool mouseBootOk;
   uint8_t devAddr;
   uint16_t vid;
   uint16_t pid;
+  uint8_t rawLogs;
+  uint8_t errLogs;
   HidEpState kbd;
   HidEpState mouse;
 };
@@ -413,12 +390,20 @@ bool ohciInitController(OhciCtrl &c, int id) {
       kernel_task,
       static_cast<IOOptionBits>(kIODirectionInOut) | static_cast<IOOptionBits>(kIOMemoryMapperNone) | kIOMemoryPhysicallyContiguous,
       kOhciDmaSize, 0x00000000ffff0000ULL);
-  if (!c.dmaMem || c.dmaMem->prepare() != kIOReturnSuccess) return false;
-  IOByteCount len = 0;
-  uint64_t bus = c.dmaMem->getPhysicalSegment(0, &len, kIOMemoryMapperNone);
-  c.dmaVirt = static_cast<uint8_t *>(c.dmaMem->getBytesNoCopy());
-  if (!c.dmaVirt || !bus || len < kOhciDmaSize || bus + kOhciDmaSize > 0x100000000ULL) return false;
-  c.dmaBus = static_cast<uint32_t>(bus);
+  if (c.dmaMem && c.dmaMem->prepare() == kIOReturnSuccess) {
+    IOByteCount len = 0;
+    uint64_t bus = c.dmaMem->getPhysicalSegment(0, &len, kIOMemoryMapperNone);
+    c.dmaVirt = static_cast<uint8_t *>(c.dmaMem->getBytesNoCopy());
+    if (!c.dmaVirt || !bus || len < kOhciDmaSize || bus + kOhciDmaSize > 0x100000000ULL) return false;
+    c.dmaBus = static_cast<uint32_t>(bus);
+  } else {
+    const uint64_t lowPhys = 0x30200000ULL + static_cast<uint64_t>(id) * 0x10000ULL;
+    vm_offset_t mapped = ml_io_map_wcomb(static_cast<vm_offset_t>(lowPhys), kOhciDmaSize);
+    if (!mapped) return false;
+    c.dmaVirt = reinterpret_cast<uint8_t *>(mapped);
+    c.dmaBus = static_cast<uint32_t>(lowPhys);
+    IOLog("FireflyHid: OHCI%d using static low-4G wcomb DMA @ 0x%llx\n", id, (unsigned long long)lowPhys);
+  }
   bzero(c.dmaVirt, kOhciDmaSize);
   dmaCleanInv(c.dmaVirt, kOhciDmaSize);
 
@@ -523,7 +508,10 @@ bool ohciControlXfer(OhciCtrl &c, uint8_t addr, uint8_t mps, bool lowSpeed,
   return ok;
 }
 
-bool ohciIntIn(OhciCtrl &c, uint8_t devAddr, bool lowSpeed, HidEpState &ep, uint8_t *out, uint8_t len) {
+bool ohciIntIn(OhciCtrl &c, uint8_t devAddr, bool lowSpeed, HidEpState &ep,
+               uint8_t *out, uint8_t len, uint8_t *actualOut, uint8_t *ccOut) {
+  if (actualOut) *actualOut = 0;
+  if (ccOut) *ccOut = 0xf;
   auto *ed    = reinterpret_cast<OhciEd *>(c.dmaVirt + kOffEd);
   auto *td0   = reinterpret_cast<OhciTd *>(c.dmaVirt + kOffTd0);
   auto *tdDum = reinterpret_cast<OhciTd *>(c.dmaVirt + kOffTdDummy);
@@ -549,36 +537,56 @@ bool ohciIntIn(OhciCtrl &c, uint8_t devAddr, bool lowSpeed, HidEpState &ep, uint
   wr32(c.ohci, kHcControlCurrED, 0);
   wr32(c.ohci, kHcCommandStatus, (1u << 1));
 
-  bool ok = false;
-  for (int i = 0; i < 4; ++i) {
+  bool done = false;
+  bool halted = false;
+  for (int i = 0; i < 6; ++i) {
     IOSleep(1);
     dmaCleanInv(ed, sizeof(OhciEd));
     if ((ed->headP & ~0xfu) == ed->tailP) {
       ep.toggle = static_cast<uint8_t>((ed->headP >> 1) & 1u);
-      ok = true;
+      done = true;
       break;
     }
-    if (ed->headP & 1u) break;
+    if (ed->headP & 1u) {
+      halted = true;
+      break;
+    }
   }
 
-  if (!ok) {
+  if (!done) {
     ohciStopControlEd(c);
-    // Re-check in case TD completed right as we stopped the list
     dmaCleanInv(ed, sizeof(OhciEd));
     if ((ed->headP & ~0xfu) == ed->tailP) {
       ep.toggle = static_cast<uint8_t>((ed->headP >> 1) & 1u);
-      ok = true;
+      done = true;
+    } else if (ed->headP & 1u) {
+      halted = true;
     }
   } else {
     wr32(c.ohci, kHcControlHeadED, 0);
     wr32(c.ohci, kHcControlCurrED, 0);
   }
 
-  if (ok) {
-    dmaCleanInv(c.dmaVirt + kOffDataBuf, len);
-    memcpy(out, c.dmaVirt + kOffDataBuf, len);
+  dmaCleanInv(td0, sizeof(OhciTd));
+  uint8_t cc = static_cast<uint8_t>((td0->info >> 28) & 0xfu);
+  if (ccOut) *ccOut = cc;
+
+  if (done && (cc == 0 || cc == 9)) {
+    uint32_t cbp = td0->cbp;
+    uint8_t actual = (cbp == 0) ? len : static_cast<uint8_t>(cbp - (c.dmaBus + kOffDataBuf));
+    if (actual > len) actual = len;
+    if (actualOut) *actualOut = actual;
+    if (actual > 0) {
+      dmaCleanInv(c.dmaVirt + kOffDataBuf, actual);
+      memcpy(out, c.dmaVirt + kOffDataBuf, actual);
+    }
+    return actual > 0;
   }
-  return ok;
+  if (halted && cc == 3) {
+    // DataToggleMismatch: flip toggle to resync
+    ep.toggle ^= 1u;
+  }
+  return false;
 }
 
 void enumerateHidDevice(OhciCtrl &c, UsbHidDev &dev, uint8_t newAddr, bool lowSpeed, int hubPort) {
@@ -661,12 +669,13 @@ void enumerateHidDevice(OhciCtrl &c, UsbHidDev &dev, uint8_t newAddr, bool lowSp
   if (dev.mouse.ep && mouseIf != 0xff) {
     uint8_t sBoot[8] = { 0x21, 0x0b, 0, 0, mouseIf, 0, 0, 0 };
     uint8_t sIdle[8] = { 0x21, 0x0a, 0, 0, mouseIf, 0, 0, 0 };
-    ohciControlXfer(c, newAddr, mps0, lowSpeed, sBoot, nullptr, 0, false);
+    dev.mouseBootOk = ohciControlXfer(c, newAddr, mps0, lowSpeed, sBoot, nullptr, 0, false);
     ohciControlXfer(c, newAddr, mps0, lowSpeed, sIdle, nullptr, 0, false);
   }
 
-  IOLog("FireflyHid: OHCI%d p%d USB HID %04x:%04x ready (addr=%u ls=%d kbd_ep=%u mouse_ep=%u)\n",
-        c.id, hubPort, dev.vid, dev.pid, dev.devAddr, lowSpeed ? 1 : 0, dev.kbd.ep, dev.mouse.ep);
+  IOLog("FireflyHid: OHCI%d p%d USB HID %04x:%04x ready (addr=%u ls=%d kbd_ep=%u/%u mouse_ep=%u/%u boot=%d)\n",
+        c.id, hubPort, dev.vid, dev.pid, dev.devAddr, lowSpeed ? 1 : 0,
+        dev.kbd.ep, dev.kbd.mps, dev.mouse.ep, dev.mouse.mps, dev.mouseBootOk ? 1 : 0);
 }
 
 void ohciEnumerateRoot(OhciCtrl &c) {
@@ -770,29 +779,72 @@ bool pollHidDev(OhciCtrl &c, UsbHidDev &dev) {
   bool hasHid = false;
   if (dev.kbd.ep) {
     hasHid = true;
-    uint8_t raw[8] = {};
-    uint8_t rlen = (dev.kbd.mps < 8) ? dev.kbd.mps : 8;
-    if (ohciIntIn(c, dev.devAddr, dev.lowSpeed, dev.kbd, raw, rlen)) {
-      if (memcmp(raw, dev.kbd.lastReport, 8) != 0) {
+    uint8_t raw[64] = {};
+    uint8_t rlen = (dev.kbd.mps > 64) ? 64 : (dev.kbd.mps ? dev.kbd.mps : 8);
+    uint8_t actual = 0, cc = 0;
+    if (ohciIntIn(c, dev.devAddr, dev.lowSpeed, dev.kbd, raw, rlen, &actual, &cc)) {
+      if (actual >= 8 && memcmp(raw, dev.kbd.lastReport, 8) != 0) {
         memcpy(dev.kbd.lastReport, raw, 8);
         uint8_t rep[9];
         rep[0] = 1;
         memcpy(rep + 1, raw, 8);
+        if (dev.rawLogs < 6) {
+          ++dev.rawLogs;
+          IOLog("FireflyHid: OHCI%d kbd raw[%u]: %02x %02x %02x %02x %02x %02x %02x %02x\n",
+                c.id, actual, raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7]);
+        }
         IOLockLock(gHidLock);
         gHidDevice->dispatchReport(rep, sizeof(rep));
         IOLockUnlock(gHidLock);
       }
+    } else if (cc != 0xf && cc != 0 && cc != 9 && dev.errLogs < 5) {
+      ++dev.errLogs;
+      IOLog("FireflyHid: OHCI%d kbd ep%u err cc=%u\n", c.id, dev.kbd.ep, cc);
     }
   }
   if (dev.mouse.ep) {
     hasHid = true;
-    uint8_t raw[8] = {};
-    uint8_t rlen = (dev.mouse.mps < 8) ? dev.mouse.mps : 8;
-    if (ohciIntIn(c, dev.devAddr, dev.lowSpeed, dev.mouse, raw, rlen)) {
-      uint8_t btns  = static_cast<uint8_t>(raw[0] & 0x07u);
-      uint8_t dx    = raw[1];
-      uint8_t dy    = raw[2];
-      uint8_t wheel = static_cast<uint8_t>((rlen >= 4) ? raw[3] : 0);
+    uint8_t raw[64] = {};
+    uint8_t rlen = (dev.mouse.mps > 64) ? 64 : (dev.mouse.mps ? dev.mouse.mps : 8);
+    uint8_t actual = 0, cc = 0;
+    if (ohciIntIn(c, dev.devAddr, dev.lowSpeed, dev.mouse, raw, rlen, &actual, &cc)) {
+      static uint32_t gMousePktCount = 0;
+      ++gMousePktCount;
+      if (dev.rawLogs < 6 || (gMousePktCount % 200) == 0) {
+        if (dev.rawLogs < 6) ++dev.rawLogs;
+        IOLog("FireflyHid: OHCI%d mouse #%u raw[%u]: %02x %02x %02x %02x %02x %02x %02x %02x\n",
+              c.id, gMousePktCount, actual,
+              raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7]);
+      }
+      if (false) {
+        IOLog("unused %d %u",
+              c.id, actual, raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7]);
+      }
+      uint8_t btns = 0, dx = 0, dy = 0, wheel = 0;
+      if (actual == 7 && raw[0] == 0x01) {
+        // Holtek 1a81:101c / 12-bit packed Report Protocol mouse:
+        // [id=1, btns, x_lo, (y_lo<<4)|x_hi, y_hi, wheel, pan]
+        btns = static_cast<uint8_t>(raw[1] & 0x07u);
+        int16_t dx12 = static_cast<int16_t>(raw[2] | ((raw[3] & 0x0fu) << 8));
+        if (dx12 & 0x0800) dx12 = static_cast<int16_t>(dx12 | 0xf000);
+        int16_t dy12 = static_cast<int16_t>((raw[3] >> 4) | (raw[4] << 4));
+        if (dy12 & 0x0800) dy12 = static_cast<int16_t>(dy12 | 0xf000);
+        if (dx12 > 127) dx12 = 127; else if (dx12 < -127) dx12 = -127;
+        if (dy12 > 127) dy12 = 127; else if (dy12 < -127) dy12 = -127;
+        dx    = static_cast<uint8_t>(static_cast<int8_t>(dx12));
+        dy    = static_cast<uint8_t>(static_cast<int8_t>(dy12));
+        wheel = raw[5];
+      } else if (!dev.mouseBootOk && actual >= 5 && raw[0] >= 1 && raw[0] <= 4) {
+        btns  = static_cast<uint8_t>(raw[1] & 0x07u);
+        dx    = raw[2];
+        dy    = raw[3];
+        wheel = raw[4];
+      } else if (actual >= 3) {
+        btns  = static_cast<uint8_t>(raw[0] & 0x07u);
+        dx    = raw[1];
+        dy    = raw[2];
+        wheel = static_cast<uint8_t>((actual >= 4) ? raw[3] : 0);
+      }
       if (btns != dev.mouse.lastReport[0] || dx != 0 || dy != 0 || wheel != 0) {
         dev.mouse.lastReport[0] = btns;
         uint8_t rep[5] = { 2, btns, dx, dy, wheel };
@@ -800,6 +852,9 @@ bool pollHidDev(OhciCtrl &c, UsbHidDev &dev) {
         gHidDevice->dispatchReport(rep, sizeof(rep));
         IOLockUnlock(gHidLock);
       }
+    } else if (cc != 0xf && cc != 0 && cc != 9 && dev.errLogs < 5) {
+      ++dev.errLogs;
+      IOLog("FireflyHid: OHCI%d mouse ep%u err cc=%u\n", c.id, dev.mouse.ep, cc);
     }
   }
   return hasHid;

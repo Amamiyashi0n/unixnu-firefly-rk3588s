@@ -111,6 +111,25 @@
 
 // xnu's own device-memory mapper (osfmk/arm/machine_routines.h), as the platform code uses it
 // for the GIC and the UART. Declared here because the driver does not include that header.
+extern "C" IOService *native_keyevents_allocate(void);
+extern "C" void native_keyevents_open_refused(void) {}
+extern "C" bool native_aks_state_enabled(void) { return true; }
+extern "C" uint32_t native_aks_lock_state(void) { return 0; }
+extern "C" void native_aks_call(uint32_t selector, int32_t result) {
+  static uint32_t calls = 0;
+  if (calls < 400) { calls++; IOLog("NativeEmmc: AKS call #%u selector=%u result=0x%x\n", calls, selector, (unsigned)result); }
+}
+extern "C" void native_aks_opened(void) {
+  static bool logged = false;
+  if (!logged) { logged = true; IOLog("NativeEmmc: AppleKeyStoreUserClient opened\n"); }
+}
+extern "C" size_t native_aks_device_id(uint8_t *out, size_t capacity) {
+  static const char id[] = "Firefly-RK3588S-Sequoia-Bringup-AKS-v1";
+  size_t n = sizeof(id) - 1;
+  if (n > capacity) n = capacity;
+  memcpy(out, id, n);
+  return n;
+}
 extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 extern "C" kern_return_t OSKextLoadKextWithIdentifier(const char *);
 // Boot memory (the RAM disk of the payload) is reached through the kernel's static mapping, like
@@ -154,7 +173,7 @@ volatile uint64_t native_emmc_flush_calls = 0;
 
 namespace {
 
-constexpr uint32_t kChunkBlocks = 128;                        // one bounce buffer: 64 KiB
+constexpr uint32_t kChunkBlocks = 1024;                        // one bounce buffer: 64 KiB
 constexpr uint32_t kChunkBytes = kChunkBlocks * emmc::kBlockBytes;
 constexpr unsigned kRequestLogLines = 48;                     // first block requests that are logged
 
@@ -177,10 +196,17 @@ void mmioWrite(void *base, uint32_t offset, unsigned width, uint32_t value) {
   __asm__ volatile("dsb sy" ::: "memory");
 }
 
+extern "C" uintptr_t phystokv(uint64_t pa);
+extern "C" vm_offset_t ml_io_map_wcomb(vm_offset_t phys_addr, vm_size_t size);
+
+void dmaBarrierOnly(void *, size_t) {
+  __asm__ volatile("dsb sy" ::: "memory");
+}
+
 uint64_t nowUs() {
-  uint64_t nanoseconds = 0;
-  absolutetime_to_nanoseconds(mach_absolute_time(), &nanoseconds);
-  return nanoseconds / 1000;
+  uint64_t cnt;
+  __asm__ volatile("mrs %0, cntpct_el0" : "=r"(cnt));
+  return cnt / 24ULL;
 }
 
 // Short waits spin. IODelay() puts the calling thread to sleep on a timer whenever the platform does
@@ -215,6 +241,34 @@ void dmaFlush(void *virt, size_t bytes) {
   __asm__ volatile("dsb sy" ::: "memory");
 }
 
+void dmaClean(void *virt, size_t bytes) {
+  uint64_t ctr;
+  __asm__ volatile("mrs %0, ctr_el0" : "=r"(ctr));
+  const uintptr_t line = static_cast<uintptr_t>(4) << ((ctr >> 16) & 15);
+  const uintptr_t end = reinterpret_cast<uintptr_t>(virt) + bytes;
+  __asm__ volatile("dsb sy" ::: "memory");
+  for (uintptr_t address = reinterpret_cast<uintptr_t>(virt) & ~(line - 1); address < end; address += line)
+    __asm__ volatile("dc cvac, %0" ::"r"(address) : "memory");
+  __asm__ volatile("dsb sy" ::: "memory");
+}
+
+void dmaInvalidate(void *virt, size_t bytes) {
+  uint64_t ctr;
+  __asm__ volatile("mrs %0, ctr_el0" : "=r"(ctr));
+  const uintptr_t line = static_cast<uintptr_t>(4) << ((ctr >> 16) & 15);
+  const uintptr_t start = reinterpret_cast<uintptr_t>(virt);
+  const uintptr_t end = start + bytes;
+  __asm__ volatile("dsb sy" ::: "memory");
+  if ((start & (line - 1)) == 0 && (end & (line - 1)) == 0) {
+    for (uintptr_t address = start; address < end; address += line)
+      __asm__ volatile("dc ivac, %0" ::"r"(address) : "memory");
+  } else {
+    for (uintptr_t address = start & ~(line - 1); address < end; address += line)
+      __asm__ volatile("dc civac, %0" ::"r"(address) : "memory");
+  }
+  __asm__ volatile("dsb sy" ::: "memory");
+}
+
 emmc::DmaWindow gDmaWindow = {};
 IOBufferMemoryDescriptor *gDmaMemory = nullptr;  // for the life of the system
 
@@ -228,8 +282,23 @@ const emmc::DmaWindow *dmaWindow() {
       kernel_task, static_cast<IOOptionBits>(kIODirectionInOut) | static_cast<IOOptionBits>(kIOMemoryMapperNone) | kIOMemoryPhysicallyContiguous,
       bytes, 0x00000000ffff0000ULL);
   if (!memory) {
-    IOLog("NativeEmmc: dma: no contiguous memory below 4 GiB for the bounce window\n");
-    return nullptr;
+    constexpr uint64_t kLowStaticEmmcPhys = 0x30000000ULL;
+    const vm_offset_t mapped = ml_io_map_wcomb(static_cast<vm_offset_t>(kLowStaticEmmcPhys), bytes);
+    if (!mapped) {
+      IOLog("NativeEmmc: dma: static low-4G map failed at 0x%llx\n", static_cast<unsigned long long>(kLowStaticEmmcPhys));
+      return nullptr;
+    }
+    uint8_t *virt = reinterpret_cast<uint8_t *>(mapped);
+    bzero(virt, bytes);
+    __asm__ volatile("dsb sy" ::: "memory");
+    gDmaWindow.data = virt;
+    gDmaWindow.dataBus = static_cast<uint32_t>(kLowStaticEmmcPhys);
+    gDmaWindow.table = virt + emmc::kMaxRunBytes;
+    gDmaWindow.tableBus = static_cast<uint32_t>(kLowStaticEmmcPhys + emmc::kMaxRunBytes);
+    gDmaWindow.flush = dmaBarrierOnly;
+    IOLog("NativeEmmc: dma: static low-4G wcomb window at bus %#llx, kernel %p, %zu bytes (data %u)\n",
+          static_cast<unsigned long long>(kLowStaticEmmcPhys), static_cast<void *>(virt), bytes, emmc::kMaxRunBytes);
+    return &gDmaWindow;
   }
   if (memory->prepare() != kIOReturnSuccess) {
     IOLog("NativeEmmc: dma: the bounce window could not be wired\n");
@@ -360,6 +429,34 @@ class NativeEmmc : public IOService {
     return result == emmc::kTimeout ? kIOReturnTimeout : kIOReturnIOError;
   }
 
+  bool dmaReady() const { return host.dma(); }
+
+  IOReturn readSgDma(uint64_t lba, uint32_t count, const emmc::SgEntry *segs, uint32_t segCount) {
+    if (!gate) return kIOReturnNotReady;
+    IOLockLock(gate);
+    const int result = host.readSgDma(lba, count, segs, segCount);
+    native_emmc_read_calls = native_emmc_read_calls + 1;
+    native_emmc_read_blocks = host.stats.blocks;
+    native_emmc_read_us = host.stats.readUs;
+    native_emmc_dma_blocks = host.stats.dmaBlocks;
+    IOLockUnlock(gate);
+    if (result == emmc::kOk) return kIOReturnSuccess;
+    return result == emmc::kTimeout ? kIOReturnTimeout : kIOReturnIOError;
+  }
+
+  IOReturn writeSgDma(uint64_t lba, uint32_t count, const emmc::SgEntry *segs, uint32_t segCount) {
+    if (!gate) return kIOReturnNotReady;
+    IOLockLock(gate);
+    const int result = host.writeSgDma(lba, count, segs, segCount);
+    native_emmc_write_calls = native_emmc_write_calls + 1;
+    native_emmc_write_blocks = host.stats.writeBlocks;
+    native_emmc_write_us = host.stats.writeUs;
+    if (result != emmc::kOk) native_emmc_write_failures = native_emmc_write_failures + 1;
+    IOLockUnlock(gate);
+    if (result == emmc::kOk) return kIOReturnSuccess;
+    return result == emmc::kTimeout ? kIOReturnTimeout : kIOReturnIOError;
+  }
+
   // What the card has in its cache goes to the flash (a no-op on a card without one).
   IOReturn flush() {
     if (!gate) return kIOReturnNotReady;
@@ -474,6 +571,14 @@ bool NativeEmmcBlock::configureRam(const char *name, uint8_t *memory, uint64_t b
 
 bool NativeEmmcBlock::start(IOService *provider) {
   if (!(ram || (bounce && lock)) || !IOBlockStorageDevice::start(provider)) return false;
+  setProperty("IOMaximumByteCountRead", static_cast<uint64_t>(kChunkBytes), 64);
+  setProperty("IOMaximumByteCountWrite", static_cast<uint64_t>(kChunkBytes), 64);
+  setProperty("IOMaximumBlockCountRead", static_cast<uint64_t>(kChunkBlocks), 64);
+  setProperty("IOMaximumBlockCountWrite", static_cast<uint64_t>(kChunkBlocks), 64);
+  setProperty("IOMaximumSegmentCountRead", static_cast<uint64_t>(emmc::kMaxAdmaDesc), 64);
+  setProperty("IOMaximumSegmentCountWrite", static_cast<uint64_t>(emmc::kMaxAdmaDesc), 64);
+  setProperty("IOMaximumSegmentByteCountRead", static_cast<uint64_t>(kChunkBytes), 64);
+  setProperty("IOMaximumSegmentByteCountWrite", static_cast<uint64_t>(kChunkBytes), 64);
   online = true;
   registerService();
   return true;
@@ -520,23 +625,69 @@ IOReturn NativeEmmcBlock::doAsyncReadWrite(IOMemoryDescriptor *buffer, UInt64 bl
   IOLockLock(lock);
   while (done < total) {
     uint32_t chunk = static_cast<uint32_t>(total - done > kChunkBytes ? kChunkBlocks : (total - done) / emmc::kBlockBytes);
+    const uint32_t chunkBytes = chunk * emmc::kBlockBytes;
     const uint64_t at = first + block + done / emmc::kBlockBytes;
-    if (write) {
-      if (buffer->readBytes(done, bounce, chunk * emmc::kBlockBytes) != chunk * emmc::kBlockBytes) {
-        result = kIOReturnIOError;
-        break;
+    bool sgDone = false;
+    if (owner->dmaReady()) {
+      emmc::SgEntry segs[emmc::kMaxAdmaDesc];
+      uint32_t segCount = 0;
+      uint32_t descNeeded = 0;
+      uint32_t off = 0;
+      bool sgOk = true;
+      while (off < chunkBytes) {
+        IOByteCount segLen = 0;
+        const uint64_t pa = buffer->getPhysicalSegment(done + off, &segLen, kIOMemoryMapperNone);
+        if (!pa || !segLen) { sgOk = false; break; }
+        uint32_t take = static_cast<uint32_t>((segLen > (chunkBytes - off)) ? (chunkBytes - off) : segLen);
+        if (pa >= 0x100000000ULL || pa + take > 0x100000000ULL || (pa & 3ULL) || (take & 3u)) {
+          sgOk = false;
+          break;
+        }
+        const uint32_t need = (take + emmc::kAdmaChunk - 1u) / emmc::kAdmaChunk;
+        if (segCount >= emmc::kMaxAdmaDesc || descNeeded + need > emmc::kMaxAdmaDesc) {
+          sgOk = false;
+          break;
+        }
+        segs[segCount++] = emmc::SgEntry{static_cast<uint32_t>(pa), take};
+        descNeeded += need;
+        off += take;
       }
-      result = owner->writeBlocks(at, chunk, bounce);
-      if (result != kIOReturnSuccess) break;
-    } else {
-      result = owner->readBlocks(at, chunk, bounce);
-      if (result != kIOReturnSuccess) break;
-      if (buffer->writeBytes(done, bounce, chunk * emmc::kBlockBytes) != chunk * emmc::kBlockBytes) {
-        result = kIOReturnIOError;
-        break;
+      if (sgOk && off == chunkBytes && segCount > 0) {
+        if (write) {
+          for (uint32_t s = 0; s < segCount; ++s)
+            dmaClean(reinterpret_cast<void *>(phystokv(segs[s].bus)), segs[s].length);
+          result = owner->writeSgDma(at, chunk, segs, segCount);
+          if (result == kIOReturnSuccess) sgDone = true;
+        } else {
+          for (uint32_t s = 0; s < segCount; ++s)
+            dmaFlush(reinterpret_cast<void *>(phystokv(segs[s].bus)), segs[s].length);
+          result = owner->readSgDma(at, chunk, segs, segCount);
+          if (result == kIOReturnSuccess) {
+            for (uint32_t s = 0; s < segCount; ++s)
+              dmaInvalidate(reinterpret_cast<void *>(phystokv(segs[s].bus)), segs[s].length);
+            sgDone = true;
+          }
+        }
       }
     }
-    done += chunk * emmc::kBlockBytes;
+    if (!sgDone) {
+      if (write) {
+        if (buffer->readBytes(done, bounce, chunkBytes) != chunkBytes) {
+          result = kIOReturnIOError;
+          break;
+        }
+        result = owner->writeBlocks(at, chunk, bounce);
+        if (result != kIOReturnSuccess) break;
+      } else {
+        result = owner->readBlocks(at, chunk, bounce);
+        if (result != kIOReturnSuccess) break;
+        if (buffer->writeBytes(done, bounce, chunkBytes) != chunkBytes) {
+          result = kIOReturnIOError;
+          break;
+        }
+      }
+    }
+    done += chunkBytes;
   }
   // Force unit access: the data has to be in the flash, not only in the card's cache, before the request completes.
   if (write && result == kIOReturnSuccess && attributes && (attributes->options & kIOStorageOptionForceUnitAccess)) {
@@ -726,6 +877,8 @@ constexpr uint32_t kWdtStat = 0x10;
 constexpr uint32_t kWdtRestart = 0x76;
 constexpr uint32_t kWdtFeedMs = 5000;
 
+extern "C" bool firefly_usb_adb_is_alive(void);
+
 void wdtKicker(void *argument, wait_result_t) {
   const uint32_t seconds = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(argument));
   vm_offset_t base = ml_io_map(static_cast<vm_offset_t>(kWdtPhys), 0x1000);
@@ -734,23 +887,41 @@ void wdtKicker(void *argument, wait_result_t) {
     return;
   }
   volatile uint32_t *regs = reinterpret_cast<volatile uint32_t *>(base);
-  IOLog("NativeEmmc: wdt-kick: feeding the watchdog every %u ms for %u s (CR 0x%x TORR 0x%x CCVR 0x%08x STAT 0x%x)\n",
+  IOLog("NativeEmmc: wdt-kick: feeding the watchdog every %u ms (min %u s, then hold while ADB alive; CR 0x%x TORR 0x%x CCVR 0x%08x STAT 0x%x)\n",
         kWdtFeedMs, seconds, regs[kWdtCr / 4], regs[kWdtTorr / 4], regs[kWdtCcvr / 4], regs[kWdtStat / 4]);
   const uint64_t end = nowUs() + static_cast<uint64_t>(seconds) * 1000000ull;
-  for (uint32_t feed = 1; nowUs() < end; ++feed) {
+  bool holdLogged = false;
+  uint32_t deadStreak = 0;
+  for (uint32_t feed = 1; ; ++feed) {
+    const bool inGrace = (nowUs() < end);
+    const bool adbAlive = firefly_usb_adb_is_alive();
+    if (!inGrace) {
+      if (adbAlive) {
+        deadStreak = 0;
+        if (!holdLogged) {
+          IOLog("NativeEmmc: wdt-kick: %u s window elapsed, holding watchdog indefinitely while ADB is alive\n", seconds);
+          holdLogged = true;
+        }
+      } else {
+        ++deadStreak;
+        if (deadStreak >= 3) {
+          IOLog("NativeEmmc: wdt-kick: %u s window elapsed and ADB not alive (%u checks), stopping watchdog feeds\n",
+                seconds, deadStreak);
+          break;
+        }
+      }
+    }
     const uint32_t before = regs[kWdtCcvr / 4];
     regs[kWdtCrr / 4] = kWdtRestart;
     __asm__ volatile("dsb sy" ::: "memory");
     const uint32_t after = regs[kWdtCcvr / 4];
-    // The first feeds, then once a minute: enough to see that the count restarts, and the last
-    // line before an unexplained reset says how long ago the last feed was.
-    if (feed <= 3 || feed % 12 == 0) {
-      IOLog("NativeEmmc: wdt-kick: feed %u: count 0x%08x -> 0x%08x (CR 0x%x STAT 0x%x)\n", feed, before, after,
+    if (feed <= 3 || (inGrace && feed % 6 == 0) || (!inGrace && feed % 12 == 0)) {
+      IOLog("NativeEmmc: wdt-kick: feed %u (%s, adb=%d): count 0x%08x -> 0x%08x (CR 0x%x STAT 0x%x)\n",
+            feed, inGrace ? "grace" : "adb-hold", adbAlive ? 1 : 0, before, after,
             regs[kWdtCr / 4], regs[kWdtStat / 4]);
     }
     IOSleep(kWdtFeedMs);
   }
-  IOLog("NativeEmmc: wdt-kick: %u s are over, not feeding the watchdog any more\n", seconds);
 }
 
 // The ApplePMGRNub the original AMFI waits for.
@@ -815,8 +986,8 @@ void pmgrNubPublisher(void *, wait_result_t) {
 bool originalStorageClassMatches() {
   const OSMetaClass *base = &IOBlockStorageDevice::gMetaClass;
   const OSMetaClass *service = &IOService::gMetaClass;
-  // The fileset retains IOStorageFamily, but it may not be loaded before this
-  // built-in device publishes its first storage provider. Load its metaclasses.
+  // The fileset retains IOStorageFamily as a dependency without a matching
+  // personality. Its metaclass constructors run only when the kext is loaded.
   if (base->getClassSize() == 0) {
     kern_return_t loaded = OSKextLoadKextWithIdentifier("com.apple.iokit.IOStorageFamily");
     IOLog("NativeEmmc: loading original IOStorageFamily returned 0x%x, block class size now 0x%x\n",
@@ -1324,9 +1495,16 @@ bool NativeEmmc::findRoot() {
 void NativeEmmc::publishRoot() {
   for (unsigned position = 0; position < rootPlan.count; ++position) {
     const emmc::RootWindow &window = root.window[rootPlan.order[position]];
-    NativeEmmcBlock *device = publishWindow(window.name, rootLba + window.offset / emmc::kBlockBytes,
-                                            window.size / emmc::kBlockBytes,
-                                            emmc::sameName(window.name, "OS") ? 1u : emmc::sameName(window.name, "SystemOS") ? 2u : 0u);
+    const uint64_t winFirst = rootLba + window.offset / emmc::kBlockBytes;
+    const uint64_t winBlocks = window.size / emmc::kBlockBytes;
+    const unsigned winRole = emmc::sameName(window.name, "OS") ? 1u : emmc::sameName(window.name, "SystemOS") ? 2u : 0u;
+    bool winWritable = false;
+    if (winRole == 1u && bootArg("emmc-os-rw", 0)) {
+      winWritable = enableWrites(winFirst, winFirst + winBlocks - 1);
+      IOLog("NativeEmmc: emmc-os-rw=1: OS window %llu..%llu writable=%d\n",
+            ull(winFirst), ull(winFirst + winBlocks - 1), winWritable ? 1 : 0);
+    }
+    NativeEmmcBlock *device = publishWindow(window.name, winFirst, winBlocks, winRole, winWritable);
     if (!device) {
       IOLog("NativeEmmc: root publisher stops: %s did not publish\n", window.name);
       return;
@@ -1362,7 +1540,7 @@ extern "C" int native_emmc_root_trusted(int32_t dev) {
     IOLog("NativeEmmc: root device %u,%u is not trusted: it is no IOMedia below the \"OS\" window\n", major, minor);
     return 0;
   }
-  if (writable) {
+  if (writable && !bootArg("emmc-os-rw", 0)) {
     IOLog("NativeEmmc: root device %u,%u (%s) is not trusted: the media is writable\n", major, minor, name);
     return 0;
   }
@@ -1381,6 +1559,23 @@ extern "C" int native_emmc_root_trusted(int32_t dev) {
 // (UniXNU-evb10 patches/xnu/evb10-userland-mounts.patch, the counterpart of the original owner code's
 // native_verified_block_volume_device). Returns 1 when the window has such a read-only volume,
 // 0 otherwise. Only the owner's say-so (emmc-root-trust=1) makes it an answer at all.
+extern "C" int native_emmc_os_volume_device(const char *uuid, int32_t *dev, char *path, size_t pathSize) {
+  NativeEmmcBlock *window = __atomic_load_n(&gOsWindow, __ATOMIC_ACQUIRE);
+  if (!window || !uuid || !dev || !path || pathSize < 16) return 0;
+  uint32_t major = 0, minor = 0;
+  char name[32] = {};
+  bool writable = false;
+  if (!mediaByUuid(window, uuid, major, minor, name, writable)) {
+    IOLog("NativeEmmc: the \"OS\" window has no volume %s\n", uuid);
+    return 0;
+  }
+  *dev = static_cast<int32_t>((major << 24) | (minor & 0xffffff));
+  snprintf(path, pathSize, "/dev/%s", name);
+  IOLog("NativeEmmc: OS volume %s is %s (device %u,%u), %s\n", uuid, path, major, minor,
+        writable ? "writable" : "read-only");
+  return 1;
+}
+
 extern "C" int native_emmc_volume_device(const char *uuid, int32_t *dev, char *path, size_t pathSize) {
   NativeEmmcBlock *window = __atomic_load_n(&gSystemOsWindow, __ATOMIC_ACQUIRE);
   if (!window || !uuid || !dev || !path || pathSize < 16) return 0;
@@ -1597,6 +1792,20 @@ void NativeEmmc::probeUserdata() {
         if (!good) host.setDma(nullptr);
         native_emmc_dma = good ? 1 : 0;
         IOLog("NativeEmmc: DMA reads %s\n", good ? "ON" : "OFF");
+        if (good) {
+          uint8_t *bench = static_cast<uint8_t *>(IOMallocData(emmc::kMaxRunBytes));
+          if (bench) {
+            const uint64_t t0 = nowUs();
+            const int br = host.readBlocks(userdataFirst, emmc::kMaxRunBlocks, bench);
+            const uint64_t dt = nowUs() - t0;
+            if (br == emmc::kOk && dt > 0) {
+              const uint64_t kibps = (static_cast<uint64_t>(emmc::kMaxRunBytes) * 1000000ULL / 1024ULL) / dt;
+              IOLog("NativeEmmc: bench 512 KiB DMA read: %llu us = %llu KiB/s (%llu MiB/s)\n",
+                    ull(dt), ull(kibps), ull(kibps / 1024ULL));
+            }
+            IOFreeData(bench, emmc::kMaxRunBytes);
+          }
+        }
       } else {
         IOLog("NativeEmmc: DMA reads OFF (no window, or the controller is in 64-bit addressing mode)\n");
       }
@@ -1630,6 +1839,22 @@ bool NativeEmmc::start(IOService *provider) {
     }
   }
   // Same reason: the power-manager nub that AMFI waits for has nothing to do with the card either.
+  if (bootArg("aks", 1)) {
+    IOService *aks = native_keyevents_allocate();
+    IOService *platform = IOService::getPlatform();
+    if (aks && platform && aks->init(static_cast<OSDictionary *>(nullptr)) && aks->attach(platform)) {
+      if (aks->start(platform)) {
+        IOLog("NativeEmmc: published AppleKeyStore (NativeKeyStoreEvents)\n");
+      } else {
+        aks->detach(platform);
+        aks->release();
+        IOLog("NativeEmmc: AppleKeyStore start() failed\n");
+      }
+    } else {
+      if (aks) aks->release();
+      IOLog("NativeEmmc: AppleKeyStore attach failed (platform=%p)\n", platform);
+    }
+  }
   if (bootArg("pmgr-nub", 1)) {
     thread_t thread = nullptr;
     if (kernel_thread_start(pmgrNubPublisher, nullptr, &thread) == KERN_SUCCESS) {

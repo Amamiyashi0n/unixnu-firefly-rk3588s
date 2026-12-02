@@ -214,9 +214,15 @@ struct DmaWindow {
   uint32_t tableBus;
   void (*flush)(void *virt, size_t bytes);
 };
-constexpr uint32_t kMaxRunBlocks = 128;                         // one command: 64 KiB, what the callers ask for
+constexpr uint32_t kMaxRunBlocks = 1024;                         // one command: 512 KiB
 constexpr uint32_t kMaxRunBytes = kMaxRunBlocks * kBlockBytes;
-constexpr uint32_t kDmaTableBytes = (kMaxRunBytes / kAdmaChunk) * 8;
+constexpr uint32_t kMaxAdmaDesc = 256;                           // 256 * 8 = 2048 B (fits in 4 KiB table page)
+constexpr uint32_t kDmaTableBytes = kMaxAdmaDesc * 8;
+
+struct SgEntry {
+  uint32_t bus;
+  uint32_t length;
+};
 
 inline uint32_t crc32(const void *data, size_t length, uint32_t seed = 0) {
   const uint8_t *bytes = static_cast<const uint8_t *>(data);
@@ -369,7 +375,7 @@ class Host {
     uint32_t done = 0;
     while (done < count && result == kOk) {
       uint32_t run = count - done;
-      if (!multi_ || run == 1) {
+      if (!multi_ || (run == 1 && !dma())) {
         result = readSingles(lba + done, 1, bytes + static_cast<size_t>(done) * kBlockBytes);
         if (result == kOk) ++done;
         continue;
@@ -434,6 +440,136 @@ class Host {
     }
     stats.writeUs += plat_->nowUs() - begin;
     return result;
+  }
+
+  // Zero-copy Scatter-Gather ADMA2 read directly into caller's physical pages (< 4 GiB, 4B aligned).
+  int readSgDma(uint64_t lba, uint32_t count, const SgEntry *segs, uint32_t segCount) {
+    if (!usable_ || !dma() || !segs || segCount == 0 || count == 0 || count > kMaxRun || lba + count > 0x100000000ull)
+      return kProtocol;
+    if (waitState(kPsCmdInhibit | kPsDataInhibit, 0, kCommandTimeoutUs) != kOk) return kBusy;
+    const uint32_t bytes = count * kBlockBytes;
+    uint32_t *table = reinterpret_cast<uint32_t *>(dma_->table);
+    uint32_t desc = 0;
+    uint32_t total = 0;
+    for (uint32_t s = 0; s < segCount; ++s) {
+      uint32_t bus = segs[s].bus;
+      uint32_t rem = segs[s].length;
+      if ((bus & 3u) || (rem & 3u) || rem == 0) return kProtocol;
+      while (rem > 0) {
+        if (desc >= kMaxAdmaDesc) return kProtocol;
+        const uint32_t len = rem > kAdmaChunk ? kAdmaChunk : rem;
+        table[2 * desc] = kAdmaValid | kAdmaTran | (len << 16);
+        table[2 * desc + 1] = bus;
+        bus += len;
+        rem -= len;
+        total += len;
+        ++desc;
+      }
+    }
+    if (desc == 0 || total != bytes) return kProtocol;
+    table[2 * (desc - 1)] |= kAdmaEnd;
+    dma_->flush(dma_->table, desc * 8);
+
+    const uint64_t begin = plat_->nowUs();
+    ++stats.commands;
+    wr32(kRegIntStatus, 0xffffffffu);
+    if (v4_) wr32(kRegDmaAddress, 0);
+    wr8(kRegHostControl, (rd8(kRegHostControl) & ~kHc1DmaMask) | kHc1Adma2);
+    wr32(kRegAdmaAddress, dma_->tableBus);
+    wr32(kRegAdmaAddress + 4, 0);
+    wrPair(kRegBlockSize, kSdmaBoundary | kBlockBytes, count);
+    wr8(kRegTimeoutControl, kDataTimeoutExponent);
+    wr32(kRegArgument, static_cast<uint32_t>(lba));
+    const uint16_t tm = (count > 1)
+        ? (kTmDmaEnable | kTmBlockCountEnable | kTmAutoCmd12 | kTmRead | kTmMultiBlock)
+        : (kTmDmaEnable | kTmRead);
+    const uint16_t cmd = ((count > 1 ? 18u : 17u) << 8) | kCmdData | kCmdCrc | kCmdIndex | kCmdRespShort;
+    wrPair(kRegTransferMode, tm, cmd);
+
+    const uint64_t deadline = begin + kDataTimeoutUs;
+    uint32_t status = 0;
+    for (uint32_t iter = 0;; ++iter) {
+      status = rd32(kRegIntStatus);
+      if (status & kIntErrorMask) {
+        if (logBudget()) plat_->log("NativeEmmc: SG-DMA read error, adma-error=0x%08x\n", rd32(kRegAdmaError));
+        return failedTransfer(status);
+      }
+      if (status & kIntDataEnd) break;
+      if ((iter & 63u) == 63u && plat_->nowUs() > deadline) return failedTimeout(status);
+      __asm__ volatile("yield" ::: "memory");
+    }
+    wr32(kRegIntStatus, status);
+    stats.blocks += count;
+    stats.dmaBlocks += count;
+    stats.readUs += plat_->nowUs() - begin;
+    return kOk;
+  }
+
+  // Zero-copy Scatter-Gather ADMA2 write directly from caller's physical pages (< 4 GiB, 4B aligned).
+  int writeSgDma(uint64_t lba, uint32_t count, const SgEntry *segs, uint32_t segCount) {
+    if (!usable_ || !writeRange_ || !dma() || !segs || segCount == 0 || count == 0 || count > kMaxRun ||
+        lba < writeFirst_ || lba > writeLast_ || count - 1 > writeLast_ - lba || lba + count > 0x100000000ull)
+      return kProtocol;
+    if (waitState(kPsCmdInhibit | kPsDataInhibit, 0, kCommandTimeoutUs) != kOk) return kBusy;
+    const uint32_t bytes = count * kBlockBytes;
+    uint32_t *table = reinterpret_cast<uint32_t *>(dma_->table);
+    uint32_t desc = 0;
+    uint32_t total = 0;
+    for (uint32_t s = 0; s < segCount; ++s) {
+      uint32_t bus = segs[s].bus;
+      uint32_t rem = segs[s].length;
+      if ((bus & 3u) || (rem & 3u) || rem == 0) return kProtocol;
+      while (rem > 0) {
+        if (desc >= kMaxAdmaDesc) return kProtocol;
+        const uint32_t len = rem > kAdmaChunk ? kAdmaChunk : rem;
+        table[2 * desc] = kAdmaValid | kAdmaTran | (len << 16);
+        table[2 * desc + 1] = bus;
+        bus += len;
+        rem -= len;
+        total += len;
+        ++desc;
+      }
+    }
+    if (desc == 0 || total != bytes) return kProtocol;
+    table[2 * (desc - 1)] |= kAdmaEnd;
+    dma_->flush(dma_->table, desc * 8);
+
+    const uint64_t begin = plat_->nowUs();
+    ++stats.commands;
+    wr32(kRegIntStatus, 0xffffffffu);
+    if (v4_) wr32(kRegDmaAddress, 0);
+    wr8(kRegHostControl, (rd8(kRegHostControl) & ~kHc1DmaMask) | kHc1Adma2);
+    wr32(kRegAdmaAddress, dma_->tableBus);
+    wr32(kRegAdmaAddress + 4, 0);
+    wrPair(kRegBlockSize, kSdmaBoundary | kBlockBytes, count);
+    wr8(kRegTimeoutControl, kDataTimeoutExponent);
+    wr32(kRegArgument, static_cast<uint32_t>(lba));
+    const uint16_t tm = (count > 1)
+        ? (kTmDmaEnable | kTmBlockCountEnable | kTmAutoCmd12 | kTmMultiBlock)
+        : (kTmDmaEnable);
+    const uint16_t cmd = ((count > 1 ? 25u : 24u) << 8) | kCmdData | kCmdCrc | kCmdIndex | kCmdRespShort;
+    wrPair(kRegTransferMode, tm, cmd);
+
+    const uint64_t deadline = begin + kWriteTimeoutUs;
+    uint32_t status = 0;
+    for (uint32_t iter = 0;; ++iter) {
+      status = rd32(kRegIntStatus);
+      if (status & kIntErrorMask) {
+        if (logBudget()) plat_->log("NativeEmmc: SG-DMA write error, adma-error=0x%08x\n", rd32(kRegAdmaError));
+        return failedTransfer(status);
+      }
+      if (status & kIntDataEnd) break;
+      if ((iter & 63u) == 63u && plat_->nowUs() > deadline) return failedTimeout(status);
+      __asm__ volatile("yield" ::: "memory");
+    }
+    wr32(kRegIntStatus, status);
+    const int prg = waitProgrammed(kProgramTimeoutUs);
+    if (prg == kOk) {
+      stats.writeBlocks += count;
+      ++stats.writeRuns;
+      stats.writeUs += plat_->nowUs() - begin;
+    }
+    return prg;
   }
 
   // Make the card put what it holds in its cache on the medium (CMD6 SWITCH, EXT_CSD[32] FLUSH_CACHE = 1),
@@ -673,15 +809,15 @@ class Host {
 
     uint64_t deadline = plat_->nowUs() + kDataTimeoutUs;
     uint32_t status;
-    for (;;) {
+    for (uint32_t iter = 0;; ++iter) {
       status = rd32(kRegIntStatus);
       if (status & kIntErrorMask) {
         if (logBudget()) plat_->log("NativeEmmc: DMA read error, adma-error=0x%08x\n", rd32(kRegAdmaError));
         return failedTransfer(status);
       }
       if (status & kIntDataEnd) break;
-      if (plat_->nowUs() > deadline) return failedTimeout(status);
-      plat_->delayUs(1);
+      if ((iter & 63u) == 63u && plat_->nowUs() > deadline) return failedTimeout(status);
+      __asm__ volatile("yield" ::: "memory");
     }
     wr32(kRegIntStatus, status);
     const uint32_t cardStatus = rd32(kRegResponse);
@@ -840,15 +976,15 @@ class Host {
 
     uint64_t deadline = plat_->nowUs() + kWriteTimeoutUs;
     uint32_t status;
-    for (;;) {
+    for (uint32_t iter = 0;; ++iter) {
       status = rd32(kRegIntStatus);
       if (status & kIntErrorMask) {
         if (logBudget()) plat_->log("NativeEmmc: DMA write error, adma-error=0x%08x\n", rd32(kRegAdmaError));
         return failedTransfer(status);
       }
       if (status & kIntDataEnd) break;
-      if (plat_->nowUs() > deadline) return failedTimeout(status);
-      plat_->delayUs(1);
+      if ((iter & 63u) == 63u && plat_->nowUs() > deadline) return failedTimeout(status);
+      __asm__ volatile("yield" ::: "memory");
     }
     wr32(kRegIntStatus, status);
     const uint32_t cardStatus = rd32(kRegResponse);

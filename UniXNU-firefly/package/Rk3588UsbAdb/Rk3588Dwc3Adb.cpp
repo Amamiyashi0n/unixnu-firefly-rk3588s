@@ -22,6 +22,7 @@ const unsigned char *firefly_adbd_get_blob(unsigned int *out_size) {
 }
 
 vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
+vm_offset_t ml_io_map_wcomb(vm_offset_t phys_addr, vm_size_t size);
 
 // Minimal BSD cdevsw / devfs / uio declarations (matching XNU bsd/sys/conf.h)
 struct uio;
@@ -863,18 +864,26 @@ void usbPollThread(void *, wait_result_t) {
       kernel_task,
       static_cast<IOOptionBits>(kIODirectionInOut) | static_cast<IOOptionBits>(kIOMemoryMapperNone) | kIOMemoryPhysicallyContiguous,
       kDmaSize, 0x00000000ffff0000ULL);
-  if (!gUsb.dmaMem || gUsb.dmaMem->prepare() != kIOReturnSuccess) {
-    IOLog("FireflyUsb: DMA alloc failed\n");
-    return;
+  if (gUsb.dmaMem && gUsb.dmaMem->prepare() == kIOReturnSuccess) {
+    IOByteCount len = 0;
+    uint64_t bus = gUsb.dmaMem->getPhysicalSegment(0, &len, kIOMemoryMapperNone);
+    gUsb.dmaVirt = static_cast<uint8_t *>(gUsb.dmaMem->getBytesNoCopy());
+    if (!gUsb.dmaVirt || !bus || len < kDmaSize || bus + kDmaSize > 0x100000000ULL) {
+      IOLog("FireflyUsb: DMA segment invalid\n");
+      return;
+    }
+    gUsb.dmaBus = static_cast<uint32_t>(bus);
+  } else {
+    constexpr uint64_t kLowStaticUsbPhys = 0x30100000ULL;
+    vm_offset_t mapped = ml_io_map_wcomb(static_cast<vm_offset_t>(kLowStaticUsbPhys), kDmaSize);
+    if (!mapped) {
+      IOLog("FireflyUsb: DMA alloc failed (and static low-4G map failed)\n");
+      return;
+    }
+    gUsb.dmaVirt = reinterpret_cast<uint8_t *>(mapped);
+    gUsb.dmaBus = static_cast<uint32_t>(kLowStaticUsbPhys);
+    IOLog("FireflyUsb: using static low-4G wcomb DMA @ 0x%llx (%u B)\n", (unsigned long long)kLowStaticUsbPhys, kDmaSize);
   }
-  IOByteCount len = 0;
-  uint64_t bus = gUsb.dmaMem->getPhysicalSegment(0, &len, kIOMemoryMapperNone);
-  gUsb.dmaVirt = static_cast<uint8_t *>(gUsb.dmaMem->getBytesNoCopy());
-  if (!gUsb.dmaVirt || !bus || len < kDmaSize || bus + kDmaSize > 0x100000000ULL) {
-    IOLog("FireflyUsb: DMA segment invalid\n");
-    return;
-  }
-  gUsb.dmaBus = static_cast<uint32_t>(bus);
   bzero(gUsb.dmaVirt, kDmaSize);
   dmaCleanInv(gUsb.dmaVirt, kDmaSize);
 

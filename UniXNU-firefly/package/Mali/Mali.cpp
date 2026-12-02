@@ -291,8 +291,13 @@ void l2Test() {
 // ========================================================================================================== M1: firmware and MCU
 
 extern "C" void pmap_set_cache_attributes(unsigned int pn, unsigned int attributes);
+static inline void maliSetCacheRange(uint64_t pa, size_t sz, unsigned int attr) {
+  const uint64_t mask = static_cast<uint64_t>(PAGE_SIZE) - 1;
+  for (uint64_t p = pa & ~mask; p < pa + sz; p += PAGE_SIZE)
+    pmap_set_cache_attributes(static_cast<unsigned int>(p >> PAGE_SHIFT), attr);
+}
 
-const unsigned char kFirmware[] = {
+__attribute__((section("__BOOTDATA,__firmware"))) const unsigned char kFirmware[] = {
 #include "mali_csffw.inc"
 };
 
@@ -321,7 +326,7 @@ bool memAlloc(Mem &m, size_t size) {
   const uint64_t pa = md->getPhysicalSegment(0, &length, kIOMemoryMapperNone);
   uint8_t *kva = static_cast<uint8_t *>(md->getBytesNoCopy());
   if (!kva || !pa || length < size || (pa & 0xfff)) { (void)md->complete(); md->release(); return false; }
-  for (uint64_t off = 0; off < size; off += 0x1000) pmap_set_cache_attributes(static_cast<unsigned int>((pa + off) >> 12), 0x6U);
+  maliSetCacheRange(pa, size, 0x6U);
   __asm__ volatile("dsb sy\n\tisb" ::: "memory");
   memset(kva, 0, size);
   __asm__ volatile("dsb sy" ::: "memory");
@@ -851,7 +856,7 @@ constexpr unsigned kJobSlots = 16, kJobBytes = kJobSlots * 8;   // Panthor pads 
 
 void memFree(Mem &m) {
   if (!m.md) return;
-  for (uint64_t off = 0; off < m.size; off += 0x1000) pmap_set_cache_attributes(static_cast<unsigned int>((m.pa + off) >> 12), 0x2U);   // VM_WIMG_DEFAULT
+  maliSetCacheRange(m.pa, m.size, 0x2U);   // VM_WIMG_DEFAULT
   __asm__ volatile("dsb sy\n\tisb" ::: "memory");
   (void)m.md->complete();
   m.md->release();
@@ -944,7 +949,7 @@ void boPoolInit() {
     const uint64_t pa = md->getPhysicalSegment(0, &length, kIOMemoryMapperNone);
     uint8_t *kva = static_cast<uint8_t *>(md->getBytesNoCopy());
     if (!kva || !pa || length < kGranule || (pa & (kGranule - 1))) { (void)md->complete(); md->release(); ++fails; continue; }
-    for (size_t off = 0; off < kGranule; off += 0x1000) pmap_set_cache_attributes(static_cast<unsigned int>((pa + off) >> 12), 0x6U);
+    maliSetCacheRange(pa, kGranule, 0x6U);
     g[n++] = PoolGranule{md, kva, pa, 0};
   }
   __asm__ volatile("dsb sy\n\tisb" ::: "memory");
@@ -969,8 +974,8 @@ void boFree(Bo *bo) {
   if (!bo) return;
   if (bo->pooled) { for (unsigned i = 0; i < bo->poolCount; ++i) gBoPool.g[bo->poolIdx[i]].used = 0; gBoPool.inUse -= bo->poolCount; IODeleteData(bo->poolIdx, unsigned, bo->poolCount); }
   if (!bo->host && !bo->pooled) {
-    for (size_t off = 0; bo->pages && off < bo->size; off += 0x1000)
-      if (bo->pages[off >> 12]) pmap_set_cache_attributes(static_cast<unsigned int>(bo->pages[off >> 12] >> 12), 0x2U);
+    for (size_t off = 0; bo->pages && off < bo->size; off += PAGE_SIZE)
+      if (bo->pages[off >> 12]) pmap_set_cache_attributes(static_cast<unsigned int>(bo->pages[off >> 12] >> PAGE_SHIFT), 0x2U);
     __asm__ volatile("dsb sy\n\tisb" ::: "memory");
   }
   if (bo->host) { (void)bo->host->complete(); bo->host->release(); }
@@ -1049,7 +1054,7 @@ Bo *boCreate(size_t size, void *owner) {
     for (IOByteCount in = 0; in + 0x1000 <= length && off < size; in += 0x1000, off += 0x1000) bo->pages[off >> 12] = pa + in;
   }
   if (!bo->kva) { boFree(bo); return nullptr; }
-  for (size_t off = 0; off < size; off += 0x1000) pmap_set_cache_attributes(static_cast<unsigned int>(bo->pages[off >> 12] >> 12), 0x6U);
+  for (size_t off = 0; off < size; off += PAGE_SIZE) pmap_set_cache_attributes(static_cast<unsigned int>(bo->pages[off >> 12] >> PAGE_SHIFT), 0x6U);
   __asm__ volatile("dsb sy\n\tisb" ::: "memory");
   memset(bo->kva, 0, size);
   __asm__ volatile("dsb sy" ::: "memory");
@@ -1145,7 +1150,7 @@ struct Ctx {
   Bo *heapPool;             // the tiler heap contexts of this address space (Panthor's heap pool): kMaxHeapsPerCtx of kHeapCtxStride bytes
   uint64_t heapPoolVa;
 };
-Ctx gCtx[kMaxCtx];
+Ctx *gCtx = nullptr;
 Ctx *gAsCtx[kAsCount];     // who holds which address space (0 is the MCU's and never handed out)
 uint64_t gUseClock;
 
@@ -1444,7 +1449,7 @@ struct Group {
   uint64_t serial;        // never repeats: tells a group from the one that had its place before (the display's fence)
 };
 uint64_t gGroupSerial;
-Group gGroup[kMaxGroupObjs];
+Group *gGroup = nullptr;
 Group *gSlotGroup[kMaxGroups];   // who sits in which slot
 uint32_t gSkipSlots;   // boot-arg mali-skipslot: a mask of CSG slots no group is put into (an experiment: a slot that never runs its jobs)
 
@@ -1940,7 +1945,7 @@ class MaliClient : public IOUserClient {
   void releaseAll();
   IOReturn dispatch(uint32_t selector, const uint8_t *in, uint32_t inSize, uint8_t *out, uint32_t outCap, uint32_t *outSize);
   IOReturn fenceWait(const mali_fence_wait_in &i, mali_fence_wait_out *o);
-  bool gopAllowed() const { return strcmp(ownerName, "backboardd") == 0; }
+  bool gopAllowed() const { return strcmp(ownerName, "backboardd") == 0 || strcmp(ownerName, "WindowServer") == 0; }
  public:
   const char *name() const { return ownerName; }
  private:
@@ -2147,6 +2152,7 @@ inline uint64_t cntvct() {
 // second, on any call. Says where the group stands (slot, address space, per queue: jobs done / given, ring extract / insert, what the firmware reports).
 void gpuStallScan() {
   static uint64_t last, since[kMaxGroupObjs], reported[kMaxGroupObjs];
+  static uint64_t lastDone[kMaxGroupObjs][8];
   static unsigned shown;
   if (shown >= 60) return;
   if (!gCallStatFreq) __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(gCallStatFreq));
@@ -2158,12 +2164,14 @@ void gpuStallScan() {
     if (!g || g->id == 0 || g->id > kMaxGroupObjs) continue;
     const unsigned idx = g->id - 1;
     bool pending = false;
-    for (unsigned q = 0; q < g->queues; ++q) {
-      const volatile uint64_t *done = reinterpret_cast<volatile uint64_t *>(g->sync.kva + q * 16);
-      if (*done < g->q[q].seqno) pending = true;
+    bool progressed = false;
+    for (unsigned q = 0; q < g->queues && q < 8; ++q) {
+      const uint64_t d = *reinterpret_cast<volatile uint64_t *>(g->sync.kva + q * 16);
+      if (d != lastDone[idx][q]) { lastDone[idx][q] = d; progressed = true; }
+      if (d < g->q[q].seqno) pending = true;
     }
     if (!pending) { since[idx] = 0; reported[idx] = 0; continue; }
-    if (!since[idx]) { since[idx] = now; continue; }
+    if (progressed || !since[idx]) { since[idx] = now; reported[idx] = 0; continue; }
     if (now - since[idx] < 2 * gCallStatFreq || (reported[idx] && now - reported[idx] < 4 * gCallStatFreq)) continue;
     reported[idx] = now;
     SlotView s;
@@ -2422,7 +2430,23 @@ IOReturn MaliClient::dispatch(uint32_t selector, const uint8_t *in, uint32_t inS
       const int act = groupActivate(*g);
       if (act > 0) return kIOReturnNotReady;   // every slot has a busy group in it: externalMethod waits and calls again
       if (act < 0) return kIOReturnNoResources;
-      if (!groupSubmit(*g, i.queue, i.cs_va, i.cs_size, i.latest_flush, &o.seqno)) return kIOReturnNoSpace;
+      const bool subOk = groupSubmit(*g, i.queue, i.cs_va, i.cs_size, i.latest_flush, &o.seqno);
+      {
+        static uint64_t burstWin = 0, burstCnt = 0, burstLogs = 0;
+        const uint64_t now = cntvct();
+        if (!gCallStatFreq) __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(gCallStatFreq));
+        if (!burstWin || now - burstWin >= gCallStatFreq) { burstWin = now; burstCnt = 0; }
+        ++burstCnt;
+        if ((!subOk || burstCnt == 300) && burstLogs < 16) {
+          ++burstLogs;
+          char pname[20] = {};
+          proc_selfname(pname, sizeof pname);
+          printf("mali: submit-burst proc=%s grp=%u q=%u sz=%u ok=%d cnt=%llu seq=%llu\n",
+                 pname, i.group, i.queue, i.cs_size, subOk ? 1 : 0,
+                 (unsigned long long)burstCnt, (unsigned long long)o.seqno);
+        }
+      }
+      if (!subOk) return kIOReturnNoSpace;
       PUT_OUT(mali_group_submit_out, o);
       return kIOReturnSuccess;
     }
@@ -2658,12 +2682,12 @@ MaliAccelerator::~MaliAccelerator() { static_cast<const AccelMeta *>(gAccelMeta)
 IOService *gAccelerator;
 
 void publishAccelerator() {
-  char plugin[32] = "NativeMaliMetal", klass[32] = "NativeMaliMetalDevice", grant[512] = "backboardd,iconservicesagen,Preferences,SpringBoard,PosterBoard,WidgetRenderer_D,AegirPoster,KaleidoscopePost,CollectionsPoste,PhotosPosterProv,MercuryPosterExt,GradientPosterEx,EmojiPosterExten,ExtragalacticPos,HelloPosterExten,PridePosterExten,UnityPosterExten";   // names are compared up to 16 characters: the wallpaper extensions render too (which of them is on the lock screen depends on the Data volume, so all of them are named)
+  char plugin[32] = "NativeMaliMetal", klass[32] = "NativeMaliMetalDevice", grant[512] = "WindowServer,backboardd,iconservicesagen,Preferences,SpringBoard,PosterBoard,WidgetRenderer_D,AegirPoster,KaleidoscopePost,CollectionsPoste,PhotosPosterProv,MercuryPosterExt,GradientPosterEx,EmojiPosterExten,ExtragalacticPos,HelloPosterExten,PridePosterExten,UnityPosterExten";   // names are compared up to 16 characters: the wallpaper extensions render too (which of them is on the lock screen depends on the Data volume, so all of them are named)
   PE_parse_boot_argn("mali-plugin", plugin, sizeof plugin);
   PE_parse_boot_argn("mali-plugin-grant", grant, sizeof grant);
-  const OSReturn loaded = OSKextLoadKextWithIdentifier("com.apple.iokit.IOGPUFamily");
+  const OSReturn loaded = OSKextLoadKextWithIdentifier("com.apple.iokit.IOGraphicsFamily");
   if (loaded) { printf("mali: metal: IOGPUFamily did not load (%#x)\n", loaded); return; }
-  const OSSymbol *name = OSSymbol::withCString("IOAcceleratorES");
+  const OSSymbol *name = OSSymbol::withCString("IOAccelerator");
   const OSMetaClass *parent = name ? OSMetaClass::getMetaClassWithName(name) : nullptr;
   OSSafeReleaseNULL(name);
   if (!parent) { printf("mali: metal: no IOAcceleratorES\n"); return; }
@@ -2688,7 +2712,7 @@ void publishAccelerator() {
 }
 
 void serviceRegister() {
-  char grant[512] = "gpu-test,backboardd,iconservicesagen,Preferences,SpringBoard,PosterBoard,WidgetRenderer_D,AegirPoster,KaleidoscopePost,CollectionsPoste,PhotosPosterProv,MercuryPosterExt,GradientPosterEx,EmojiPosterExten,ExtragalacticPos,HelloPosterExten,PridePosterExten,UnityPosterExten";
+  char grant[512] = "gpu-test,WindowServer,backboardd,iconservicesagen,Preferences,SpringBoard,PosterBoard,WidgetRenderer_D,AegirPoster,KaleidoscopePost,CollectionsPoste,PhotosPosterProv,MercuryPosterExt,GradientPosterEx,EmojiPosterExten,ExtragalacticPos,HelloPosterExten,PridePosterExten,UnityPosterExten";
   PE_parse_boot_argn("mali-grant", grant, sizeof grant);
   gService->setProperty("NativeSandboxGrantProcess", grant);
   gService->registerService();
@@ -2761,7 +2785,7 @@ extern "C" int mali_fence_take(uint64_t *entries, unsigned cap) {
     if (!gr.used || !gr.sync.kva) continue;
     // Only the render server's work is what a frame waits for: a poster extension or an app whose job is stalled (a GPU that waits on a
     // sync nobody signals, a group that is not running) must not hold the panel's frames back.
-    if (!gr.owner || strcmp(static_cast<MaliClient *>(gr.owner)->name(), "backboardd") != 0) continue;
+    const char *cname = gr.owner ? static_cast<MaliClient *>(gr.owner)->name() : nullptr; if (!cname || (strcmp(cname, "WindowServer") != 0 && strcmp(cname, "backboardd") != 0)) continue;
     for (unsigned q = 0; q < gr.queues; ++q) {
       const uint64_t done = *reinterpret_cast<volatile uint64_t *>(gr.sync.kva + q * 16);
       if (done >= gr.q[q].seqno) continue;
@@ -2781,7 +2805,7 @@ extern "C" int mali_fence_done(const uint64_t *entries, unsigned count) {
     for (unsigned g = 0; g < kMaxGroupObjs && !pending; ++g) {
       Group &gr = gGroup[g];
       if (!gr.used || !gr.sync.kva) continue;
-      if (!gr.owner || strcmp(static_cast<MaliClient *>(gr.owner)->name(), "backboardd") != 0) continue;
+      const char *cname = gr.owner ? static_cast<MaliClient *>(gr.owner)->name() : nullptr; if (!cname || (strcmp(cname, "WindowServer") != 0 && strcmp(cname, "backboardd") != 0)) continue;
       for (unsigned q = 0; q < gr.queues; ++q)
         if (*reinterpret_cast<volatile uint64_t *>(gr.sync.kva + q * 16) < gr.q[q].seqno) { pending = 1; break; }
     }
@@ -2881,6 +2905,9 @@ extern "C" void mali_start(void) {
   unsigned on = 0;
   if (!PE_parse_boot_argn("mali", &on, sizeof on) || !on) return;
   gLevel = on;
+  if (!gCtx) gCtx = static_cast<Ctx *>(IOMallocZeroData(sizeof(Ctx) * kMaxCtx));
+  if (!gGroup) gGroup = static_cast<Group *>(IOMallocZeroData(sizeof(Group) * kMaxGroupObjs));
+  if (!gCtx || !gGroup) { printf("mali: cannot allocate context/group tables\n"); return; }
   printf("mali: Mali-G610 bring-up, level %u\n", on);
   gPmu = reinterpret_cast<volatile uint32_t *>(ml_io_map(kPmuPhys, 0x400));
   gCru = reinterpret_cast<volatile uint32_t *>(ml_io_map(kCruPhys, 0x1000));

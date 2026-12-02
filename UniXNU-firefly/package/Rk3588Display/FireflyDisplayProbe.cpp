@@ -1,0 +1,582 @@
+// Minimal macOS Sequoia display probe for Firefly ROC-RK3588S-PC
+#include <IOKit/IOPlatformExpert.h>
+#include <IOKit/IODeviceMemory.h>
+#include <IOKit/IODeviceTreeSupport.h>
+#include <IOKit/IOLib.h>
+#include <kern/clock.h>
+#include <IOKit/IOUserClient.h>
+#include <libkern/c++/OSMetaClass.h>
+#include <libkern/c++/OSData.h>
+#include <libkern/c++/OSArray.h>
+#include <libkern/c++/OSKext.h>
+#include <libkern/OSKextLib.h>
+#include <kern/task.h>
+#include <pexpert/pexpert.h>
+#include <mach/kmod.h>
+
+extern "C" kmod_info_t g_kernel_kmod_info;
+extern "C" void native_legacy_display_static_init(void) __asm__("__GLOBAL__sub_I_NativeLegacyDisplay.cpp");
+extern "C" IOService *native_legacy_display_allocate(void);
+extern "C" void native_gop_presenter_static_init(void) __asm__("__GLOBAL__sub_I_NativeGOPPresenter.cpp");
+extern "C" IOService *native_gop_presenter_create(void);
+extern "C" void native_gop_presenter_set_source(IOService *presenter, IOService *nub);
+extern "C" bool native_gop_gpu_offer(IOService *, void *display, IOMemoryDescriptor *, uint64_t stride, uint32_t width, uint32_t height, uint32_t format);
+extern "C" void native_ethernet_static_init(void) __asm__("__GLOBAL__sub_I_NativeEthernet.cpp");
+extern "C" IOService *native_ethernet_allocate(void);
+extern "C" void mali_start(void);
+extern "C" void firefly_usb_adb_start(void);
+extern "C" void firefly_gmac1_start(void);
+extern "C" void firefly_hid_static_init(void) __asm__("__GLOBAL__sub_I_FireflyHid.cpp");
+extern "C" IOService *firefly_hid_create_and_start(void);
+
+static bool hidInitDone = false;
+static void firefly_hid_late_probe(void) {
+    if (hidInitDone) return;
+    hidInitDone = true;
+    int st = OSKextLoadKextWithIdentifier("com.apple.iokit.IOHIDFamily");
+    IOLog("FireflyHid: load IOHIDFamily=%d\n", st);
+    if (st != 0) return;
+    void *h = OSMetaClass::preModLoad(g_kernel_kmod_info.name);
+    if (!h) { IOLog("FireflyHid: preModLoad failed\n"); return; }
+    firefly_hid_static_init();
+    OSMetaClass::postModLoad(h);
+    firefly_hid_create_and_start();
+}
+extern "C" uint32_t native_legacy_surface_planes(OSObject *);
+extern "C" uint64_t native_legacy_surface_raw_stride(OSObject *);
+extern "C" uint64_t native_legacy_surface_plane_stride(OSObject *, uint32_t plane);
+extern "C" uint64_t native_legacy_surface_plane_offset(OSObject *, uint32_t plane);
+extern "C" uint64_t native_legacy_surface_plane_base(OSObject *, uint32_t plane);
+extern "C" uint64_t native_legacy_surface_base_offset(OSObject *);
+
+static uintptr_t gGopVa = 0;
+static uint64_t gGopLen = 0;
+static uint32_t gGopW = 0;
+static uint32_t gGopH = 0;
+static uint64_t gGopRowBytes = 0;
+
+static IOService *pendingLegacyDisplay = nullptr;
+static IOService *activeLegacyDisplay = nullptr;
+static IOService *activeGOPNub = nullptr;
+static bool displayStaticInitDone = false;
+static bool ethernetInitDone = false;
+
+extern "C" {
+volatile uint32_t native_legacy_stage = 0;
+volatile uint32_t native_legacy_guard_slot = 0;
+volatile uint64_t native_legacy_guard_object = 0;
+volatile uint64_t native_legacy_guard_caller = 0;
+volatile uint64_t native_legacy_transfers = 0;
+volatile uint64_t native_legacy_retirements = 0;
+volatile uint64_t native_legacy_clients = 0;
+
+__attribute__((noreturn)) void native_legacy_backend_guard(unsigned slot, void *obj, void *caller) {
+    native_legacy_guard_slot = slot;
+    native_legacy_guard_object = (uintptr_t)obj;
+    native_legacy_guard_caller = (uintptr_t)caller;
+    panic("FireflyDisplay: unimplemented IOMobileFramebufferLegacy slot %u obj=%p caller=%p", slot, obj, caller);
+}
+
+uint64_t native_legacy_surface_stride(OSObject *surface) {
+    if (!surface) return 0;
+    uint64_t raw = native_legacy_surface_raw_stride(surface);
+    uint32_t planes = native_legacy_surface_planes(surface);
+    uint64_t p0 = planes ? native_legacy_surface_plane_stride(surface, 0) : 0;
+    static uint32_t planarLogs = 0;
+    if (planes && planarLogs < 6) {
+        planarLogs++;
+        uint64_t off0 = native_legacy_surface_plane_offset(surface, 0);
+        uint64_t base0 = native_legacy_surface_plane_base(surface, 0);
+        uint64_t baseOff = native_legacy_surface_base_offset(surface);
+        IOLog("FireflyDisplay: planar surf=%p planes=%u raw=%llu p0=%llu p0_off=%llu p0_base=0x%llx base_off=%llu\n",
+              surface, planes, (unsigned long long)raw, (unsigned long long)p0,
+              (unsigned long long)off0, (unsigned long long)base0, (unsigned long long)baseOff);
+    }
+    return (p0 > raw) ? p0 : raw;
+}
+
+bool native_legacy_gop_mapping_observed(IOService *obj, IOMemoryMap *mapping, uint32_t width, uint32_t height) {
+    if (mapping && mapping->getVirtualAddress() != 0) {
+        gGopVa = (uintptr_t)mapping->getVirtualAddress();
+        gGopLen = (uint64_t)mapping->getLength();
+        gGopW = width;
+        gGopH = height;
+        PE_Video v = {};
+        gGopRowBytes = (PE_current_console(&v) == 0 && v.v_rowBytes >= (uint64_t)width * 4) ? v.v_rowBytes : (uint64_t)width * 4;
+    }
+    IOLog("FireflyDisplay: GOP mapped %ux%u va=%p pa=0x%llx len=0x%llx row=%llu obj=%p\n",
+          width, height, (void *)(mapping ? mapping->getVirtualAddress() : 0),
+          (unsigned long long)(mapping ? mapping->getPhysicalAddress() : 0),
+          (unsigned long long)(mapping ? mapping->getLength() : 0),
+          (unsigned long long)gGopRowBytes, obj);
+    return mapping && mapping->getVirtualAddress() != 0;
+}
+
+void native_legacy_registration_observed(IOService *display) {
+    IOLog("FireflyDisplay: NativeLegacyDisplay registered (%p)\n", display);
+}
+
+void native_legacy_swap_stage(unsigned stage) {
+    native_legacy_stage = stage;
+}
+
+void native_legacy_client_enter(task_t task, uint32_t type) {
+    (void)task; (void)type;
+}
+
+void native_legacy_client_observed(IOReturn status, IOUserClient *client) {
+    native_legacy_clients = native_legacy_clients + 1;
+    if (native_legacy_clients <= 4 || status != kIOReturnSuccess) {
+        IOLog("FireflyDisplay: newUserClient #%llu status=0x%x client=%p\n",
+              (unsigned long long)native_legacy_clients, (unsigned)status, client);
+    }
+}
+
+void native_legacy_pm_observed(unsigned step, IOReturn status, unsigned long ordinal) {
+    IOLog("FireflyDisplay: PM step=%u status=0x%x ordinal=%lu\n", step, (unsigned)status, ordinal);
+}
+
+void native_legacy_frame_observed(unsigned kind, uint64_t count, uint64_t minx, uint64_t miny, uint64_t maxx, uint64_t maxy) {
+    static uint32_t logs = 0;
+    if (logs < 6) {
+        logs++;
+        IOLog("FireflyDisplay: frame kind=%u nonblack=%llu bbox=(%llu,%llu..%llu,%llu)\n",
+              kind, (unsigned long long)count, (unsigned long long)minx, (unsigned long long)miny,
+              (unsigned long long)maxx, (unsigned long long)maxy);
+    }
+}
+
+void native_legacy_frame_colors_observed(const uint32_t *colors, const uint64_t *counts, uint64_t other) {
+    static uint32_t logs = 0;
+    if (logs < 6 && colors && counts) {
+        logs++;
+        IOLog("FireflyDisplay: frame colors [0x%08x:%llu 0x%08x:%llu 0x%08x:%llu 0x%08x:%llu other=%llu]\n",
+              colors[0], (unsigned long long)counts[0], colors[1], (unsigned long long)counts[1],
+              colors[2], (unsigned long long)counts[2], colors[3], (unsigned long long)counts[3],
+              (unsigned long long)other);
+    }
+}
+
+/* FIREFLY_SWAP_REJECT_DETAIL FIREFLY_SWAP_REJECT_V2 */
+extern "C" uint64_t native_legacy_surface_width(OSObject *), native_legacy_surface_height(OSObject *);
+extern "C" uint32_t native_legacy_surface_format(OSObject *), native_legacy_surface_planes(OSObject *);
+void native_legacy_swap_validation_observed(bool accepted, unsigned reason, const void *request, const void *surface) {
+    static uint32_t rejectedLogs = 0, acceptedLogs = 0;
+    if (!accepted) {
+        rejectedLogs++;
+        if (rejectedLogs <= 12 || (rejectedLogs % 50) == 0) {
+            if (request) {
+                const uint8_t *b = reinterpret_cast<const uint8_t *>(request);
+                uint32_t upd = 0, dis = 0, bg = 0, dw = 0, dh = 0, o0 = 0, o1 = 0, o2 = 0;
+                uint32_t r0[4] = {}, r1[4] = {};
+                OSObject *s[4] = {};
+                memcpy(&upd, b + 792, 4); memcpy(&dis, b + 796, 4); memcpy(&bg, b + 800, 4);
+                memcpy(&o0, b + 804, 4); memcpy(&o1, b + 808, 4); memcpy(&o2, b + 812, 4);
+                memcpy(&dw, b + 816, 4); memcpy(&dh, b + 820, 4);
+                memcpy(r0, b + 17, 16); memcpy(r1, b + 81, 16);
+                memcpy(s, b + 2632, sizeof(s));
+                uint64_t s0w = s[0] ? native_legacy_surface_width(s[0]) : 0, s0h = s[0] ? native_legacy_surface_height(s[0]) : 0;
+                uint32_t s0f = s[0] ? native_legacy_surface_format(s[0]) : 0, s0p = s[0] ? native_legacy_surface_planes(s[0]) : 0;
+                uint64_t s1w = s[1] ? native_legacy_surface_width(s[1]) : 0, s1h = s[1] ? native_legacy_surface_height(s[1]) : 0;
+                uint32_t s1f = s[1] ? native_legacy_surface_format(s[1]) : 0, s1p = s[1] ? native_legacy_surface_planes(s[1]) : 0;
+                IOLog("FireflyDisplay: validateSwap rejected #%u reason=%u s0=%p(%llux%llu/0x%x/p%u) s1=%p(%llux%llu/0x%x/p%u) s2=%p s3=%p upd=0x%x dis=0x%x bg=0x%x opt=[%x,%x,%x] dims=%ux%u r0=(%u,%u,%u,%u) r1=(%u,%u,%u,%u)\n",
+                      rejectedLogs, reason,
+                      s[0], (unsigned long long)s0w, (unsigned long long)s0h, s0f, s0p,
+                      s[1], (unsigned long long)s1w, (unsigned long long)s1h, s1f, s1p,
+                      s[2], s[3], upd, dis, bg, o0, o1, o2, dw, dh,
+                      r0[0], r0[1], r0[2], r0[3], r1[0], r1[1], r1[2], r1[3]);
+            } else {
+                IOLog("FireflyDisplay: validateSwap rejected #%u reason=%u req=0 surf=%p\n", rejectedLogs, reason, surface);
+            }
+        }
+    } else if (accepted && acceptedLogs < 5) {
+        acceptedLogs++;
+        IOLog("FireflyDisplay: validateSwap ACCEPTED #%u reason=%u req=%p surf=%p\n", acceptedLogs, reason, request, surface);
+    }
+}
+
+void native_legacy_surface_rejected(uint64_t w, uint64_t h, uint32_t fmt, uint32_t planes, uint64_t stride, uint64_t alloc, uint64_t len) {
+    static uint32_t logs = 0;
+    if (logs < 8) {
+        logs++;
+        IOLog("FireflyDisplay: surface rejected %llux%llu fmt=0x%x planes=%u stride=%llu alloc=%llu len=%llu\n",
+              (unsigned long long)w, (unsigned long long)h, fmt, planes,
+              (unsigned long long)stride, (unsigned long long)alloc, (unsigned long long)len);
+    }
+}
+
+bool native_legacy_prepare_scanout(void) {
+    return true;
+}
+
+static void firefly_sample_gop(uint64_t xferNum) {
+    if (!gGopVa || !gGopW || !gGopH || gGopRowBytes < (uint64_t)gGopW * 4 || gGopLen < gGopRowBytes * gGopH) return;
+    uint32_t nonblack = 0, total = 0;
+    uint32_t minx = gGopW, miny = gGopH, maxx = 0, maxy = 0;
+    uint32_t colors[4] = {0, 0, 0, 0};
+    uint32_t counts[4] = {0, 0, 0, 0};
+    uint32_t used = 0, other = 0;
+    for (uint32_t y = 0; y < gGopH; y += 4) {
+        const volatile uint32_t *row = reinterpret_cast<const volatile uint32_t *>(gGopVa + (uint64_t)y * gGopRowBytes);
+        for (uint32_t x = 0; x < gGopW; x += 4) {
+            uint32_t px = row[x];
+            total++;
+            if (px & 0x00ffffffU) {
+                nonblack++;
+                if (x < minx) minx = x;
+                if (y < miny) miny = y;
+                if (x > maxx) maxx = x;
+                if (y > maxy) maxy = y;
+            }
+            uint32_t i = 0;
+            while (i < used && colors[i] != px) i++;
+            if (i < used) counts[i]++;
+            else if (used < 4) { colors[used] = px; counts[used] = 1; used++; }
+            else other++;
+        }
+    }
+    IOLog("FireflyDisplay: scanout #%llu sample=%u/%u bbox=(%u,%u..%u,%u) colors=[0x%08x:%u 0x%08x:%u 0x%08x:%u 0x%08x:%u other=%u]\n",
+          (unsigned long long)xferNum, nonblack, total, minx, miny, maxx, maxy,
+          colors[0], counts[0], colors[1], counts[1], colors[2], counts[2], colors[3], counts[3], other);
+}
+
+bool firefly_get_gop(uintptr_t *va, uint32_t *w, uint32_t *h, uint64_t *row, uint64_t *len) {
+    if (!gGopVa || !gGopW || !gGopH || gGopRowBytes < (uint64_t)gGopW * 4 || gGopLen < gGopRowBytes * gGopH) return false;
+    if (va) *va = gGopVa;
+    if (w) *w = gGopW;
+    if (h) *h = gGopH;
+    if (row) *row = gGopRowBytes;
+    if (len) *len = gGopLen;
+    return true;
+}
+
+void native_legacy_transfer_observed(IOReturn status, const void *request, uint64_t bytes) {
+    native_legacy_transfers = native_legacy_transfers + 1;
+    uint64_t n = native_legacy_transfers;
+    if (n <= 5 || n == 20 || (n % 60) == 0 || status != kIOReturnSuccess) {
+        IOLog("FireflyDisplay: transfer #%llu status=0x%x req=%p bytes=%llu\n",
+              (unsigned long long)n, (unsigned)status, request, (unsigned long long)bytes);
+        if (status == kIOReturnSuccess && (n <= 3 || n == 5 || n == 20 || n == 60 || n == 120 || (n % 240) == 0)) {
+            firefly_sample_gop(n);
+        }
+    }
+}
+
+void native_legacy_copy_timing_observed(uint64_t ticks, uint64_t bytes) {
+    (void)ticks; (void)bytes;
+}
+
+void native_legacy_retirement_observed(IOService *display) {
+    (void)display;
+    native_legacy_retirements = native_legacy_retirements + 1;
+}
+
+bool native_legacy_gpu_offer(void *display, IOMemoryDescriptor *memory, uint64_t stride, uint32_t width, uint32_t height, uint32_t format) {
+    (void)display; (void)memory; (void)stride; (void)width; (void)height; (void)format;
+    return false;
+}
+
+void native_legacy_gpu_fallback_observed(int status) {
+    (void)status;
+}
+
+void native_legacy_vsync_observed(unsigned event, unsigned hz) {
+    if (event == 4 || event == 5) {
+        IOLog("FireflyDisplay: vsync event=%u hz=%u\n", event, hz);
+    }
+}
+
+bool native_gpu_trace_enabled(void) { return false; }
+void native_gpu_trace_record(uint32_t a, uint32_t b, uint64_t c, uint64_t d, uint64_t e, uint64_t f, uint64_t g, uint64_t h) {
+    (void)a; (void)b; (void)c; (void)d; (void)e; (void)f; (void)g; (void)h;
+}
+extern "C" int mali_fence_take(uint64_t *entries, unsigned cap);
+extern "C" int mali_fence_done(const uint64_t *entries, unsigned count);
+extern "C" void mali_fence_describe(const uint64_t *entries, unsigned count);
+
+static constexpr unsigned kMaliFenceCap = 24;
+static uint64_t gMaliFenceEntries[3 * kMaliFenceCap] = {};
+static uint32_t gMaliFenceSeq = 0;
+static bool gMaliFenceWaiting = false;
+static bool gMaliFenceSnapped = false;
+static unsigned gMaliFenceCount = 0;
+static uint64_t gMaliFenceStartAbs = 0;
+static uint32_t gMaliFenceWaits = 0;
+static uint32_t gMaliFenceTimeouts = 0;
+
+bool native_adreno_fences_detail(uint32_t *submitted, uint32_t *retired, uint32_t *detail) {
+    if (detail) { detail[0] = 0; detail[1] = 0; detail[2] = 0; }
+    unsigned disableFence = 0;
+    PE_parse_boot_argn("firefly-no-mali-fence", &disableFence, sizeof(disableFence));
+    if (disableFence == 1) {
+        if (submitted) *submitted = gMaliFenceSeq;
+        if (retired) *retired = gMaliFenceSeq;
+        return true;
+    }
+
+    if (!gMaliFenceWaiting) {
+        const int n = mali_fence_take(gMaliFenceEntries, kMaliFenceCap);
+        if (n == 0) {
+            if (submitted) *submitted = gMaliFenceSeq;
+            if (retired) *retired = gMaliFenceSeq;
+            return true;
+        }
+        gMaliFenceWaiting = true;
+        gMaliFenceStartAbs = mach_absolute_time();
+        if (n == -1) {
+            gMaliFenceSnapped = false;
+            gMaliFenceCount = 0;
+        } else {
+            gMaliFenceSnapped = true;
+            gMaliFenceCount = (n < 0) ? ~0u : static_cast<unsigned>(n);
+        }
+        if (submitted) *submitted = gMaliFenceSeq + 1;
+        if (retired) *retired = gMaliFenceSeq;
+        return true;
+    }
+
+    if (!gMaliFenceSnapped) {
+        const int n = mali_fence_take(gMaliFenceEntries, kMaliFenceCap);
+        if (n == 0) {
+            gMaliFenceWaiting = false;
+            ++gMaliFenceSeq;
+            if (submitted) *submitted = gMaliFenceSeq;
+            if (retired) *retired = gMaliFenceSeq;
+            return true;
+        }
+        if (n != -1) {
+            gMaliFenceSnapped = true;
+            gMaliFenceCount = (n < 0) ? ~0u : static_cast<unsigned>(n);
+        }
+    }
+
+    if (gMaliFenceSnapped) {
+        const int done = mali_fence_done(gMaliFenceEntries, gMaliFenceCount);
+        if (done == 1) {
+            uint64_t ns = 0;
+            absolutetime_to_nanoseconds(mach_absolute_time() - gMaliFenceStartAbs, &ns);
+            ++gMaliFenceWaits;
+            if (gMaliFenceWaits <= 5 || (gMaliFenceWaits % 120) == 0) {
+                IOLog("FireflyVop: mali-fence #%u synced in %llu us (queues=%u timeouts=%u)\n",
+                      gMaliFenceWaits, (unsigned long long)(ns / 1000ULL),
+                      gMaliFenceCount == ~0u ? 99u : gMaliFenceCount, gMaliFenceTimeouts);
+            }
+            gMaliFenceWaiting = false;
+            gMaliFenceSnapped = false;
+            ++gMaliFenceSeq;
+            if (submitted) *submitted = gMaliFenceSeq;
+            if (retired) *retired = gMaliFenceSeq;
+            return true;
+        }
+    }
+
+    uint64_t ns = 0;
+    absolutetime_to_nanoseconds(mach_absolute_time() - gMaliFenceStartAbs, &ns);
+    if (ns >= 250000000ULL) {
+        ++gMaliFenceTimeouts;
+        if (gMaliFenceSnapped) mali_fence_describe(gMaliFenceEntries, gMaliFenceCount);
+        gMaliFenceWaiting = false;
+        gMaliFenceSnapped = false;
+        ++gMaliFenceSeq;
+        if (submitted) *submitted = gMaliFenceSeq;
+        if (retired) *retired = gMaliFenceSeq;
+        return true;
+    }
+
+    if (submitted) *submitted = gMaliFenceSeq + 1;
+    if (retired) *retired = gMaliFenceSeq;
+    return true;
+}
+
+bool native_adreno_fences(uint32_t *submitted, uint32_t *retired) {
+    // Pure read-only telemetry query (called by NativeLegacyDisplay::note());
+    // do not mutate the Mali fence state machine used by gpuWrote().
+    if (submitted) *submitted = gMaliFenceWaiting ? (gMaliFenceSeq + 1) : gMaliFenceSeq;
+    if (retired) *retired = gMaliFenceSeq;
+    return true;
+}
+bool native_ufs_dpu_map(void *a, void *b, void *c, void *d) { (void)a; (void)b; (void)c; (void)d; return false; }
+bool native_ufs_dpu_state(void *a, void *b) { (void)a; (void)b; return false; }
+
+void native_legacy_display_probe(void) {
+    if (displayStaticInitDone) return;
+    displayStaticInitDone = true;
+
+    int avStatus = OSKextLoadKextWithIdentifier("com.apple.iokit.IOAVFamily");
+    int mfbStatus = OSKextLoadKextWithIdentifier("com.apple.iokit.IOMobileGraphicsFamily");
+    IOLog("FireflyDisplay: early probe IOAVFamily=%d IOMobileGraphicsFamily=%d\n", avStatus, mfbStatus);
+    if (mfbStatus != 0) return;
+
+    void *handle = OSMetaClass::preModLoad(g_kernel_kmod_info.name);
+    if (!handle) {
+        IOLog("FireflyDisplay: preModLoad failed\n");
+        return;
+    }
+    native_legacy_display_static_init();
+    native_gop_presenter_static_init();
+    OSReturn postStatus = OSMetaClass::postModLoad(handle);
+    IOLog("FireflyDisplay: postModLoad=%d\n", (int)postStatus);
+    if (postStatus != kOSReturnSuccess) return;
+
+    PE_Video video = {};
+    int vret = PE_current_console(&video);
+    IOLog("FireflyDisplay: PE_current_console ret=%d base=0x%lx %lux%lu depth=%lu row=%lu disp=%lu rot=%lu\n",
+          vret, video.v_baseAddr, video.v_width, video.v_height, video.v_depth, video.v_rowBytes, video.v_display, video.v_rotate);
+    if (vret || !video.v_baseAddr || !video.v_width || !video.v_height || video.v_depth != 32) return;
+
+    IOService *display = native_legacy_display_allocate();
+    if (!display) {
+        IOLog("FireflyDisplay: allocate failed\n");
+        return;
+    }
+    uint32_t sz = display->getMetaClass()->getClassSize();
+    bool parentOk = display->metaCast("IOMobileFramebufferLegacy") && display->metaCast("IOMobileFramebuffer") && display->metaCast("IOService");
+    bool initOk = display->init();
+    IOLog("FireflyDisplay: alloc=%p size=0x%x parentOk=%d initOk=%d\n", display, sz, parentOk ? 1 : 0, initOk ? 1 : 0);
+    if (initOk && parentOk) {
+        pendingLegacyDisplay = display;
+    } else {
+        display->release();
+    }
+}
+
+static void native_ethernet_late_probe(void) {
+    if (ethernetInitDone) return;
+    ethernetInitDone = true;
+    uint32_t wantEth = 0;
+    if (!PE_parse_boot_argn("ethernet", &wantEth, sizeof(wantEth)) || !wantEth) return;
+
+    int netStatus = OSKextLoadKextWithIdentifier("com.apple.iokit.IONetworkingFamily");
+    IOLog("FireflyNet: load IONetworkingFamily=%d\n", netStatus);
+    if (netStatus != 0) return;
+
+    void *handle = OSMetaClass::preModLoad(g_kernel_kmod_info.name);
+    if (!handle) {
+        IOLog("FireflyNet: preModLoad failed\n");
+        return;
+    }
+    native_ethernet_static_init();
+    OSReturn postStatus = OSMetaClass::postModLoad(handle);
+    IOLog("FireflyNet: postModLoad=%d\n", (int)postStatus);
+    if (postStatus != kOSReturnSuccess) return;
+
+    IOService *parent = IOService::getResourceService();
+    IOService *nub = new IOService;
+    IOService *eth = native_ethernet_allocate();
+    bool ok = false;
+    if (parent && nub && eth && nub->init() && eth->init()) {
+        nub->setName("ethernet0");
+        static const uint8_t kBuiltIn = 1;
+        OSData *bi = OSData::withBytes(&kBuiltIn, sizeof(kBuiltIn));
+        if (bi) {
+            nub->setProperty("built-in", bi);
+            bi->release();
+        }
+        if (nub->attach(parent) && nub->start(parent)) {
+            eth->setName("NativeEthernet");
+            if (eth->attach(nub) && eth->start(nub)) {
+                ok = true;
+            } else {
+                eth->detach(nub);
+                nub->stop(parent);
+                nub->detach(parent);
+            }
+        }
+    }
+    IOLog("FireflyNet: start ok=%d nub=%p eth=%p\n", ok ? 1 : 0, nub, eth);
+    if (!ok) {
+        OSSafeReleaseNULL(eth);
+        OSSafeReleaseNULL(nub);
+    }
+}
+
+void native_legacy_display_late_probe(void) {
+    IOService *display = pendingLegacyDisplay;
+    pendingLegacyDisplay = nullptr;
+    if (display) {
+        int surfStatus = OSKextLoadKextWithIdentifier("com.apple.iokit.IOSurface");
+        OSDictionary *matching = IOService::serviceMatching("IOSurfaceRoot");
+        IOService *surface = matching ? IOService::waitForMatchingService(matching, 5000000000ULL) : nullptr;
+        bool surfaceFound = (surface != nullptr);
+        OSSafeReleaseNULL(surface);
+        OSSafeReleaseNULL(matching);
+
+        PE_Video video = {};
+        int vret = PE_current_console(&video);
+        IOLog("FireflyDisplay: late probe IOSurface=%d root=%d console=%d base=0x%lx %lux%lu\n",
+              surfStatus, surfaceFound ? 1 : 0, vret, video.v_baseAddr, video.v_width, video.v_height);
+        if (surfStatus == 0 && surfaceFound && vret == 0 && video.v_baseAddr && video.v_width && video.v_height && video.v_depth == 32) {
+            IOService *parent = IOService::getResourceService();
+            IOService *nub = new IOService;
+            IODeviceMemory *mem = IODeviceMemory::withRange(video.v_baseAddr, video.v_rowBytes * video.v_height);
+            const OSObject *memObj = mem;
+            OSArray *memArray = mem ? OSArray::withObjects(&memObj, 1) : nullptr;
+            bool ok = false;
+            bool dtAttached = false;
+            bool probeOk = false;
+            IORegistryEntry *dtParent = nullptr;
+            if (parent && nub && memArray && nub->init()) {
+                nub->setName("NativeGOPFramebuffer");
+                nub->setDeviceMemory(memArray);
+                if (nub->attach(parent) && nub->start(parent)) {
+                    dtParent = IORegistryEntry::fromPath("/arm-io", gIODTPlane);
+                    const char devType[] = "display-subsystem";
+                    OSData *typeData = OSData::withBytes(devType, sizeof(devType));
+                    if (dtParent && typeData && nub->setProperty("device_type", typeData)) {
+                        nub->setName("gop-display", gIODTPlane);
+                        dtAttached = nub->attachToParent(dtParent, gIODTPlane);
+                    }
+                    OSSafeReleaseNULL(typeData);
+                    display->setName("AppleCLCD");
+                    SInt32 score = 0;
+                    probeOk = dtAttached && (display->probe(nub, &score) == display);
+                    if (probeOk && display->attach(nub) && display->start(nub)) {
+                        activeGOPNub = nub;
+                        activeLegacyDisplay = display;
+                        ok = true;
+                        // Sequoia 15.8.3 IODisplay is abstract (alloc()==NULL); attach concrete AppleDisplay subclass for CoreDisplay EDID/ContainerID.
+                        OSReturn gfxLoad = OSKextLoadKextWithIdentifier("com.apple.iokit.IOGraphicsFamily");
+                        OSObject *dispObj = (gfxLoad == kOSReturnSuccess || gfxLoad == kOSKextReturnStartStopError)
+                            ? OSMetaClass::allocClassWithName("AppleDisplay") : nullptr;
+                        IOService *dispSvc = OSDynamicCast(IOService, dispObj);
+                        OSData *edid = OSDynamicCast(OSData, display->getProperty("NativeDisplayEDID"));
+                        bool edidAttached = false;
+                        if (dispSvc && edid && edid->getLength() >= 12 && dispSvc->init()) {
+                            const uint8_t *b = static_cast<const uint8_t *>(edid->getBytesNoCopy());
+                            dispSvc->setProperty("IODisplayEDID", edid);
+                            dispSvc->setProperty("DisplayVendorID", (unsigned long long)((b[8] << 8) | b[9]), 32);
+                            dispSvc->setProperty("DisplayProductID", (unsigned long long)(b[10] | (b[11] << 8)), 32);
+                            dispSvc->setName("NativeDisplay");
+                            edidAttached = dispSvc->attach(display);
+                        }
+                        IOLog("FireflyDisplay: AppleDisplay attached=%d (kext=%d obj=%p edid=%p)\n",
+                              edidAttached ? 1 : 0, (int)gfxLoad, dispObj, edid);
+                        OSSafeReleaseNULL(dispObj);
+                    } else {
+                        display->detach(nub);
+                        if (dtAttached && dtParent) nub->detachFromParent(dtParent, gIODTPlane);
+                        nub->stop(parent);
+                        nub->detach(parent);
+                    }
+                }
+            }
+            OSSafeReleaseNULL(dtParent);
+            IOLog("FireflyDisplay: late start dt=%d probe=%d ok=%d nub=%p display=%p\n",
+                  dtAttached ? 1 : 0, probeOk ? 1 : 0, ok ? 1 : 0, nub, display);
+            OSSafeReleaseNULL(memArray);
+            OSSafeReleaseNULL(mem);
+            if (!ok) {
+                OSSafeReleaseNULL(nub);
+                display->release();
+            }
+        } else {
+            display->release();
+        }
+    }
+
+    firefly_gmac1_start();
+    mali_start();
+    firefly_usb_adb_start();
+    firefly_hid_late_probe();
+}
+}

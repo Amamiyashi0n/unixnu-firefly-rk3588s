@@ -83,13 +83,20 @@
   - Added permanent `[[entry]]` `action = "reset"` (`Reboot (Cold Reset)`) to `unixnu.toml` in `package-probe.sh` so UEFI menu fallback can always be remotely cold-reset by sending `2`.
   - Hardware-verified on Probe 168 (`inventory/sequoia-probe-168-4gib-low-dma-pool-20261202.log`): `hw.memsize = 4261412864` (4064 MiB), `hw.ncpu = 5`, **zero memory compression (`Compressions: 0`, `Decompressions: 0`)**, `1.11 GiB` free + `1.70 GiB` file cache, `Pageins` dropped from `151,054` to `85,002`, APFS `dyld_shared_cache` 32M read jumped to **28.2 MB/s**, kernel eMMC 512 KiB DMA **241 MiB/s**, VOP2 40-bit IOMMU 240+ flips (`remaps=3 zap_to=0`), GMAC1 PHY (`0x001c:0xc878`), OHCI HID (`1a81:101c`), Type-C ADB, and `WindowServer` all operational with zero panics.
 
+- **VOP2 `Esmart3` Zero-Copy Hardware Cursor, AXI1 Read-ID Separation & Out-of-Order `TAILQ` Swap Retirement (2026-12-02, Probes 169–175):**
+  - Disabled crashing `com.apple.iomfb_bics_daemon` on the Data volume (`/private/var/db/com.apple.xpc.launchd/disabled.plist`), raised Mali buffer pool to `mali-pool=512` (`256 x 2 MiB` granules), and replaced the 8-slot swap ring with file-scope `gFireflyValidated[256]` (keeping `sizeof(NativeLegacyDisplay) == 0x1d38`).
+  - Brought up RK3588 VOP2 `Esmart3` (`+0x1e00`) as `VP2` topmost hardware cursor plane (`layer=7`, premultiplied alpha `mixer=6`) over `Esmart2`, and resolved the AXI1 read-channel `ARID` collision causing `POST_BUF_EMPTY` HDMI top-strip truncation by assigning distinct read IDs (`Esmart2` `0x1c04 = 0x0000b0a0`, `Esmart3` `0x1e04 = 0x0000d0c0`), setting `0x1e08 = 0x2`, and syncing `SMART_DLY_NUM = 0x17171717` (`vp2int = 0x0`, zero underflows).
+  - Reverse-engineered `24H241` `IOMobileGraphicsFamily` (`swap_end` @ `0xfffffe000c0c26d8`), proving cursor `layer1` swaps prepend (`TAILQ_INSERT_HEAD`) to `self + 5744` ahead of in-flight `layer0` `latchRequest`s; upgraded `activateOnlyPendingSwap()` in `OriginalLegacyFramebufferABI.h` to general BSD `TAILQ` arbitrary-position unlink with `finishTransfer()` fail-safe cleanup, `ffCursorExplicitHide` cumulative mask check, and monotonic `gFireflyLastCursorSwapId` guard.
+  - Hardened `FireflyHid::ohciIntIn()` to clear `ED.headP.Halted` on OHCI `DataToggleMismatch` (`cc == 3`), and implemented hands-free remote reboot + non-blocking `500 Hz` U-Boot catch + Safe Linux auto-flash.
+  - Hardware-verified on Probe 175 (`inventory/sequoia-probe-175-hw-cursor-tailq-smooth-20261202.log`, SHA-256 `8a73899394876d54b8382058fc1b28aa43d4fe4462bc2123be5de68ce9f6e9df`): physical USB mouse (`1c4f:0034` on `OHCI1` hub port 2) drives smooth 60 Hz hardware cursor movement across the macOS Sequoia login screen (`kickCursor #540+`, `flip #1080+`, `Swap Queue = 0`, `vp2int = 0x0`, `retireSwap failed = 0`, `swap-timeout = 0`, `WindowServer` steady at `16.4%` CPU).
+
 ## Prioritized Next Steps
 
-1. **USB Host & HID (Keyboard/Mouse) Bring-up**
-   - Enable RK3588S USB Host (`usbhost_dwc3_0 @ 0xfcd00000` or EHCI/OHCI `0xfc800000` / `0xfc880000`) for USB keyboard/mouse login into `Firefly macOS` desktop, or configure `com.apple.loginwindow` auto-login via `adb shell`.
-2. **Real Networking (GMAC1 RTL8211F or USB Ethernet)**
-   - Replace placeholder `NativeEthernet.cpp` with real RK3588 GMAC1 RX/TX or USB RNDIS/ECM networking.
-3. **Display Performance (VOP2 Direct Scanout)**
-   - Port/enable RK3588 VOP2 zero-copy IOMMU scanout (`Rk3588VopDirect`) on top of the working HDMI0 VP2/Esmart2 pipeline to replace CPU GOP copy.
-4. **Persist Default Boot & Watchdog Tuning**
-   - Update `/boot/extlinux/extlinux.conf` to boot the verified `uefi-sequoia-fileset.img` + `sequoia-probe.img` directly while keeping Safe Linux (`/rk-kernel-no-userdata.dtb`) as a recovery entry, and extend `wdt-kick` beyond 1800 s when needed.
+1. **Interactive Login & Desktop Session Validation**
+   - Complete physical USB keyboard + mouse login through `SecurityAgent` / `loginwindow` into the full macOS Sequoia Aqua desktop session and profile steady-state app rendering on Mali-G610 + VOP2 dual-plane scanout.
+2. **USB 2.0 High-Speed (EHCI) & XHCI Host Expansion**
+   - Extend USB host support beyond OHCI Full/Low-Speed HID to EHCI/DWC3 Host for High-Speed USB storage, audio DACs, and hubs.
+3. **Audio & Wireless Bring-up**
+   - Port HDMI0 I2S/audio output or onboard codec and evaluate PCIe/SDIO/USB Wi-Fi + Bluetooth adapters on Sequoia.
+4. **Persist Default Boot & Watchdog Service**
+   - Optionally switch `/boot/extlinux/extlinux.conf` default entry to `uefi-sequoia-fileset.img` + `sequoia-probe.img` while keeping Safe Linux (`/rk-kernel-no-userdata.dtb`) as fallback, and move steady-state watchdog feeding to a lightweight userspace daemon.
