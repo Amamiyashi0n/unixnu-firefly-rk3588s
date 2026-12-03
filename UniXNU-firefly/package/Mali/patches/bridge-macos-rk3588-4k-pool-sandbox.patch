@@ -1,0 +1,63 @@
+--- a/plugin-macos/NativeBridgeMetalFrontend.mm
++++ b/plugin-macos/NativeBridgeMetalFrontend.mm
+@@ -1155,8 +1155,10 @@
+  }
+  if(!all) {
+   const bool srv=nativeIsRenderServer();
+-  const size_t maxCount=srv?24u:4u;
+-  const uint64_t maxBytes=srv?(64ull<<20):(16ull<<20);
++  const char *prog=getprogname();
++  const bool media=prog && (!strncmp(prog,"VTDecoderXPCServ",16) || !strncmp(prog,"WallpaperVideoEx",16) || !strncmp(prog,"WallpaperSequoia",16));
++  const size_t maxCount=srv?24u:(media?8u:4u);
++  const uint64_t maxBytes=srv?(64ull<<20):(media?(64ull<<20):(16ull<<20));
+   while(gHeldImports.size()>maxCount || (totalBytes>maxBytes && gHeldImports.size()>1)) {
+    auto oldest=gHeldImports.begin();
+    for(auto it=gHeldImports.begin();it!=gHeldImports.end();++it) {
+@@ -1172,7 +1174,9 @@
+  std::vector<NBBuffer *> gone;
+  {std::lock_guard<std::mutex> lock(gSurfaceImportLock);pruneHeldImports(all,gone);}
+  gone.clear();
+- if(!all && !nativeIsRenderServer() && gDevice && nmb_device_current_allocated_size(gDevice)>(40ull<<20)) {
++ const char *tprog=getprogname();
++ const uint64_t purgeCap=(tprog && (!strncmp(tprog,"VTDecoderXPCServ",16) || !strncmp(tprog,"WallpaperVideoEx",16) || !strncmp(tprog,"WallpaperSequoia",16)))?(72ull<<20):(40ull<<20);
++ if(!all && !nativeIsRenderServer() && gDevice && nmb_device_current_allocated_size(gDevice)>purgeCap) {
+   (void)nmb_device_purge(gDevice,0,0);
+   (void)nmb_device_release_kept_memory(gDevice);
+  }
+--- a/bridge-macos/src/NativeMetalObjects.rs
++++ b/bridge-macos/src/NativeMetalObjects.rs
+@@ -261,9 +261,13 @@
+         }
+         // SAFETY: the caller's contract.
+         let (loader, cache) = unsafe { (CStr::from_ptr(loader), CStr::from_ptr(cache)) };
++        let cache_str = cache.to_string_lossy();
++        let mem_only = cache_str.is_empty() || std::env::var_os("NATIVE_METAL_MEMORY_ONLY_CACHE").is_some_and(|v| v == "1");
+         let mut options = DeviceOptions::default();
+         options.loader = Some(PathBuf::from(loader.to_string_lossy().into_owned()));
+-        options.shader_cache = metal2vulkan_runtime::ShaderCacheOptions::in_directory(cache.to_string_lossy().into_owned());
++        if !mem_only {
++            options.shader_cache = metal2vulkan_runtime::ShaderCacheOptions::in_directory(cache_str.clone().into_owned());
++        }
+         options.messages = Some(MessageSink::new(observe_message));
+         // Render imported surfaces and padded buffers directly under the board policy.
+         options.policy.host_page_textures = metal2vulkan::device::HostPageTexturePolicy::InPlaceWrites;
+@@ -287,14 +291,15 @@
+         if flow_bits() & 1 != 0 {
+             options.policy.render_lowering = metal2vulkan::device::RenderLoweringPolicy::Worker;
+         }
+-        let records = (flow_bits() & 4 != 0).then(|| PipelineRecords::open(cache.to_string_lossy().as_ref())).flatten();
++        let records = (!mem_only && (flow_bits() & 4 != 0)).then(|| PipelineRecords::open(cache_str.as_ref())).flatten();
+         if let Some(records) = records.clone() {
+             options.pipeline_records = Some(std::sync::Arc::new(move |record| records.keep(&record)));
+         }
+-        // Every texture given a shadow image is announced with why no image aliases its bytes (`shadow.log`).
+         options.announce_each.insert(metal2vulkan_runtime::Degradation::ShadowedTexture);
+-        let _ = SHADOW_LOG.set(PathBuf::from(cache.to_string_lossy().into_owned()).join("shadow.log"));
+-        open_runtime_diagnostics(cache.to_string_lossy().as_ref());
++        if !mem_only {
++            let _ = SHADOW_LOG.set(PathBuf::from(cache_str.clone().into_owned()).join("shadow.log"));
++            open_runtime_diagnostics(cache_str.as_ref());
++        }
+         let device = Device::system_default_with(&options).map_err(e("device"))?;
+         if std::env::var("NATIVE_METAL_TILING_CHECK").as_deref() == Ok("1") {
+             let settled = device.settle_tiling_cost_check(std::time::Duration::from_secs(3));

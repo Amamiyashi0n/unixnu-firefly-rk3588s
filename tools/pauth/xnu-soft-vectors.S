@@ -617,6 +617,265 @@ L_el0_check_pac:
     cmp w2, #16
     b.lo L_el0_skip4
 L_el0_check_full:
+    /* Fast case 4: ldraa / ldrab ((w0 & 0xff200400) == 0xf8200400) via AT S1E0R + ptov_table-safe _phystokv */
+    movz w3, #0x0400
+    movk w3, #0xff20, lsl #16
+    and w2, w0, w3
+    movz w3, #0x0400
+    movk w3, #0xf820, lsl #16
+    cmp w2, w3
+    b.ne L_el0_check_dit
+    ubfx x8, x0, #12, #9
+    tbz w0, #22, 1f
+    orr x8, x8, #~0x1ff
+1:
+    lsl x8, x8, #3
+    ubfx x2, x0, #5, #5
+    adr x3, Lel0_ldra_rn_table
+    add x3, x3, x2, lsl #3
+    br x3
+Lel0_ldra_rn_table:
+    ldr x9, [sp, #0]
+    b Lel0_ldra_have_base
+    ldr x9, [sp, #8]
+    b Lel0_ldra_have_base
+    ldr x9, [sp, #16]
+    b Lel0_ldra_have_base
+    ldr x9, [sp, #24]
+    b Lel0_ldra_have_base
+    mov x9, x4
+    b Lel0_ldra_have_base
+    mov x9, x5
+    b Lel0_ldra_have_base
+    mov x9, x6
+    b Lel0_ldra_have_base
+    mov x9, x7
+    b Lel0_ldra_have_base
+    ldr x9, [sp, #32]
+    b Lel0_ldra_have_base
+    ldr x9, [sp, #40]
+    b Lel0_ldra_have_base
+    ldr x9, [sp, #48]
+    b Lel0_ldra_have_base
+    ldr x9, [sp, #56]
+    b Lel0_ldra_have_base
+    mov x9, x12
+    b Lel0_ldra_have_base
+    mov x9, x13
+    b Lel0_ldra_have_base
+    mov x9, x14
+    b Lel0_ldra_have_base
+    mov x9, x15
+    b Lel0_ldra_have_base
+    mov x9, x16
+    b Lel0_ldra_have_base
+    mov x9, x17
+    b Lel0_ldra_have_base
+    mov x9, x18
+    b Lel0_ldra_have_base
+    mov x9, x19
+    b Lel0_ldra_have_base
+    mov x9, x20
+    b Lel0_ldra_have_base
+    mov x9, x21
+    b Lel0_ldra_have_base
+    mov x9, x22
+    b Lel0_ldra_have_base
+    mov x9, x23
+    b Lel0_ldra_have_base
+    mov x9, x24
+    b Lel0_ldra_have_base
+    mov x9, x25
+    b Lel0_ldra_have_base
+    mov x9, x26
+    b Lel0_ldra_have_base
+    mov x9, x27
+    b Lel0_ldra_have_base
+    mov x9, x28
+    b Lel0_ldra_have_base
+    mov x9, x29
+    b Lel0_ldra_have_base
+    ldr x9, [sp, #64]
+    b Lel0_ldra_have_base
+    mrs x9, sp_el0
+    nop
+Lel0_ldra_have_base:
+    add x8, x9, x8
+    tst x8, #7
+    b.ne L_el0_bail_fast
+    at s1e0r, x8
+    isb
+    mrs x9, par_el1
+    tbnz x9, #0, L_el0_bail_fast
+    lsr x3, x9, #56
+    cbz x3, L_el0_bail_fast
+    and x9, x9, #0x0000fffffffff000
+    and x3, x8, #0xfff
+    orr x9, x9, x3
+    sub sp, sp, #112
+    stp x4, x5, [sp, #0]
+    stp x6, x7, [sp, #16]
+    stp x12, x13, [sp, #32]
+    stp x14, x15, [sp, #48]
+    stp x16, x17, [sp, #64]
+    stp x0, x8, [sp, #80]
+    stp x9, x1, [sp, #96]
+    mov x0, x9
+    bl _pmap_valid_address
+    cbz w0, Lel0_ldra_bail_sub
+    ldr x0, [sp, #96]
+    bl _phystokv
+    cbz x0, Lel0_ldra_bail_sub
+    ldr x9, [x0]
+    ldp x4, x5, [sp, #0]
+    ldp x6, x7, [sp, #16]
+    ldp x12, x13, [sp, #32]
+    ldp x14, x15, [sp, #48]
+    ldp x16, x17, [sp, #64]
+    ldp x0, x8, [sp, #80]
+    ldr x1, [sp, #104]
+    add sp, sp, #112
+    and x2, x0, #31
+    adr x3, Lel0_write_reg_table
+    add x3, x3, x2, lsl #3
+    blr x3
+    tbz w0, #11, L_el0_skip4
+    ubfx x2, x0, #5, #5
+    cmp x2, #31
+    b.eq Lel0_ldra_wb_sp
+    mov x9, x8
+    adr x3, Lel0_write_reg_table
+    add x3, x3, x2, lsl #3
+    blr x3
+    b L_el0_skip4
+Lel0_ldra_wb_sp:
+    msr sp_el0, x8
+    b L_el0_skip4
+Lel0_ldra_bail_sub:
+    ldp x4, x5, [sp, #0]
+    ldp x6, x7, [sp, #16]
+    ldp x12, x13, [sp, #32]
+    ldp x14, x15, [sp, #48]
+    ldp x16, x17, [sp, #64]
+    add sp, sp, #112
+    b L_el0_bail_fast
+
+Lel0_write_reg_table:
+    str x9, [sp, #0]
+    ret
+    str x9, [sp, #8]
+    ret
+    str x9, [sp, #16]
+    ret
+    str x9, [sp, #24]
+    ret
+    mov x4, x9
+    ret
+    mov x5, x9
+    ret
+    mov x6, x9
+    ret
+    mov x7, x9
+    ret
+    str x9, [sp, #32]
+    ret
+    str x9, [sp, #40]
+    ret
+    str x9, [sp, #48]
+    ret
+    str x9, [sp, #56]
+    ret
+    mov x12, x9
+    ret
+    mov x13, x9
+    ret
+    mov x14, x9
+    ret
+    mov x15, x9
+    ret
+    mov x16, x9
+    ret
+    mov x17, x9
+    ret
+    mov x18, x9
+    ret
+    mov x19, x9
+    ret
+    mov x20, x9
+    ret
+    mov x21, x9
+    ret
+    mov x22, x9
+    ret
+    mov x23, x9
+    ret
+    mov x24, x9
+    ret
+    mov x25, x9
+    ret
+    mov x26, x9
+    ret
+    mov x27, x9
+    ret
+    mov x28, x9
+    ret
+    mov x29, x9
+    ret
+    str x9, [sp, #64]
+    ret
+    nop
+    ret
+
+L_el0_check_dit:
+    /* Fast case 5: ARMv8.4 DIT / UAO / TCO / SSBS / SB / SSBB / PSSBB */
+    and w2, w0, #0xffffffe0
+    movz w3, #0x42a0
+    movk w3, #0xd53b, lsl #16
+    cmp w2, w3
+    b.ne 1f
+    mov x9, xzr
+    and x2, x0, #31
+    adr x3, Lel0_write_reg_table
+    add x3, x3, x2, lsl #3
+    blr x3
+    b L_el0_skip4
+1:
+    movz w3, #0x42a0
+    movk w3, #0xd51b, lsl #16
+    cmp w2, w3
+    b.eq L_el0_skip4
+    movz w3, #0xf0ff
+    movk w3, #0xffff, lsl #16
+    and w2, w0, w3
+    movz w3, #0x405f
+    movk w3, #0xd503, lsl #16
+    cmp w2, w3
+    b.eq L_el0_skip4
+    movz w3, #0x403f
+    movk w3, #0xd503, lsl #16
+    cmp w2, w3
+    b.eq L_el0_skip4
+    movz w3, #0x409f
+    movk w3, #0xd503, lsl #16
+    cmp w2, w3
+    b.eq L_el0_skip4
+    movz w3, #0x40bf
+    movk w3, #0xd503, lsl #16
+    cmp w2, w3
+    b.eq L_el0_skip4
+    movz w3, #0x30ff
+    movk w3, #0xd503, lsl #16
+    cmp w0, w3
+    b.eq L_el0_skip4
+    movz w3, #0x309f
+    movk w3, #0xd503, lsl #16
+    cmp w0, w3
+    b.eq L_el0_skip4
+    movz w3, #0x349f
+    movk w3, #0xd503, lsl #16
+    cmp w0, w3
+    b.eq L_el0_skip4
+
     /* Only pacga (0x9ac03000) needs C dispatch; reject all other opcodes immediately */
     movz w3, #0xfc00
     movk w3, #0xffe0, lsl #16
@@ -665,6 +924,7 @@ L_el0_bail_full:
     add sp, sp, #80
     b _firefly_pauth_original_el0
 L_el0_skip4:
+    mrs x1, elr_el1
     add x1, x1, #4
     msr elr_el1, x1
     restore_el0_fast

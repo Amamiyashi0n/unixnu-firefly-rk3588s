@@ -325,10 +325,26 @@ static id openMaliDevice(unsigned port) {
     }
     mlog("dlopen PanVK OK (%llu ms)", (unsigned long long)(tDl1 - tDl0));
 
-    char candidates[6][512] = {};
+    const bool isSandboxed = (sandbox_check(getpid(), nullptr, 0) == 1);
+    auto sandboxAllowsDir = [isSandboxed](const char *dirPath) -> bool {
+        if (!dirPath || !dirPath[0]) return false;
+        if (!isSandboxed) return true;
+        char probe[580] = {};
+        snprintf(probe, sizeof(probe), "%s/.m2v-probe", dirPath);
+        if (sandbox_check(getpid(), "file-write-create", 1 | 0x40000000, dirPath) != 0 &&
+            sandbox_check(getpid(), "file-write-create", 1 | 0x40000000, probe) != 0) {
+            return false;
+        }
+        return true;
+    };
+
+    char candidates[7][512] = {};
     probeSharedUserCacheDir(candidates[0], sizeof(candidates[0]) - 32);
     if (!confstr(_CS_DARWIN_USER_CACHE_DIR, candidates[1], sizeof(candidates[1]) - 32)) candidates[1][0] = 0;
     if (!confstr(_CS_DARWIN_USER_TEMP_DIR, candidates[2], sizeof(candidates[2]) - 32)) candidates[2][0] = 0;
+    if (const char *td = getenv("TMPDIR"); td && td[0]) {
+        snprintf(candidates[6], sizeof(candidates[6]) - 32, "%s%s", td, td[strlen(td) - 1] == '/' ? "" : "/");
+    }
     strlcpy(candidates[3], "/tmp/", sizeof(candidates[3]));
     strlcpy(candidates[4], "/private/var/tmp/", sizeof(candidates[4]));
     if (const struct passwd *pw = getpwuid(getuid()); pw && pw->pw_dir && pw->pw_dir[0]) {
@@ -343,7 +359,7 @@ static id openMaliDevice(unsigned port) {
     }
 
     id device = nil;
-    const unsigned order[] = {0, 1, 2, 5, 3, 4};
+    const unsigned order[] = {0, 1, 2, 6, 5, 3, 4};
     for (unsigned idx : order) {
         if (device || !candidates[idx][0]) continue;
         char cdir[560];
@@ -352,13 +368,16 @@ static id openMaliDevice(unsigned port) {
         } else {
             snprintf(cdir, sizeof(cdir), "%sm2v-%s", candidates[idx], getprogname());
         }
+        if (!sandboxAllowsDir(cdir)) continue;
         mkdir(cdir, 0700);
         if (access(cdir, W_OK) != 0) continue;
         char panvkCache[592];
         snprintf(panvkCache, sizeof(panvkCache), "%s/panvk", cdir);
-        mkdir(panvkCache, 0700);
-        if (access(panvkCache, W_OK) == 0) {
-            setenv("MESA_SHADER_CACHE_DIR", panvkCache, 1);
+        if (sandboxAllowsDir(panvkCache)) {
+            mkdir(panvkCache, 0700);
+            if (access(panvkCache, W_OK) == 0) {
+                setenv("MESA_SHADER_CACHE_DIR", panvkCache, 1);
+            }
         }
         mlog("opening bridge regID=%#llx cache=%s", (unsigned long long)registryID, cdir);
         @try {
@@ -369,10 +388,16 @@ static id openMaliDevice(unsigned port) {
         }
     }
     if (!device) {
+        const char *forceSb = getenv("NATIVE_METAL_FORCE_SANDBOX_GPU");
+        if (isSandboxed && !(forceSb && strcmp(forceSb, "1") == 0)) {
+            mlog("skipping Metal in tightly-sandboxed helper without writable cache");
+            return nil;
+        }
+        setenv("NATIVE_METAL_MEMORY_ONLY_CACHE", "1", 1);
         setenv("METAL2VULKAN_SHADER_CACHE_OPTIONAL", "1", 1);
-        mlog("retrying bridge without shader cache");
+        mlog("opening bridge with pure in-memory shader cache");
         @try {
-            device = native_bridge_metal_open(icd, "/tmp/m2v-nocache", registryID, missingSelector);
+            device = native_bridge_metal_open(icd, "", registryID, missingSelector);
         } @catch (NSException *ex) {
             mlog("bridge fallback threw: %s", ex.reason.UTF8String ?: "?");
             device = nil;

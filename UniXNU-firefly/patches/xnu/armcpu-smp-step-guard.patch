@@ -1,0 +1,17 @@
+--- a/drivers/ArmCpu/ArmCpu.cpp
++++ b/drivers/ArmCpu/ArmCpu.cpp
+@@ -602,9 +602,11 @@
+ void ArmCpu::startThread (void *argument, wait_result_t)
+ {
+   ArmCpu *self = static_cast<ArmCpu *> (argument);
+-  armcpu_smp_step[self->logicalId] = 3;
+-  // Blocks until the new core reaches the scheduler; a core that never arrives only stalls this helper thread.
+-  processor_start (self->machProcessor);
++  if (armcpu_smp_step[self->logicalId] < 7) {
++    if (armcpu_smp_step[self->logicalId] < 3) { armcpu_smp_step[self->logicalId] = 3; }
++    // Blocks until the new core reaches the scheduler; a core that never arrives only stalls this helper thread.
++    processor_start (self->machProcessor);
++  }
+   // Once every secondary core has started, the scheduler sets up its cluster edges (Edge migration and steal rules).
+   static uint32_t started = 0;
+   // armcpu-edge=0 leaves the Edge matrix all-disallowed (no thread moves between clusters). On iPadOS 27 the matrix fails the scheduler's

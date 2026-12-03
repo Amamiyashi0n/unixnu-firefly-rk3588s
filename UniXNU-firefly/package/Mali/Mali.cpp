@@ -2060,7 +2060,9 @@ bool gpuHardRecover(const char *why) {
     }
   }
   for (unsigned i = 0; gGroup && i < kMaxGroupObjs; ++i) {
-    if (gGroup[i].used && lostRegs[i]) gGroup[i].suspended = false;
+    // Full GPU + MCU softReset wipes firmware CSF suspend session state; always cold-start via CSG_STATE_START after reset.
+    if (gGroup[i].used) gGroup[i].suspended = false;
+    (void)lostRegs;
   }
   memset(gLastFault, 0, sizeof gLastFault);
   memset(gLastFatal, 0, sizeof gLastFatal);
@@ -2367,7 +2369,7 @@ static bool maliIsBlockedBgProcess(const char *name) {
     "assistantd", "siriknowledged", "siriactionsd", "parsec-fbf",
     "BiomeAgent", "biomesyncd", "duetexpertd", "coreduetd",
     "mdworker", "corespotlightd", "spotlightknowled",
-    "amsengagementd", "searchpartyd", "ScreenTime", "chronod", "WeatherWidget", "StocksWidget", "WorldClockWidget", "CalendarWidgetEx", "RemindersWidgetE",
+    "amsengagementd", "searchpartyd", "ScreenTime", "chronod", "WeatherWidget", "StocksWidget", "WorldClockWidget", "CalendarWidgetEx", "RemindersWidgetE", "PodcastsWidget", "AMPLibraryAgent", "idleassetsd", "BackgroundShortc", "siriinferenced", "talagentd", "pkd", "replayd", "SoftwareUpdateNo", "iconservicesagen",
   };
   for (const char *pfx : kPrefixes)
     if (strncmp(name, pfx, strlen(pfx)) == 0) return true;

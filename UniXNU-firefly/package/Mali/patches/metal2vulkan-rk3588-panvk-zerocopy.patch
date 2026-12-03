@@ -1980,7 +1980,7 @@ index b5ea87cf7..b84247aa2 100644
          drop(file);
          fs::rename(&temporary, path)
 diff --git a/crates/metal2vulkan-runtime/src/shader_cache/mod.rs b/crates/metal2vulkan-runtime/src/shader_cache/mod.rs
-index 12b7b5f35..9d6d69f14 100644
+index 12b7b5f35..274b47245 100644
 --- a/crates/metal2vulkan-runtime/src/shader_cache/mod.rs
 +++ b/crates/metal2vulkan-runtime/src/shader_cache/mod.rs
 @@ -83,6 +83,7 @@ pub(crate) use creation::VariantStages;
@@ -1991,7 +1991,18 @@ index 12b7b5f35..9d6d69f14 100644
  pub(crate) mod warm_refusals;
  pub(super) mod worker;
  
-@@ -445,6 +446,105 @@ impl CacheSetup {
+@@ -423,6 +424,10 @@ impl CacheSetup {
+                     &failed.error.to_string(),
+                 ))
+             })?),
++            None if std::env::var_os("NATIVE_METAL_MEMORY_ONLY_CACHE").is_some_and(|v| v == "1") => Err(Unkept {
++                object: "in-memory shader cache".to_owned(),
++                reason: "sandbox prevents disk shader cache".to_owned(),
++            }),
+             None => match default_directory(environment) {
+                 Some(root) => open(root.clone()).map_err(|failed| Unkept {
+                     object: format!("the default shader cache directory {}", root.display()),
+@@ -445,6 +450,105 @@ impl CacheSetup {
      }
  }
  
