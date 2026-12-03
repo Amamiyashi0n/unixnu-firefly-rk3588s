@@ -36,7 +36,7 @@ Output: `uefi-firefly/out/launcher-sequoia-hdmi/uefi-launcher.img` (5,251,560 by
    ```
 3. Once Safe Linux ADB is online (`~9.5 s`), verify `mount | grep mmcblk0p7` is empty, `adb push` the `150 MiB` probe image to `/tmp/probe.img`, install with `rm -f /boot/sequoia-probe.img && sync && cp --sparse=never /tmp/probe.img /boot/sequoia-probe.img && sync && rm -f /tmp/probe.img`, verify `sha256sum`, and run `adb shell /sbin/reboot`.
 
-## 4. Autonomous macOS Sequoia Boot & Desktop Verification (Probe 195)
+## 4. Autonomous macOS Sequoia Boot & Desktop Verification (Probe 197)
 
 `/boot/extlinux/extlinux.conf` defaults to `macos` (`/uefi-sequoia-fileset.img` + `/roc-rk3588s-pc.dtb` + `/sequoia-probe.img`):
 
@@ -50,6 +50,8 @@ Output: `uefi-firefly/out/launcher-sequoia-hdmi/uefi-launcher.img` (5,251,560 by
 
 ## 5. Built-in Diagnostics
 
+- `/usr/local/bin/firefly-audio-bench` — standalone end-to-end CoreAudio HAL + I2S0 48 kHz benchmark.
+- `sysctl debug.firefly_sensors` — 7-channel TSADC temperatures, PWM11 fan duty & HYM8563 UTC RTC.
 - `/usr/local/bin/mali-vk-bench` — end-to-end native PanVK Vulkan 1.4.354 compute + 1080p graphics + Metal-over-Vulkan `'420v'` zero-copy video verification suite.
 - `/sbin/dmesg` — inspect `mali:` CSF slot/pool/mapping telemetry (`csg-sr`, `wc-recycle`, `vk(...)`, `vk-ycbcr(...)`) and `FireflyVop:` flip counters.
 - `sysctl -b debug.firefly_fb > /tmp/fb.raw` — dump raw 1920x1080 BGRA GOP framebuffer.

@@ -26,6 +26,8 @@ extern "C" IOService *native_ethernet_allocate(void);
 extern "C" void mali_start(void);
 extern "C" void firefly_usb_adb_start(void);
 extern "C" void firefly_gmac1_start(void);
+extern "C" void firefly_audio_start(void);
+extern "C" void firefly_sensors_start(void);
 extern "C" void firefly_hid_static_init(void) __asm__("__GLOBAL__sub_I_FireflyHid.cpp");
 extern "C" IOService *firefly_hid_create_and_start(void);
 
@@ -578,5 +580,7 @@ void native_legacy_display_late_probe(void) {
     mali_start();
     firefly_usb_adb_start();
     firefly_hid_late_probe();
+    firefly_sensors_start();
+    firefly_audio_start();
 }
 }

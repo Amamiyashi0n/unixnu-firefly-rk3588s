@@ -1,0 +1,29 @@
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -7598,8 +7598,9 @@
+ 		}
+ 		at += name_padded;
+ 		const bool bundle_file = !strncmp(name, "GPUBundles/", sizeof("GPUBundles/") - 1);
++		const bool audio_hal_file = !strncmp(name, "Audio/Plug-Ins/HAL/", sizeof("Audio/Plug-Ins/HAL/") - 1);
+ 		const bool dslocal_file = !strncmp(name, "dslocal/", sizeof("dslocal/") - 1);
+-		snprintf(path, sizeof(path), bundle_file ? "/Library/%s" : (dslocal_file ? "/private/var/db/%s" : "/private/var/ngpu/%s"), name);
++		snprintf(path, sizeof(path), (bundle_file || audio_hal_file) ? "/Library/%s" : (dslocal_file ? "/private/var/db/%s" : "/private/var/ngpu/%s"), name);
+ 		uint8_t *data = kalloc_data(size ? size : 1, Z_WAITOK);
+ 		int error = data ? firefly_gpu_inflate(addon + at, packed, data, size) : ENOMEM;
+ 		if (!error) {
+@@ -9101,3 +9102,15 @@
+ }
+ SYSCTL_PROC(_debug, OID_AUTO, firefly_stacks, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+     0, 0, sysctl_firefly_stacks, "A", "Firefly GUI process thread states & PC/LR dump");
++
++extern size_t firefly_sensors_format(char *buf, size_t cap);
++static int
++sysctl_firefly_sensors SYSCTL_HANDLER_ARGS
++{
++    #pragma unused(oidp, arg1, arg2)
++    char sbuf[512] = {};
++    size_t len = firefly_sensors_format(sbuf, sizeof(sbuf));
++    return SYSCTL_OUT(req, sbuf, len + 1);
++}
++SYSCTL_PROC(_debug, OID_AUTO, firefly_sensors, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
++    0, 0, sysctl_firefly_sensors, "A", "Firefly RK3588S TSADC temperatures, PWM11 fan & HYM8563 RTC");
