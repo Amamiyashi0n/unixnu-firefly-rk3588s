@@ -1,5 +1,36 @@
-/* The two synchronous kernel vectors enter here before the XNU frame is built. */
+/* Fast-path synchronous vectors for Firefly Sequoia software PAuth. */
 .text
+.p2align 4
+
+/* Compute pauth_fast_pac(val=x4, tweak=x5, key_ptr=x2) -> result in x4, clobbers x2, x3, x5 */
+.macro fast_pac_calc
+    ldp x2, x3, [x2]
+    eor x4, x4, x2
+    movz x2, #0x7c15
+    movk x2, #0x7f4a, lsl #16
+    movk x2, #0x79b9, lsl #32
+    movk x2, #0x9e37, lsl #48
+    mul x5, x5, x2
+    add x4, x4, x5
+    eor x4, x4, x4, lsr #30
+    orr x3, x3, #1
+    mul x4, x4, x3
+    eor x4, x4, x4, lsr #27
+    movz x2, #0x11eb
+    movk x2, #0x1331, lsl #16
+    movk x2, #0x49bb, lsl #32
+    movk x2, #0x94d0, lsl #48
+    mul x4, x4, x2
+    eor x4, x4, x4, lsr #31
+.endm
+
+.macro restore_fast6
+    ldp x4, x5, [sp, #32]
+    ldp x2, x3, [sp, #16]
+    ldp x0, x1, [sp, #0]
+    add sp, sp, #64
+.endm
+
 .macro restore_frame
     ldr x30, [sp, #240]
     ldp x28, x29, [sp, #224]
@@ -22,6 +53,340 @@
 
 .globl _firefly_soft_pauth_vector
 _firefly_soft_pauth_vector:
+    sub sp, sp, #64
+    stp x0, x1, [sp, #0]
+    stp x2, x3, [sp, #16]
+    stp x4, x5, [sp, #32]
+    mrs x0, esr_el1
+    lsr x2, x0, #26
+    cbnz x2, Lel1_bail_fast
+    mrs x1, elr_el1
+    adrp x2, _firefly_kernel_base@page
+    ldr x2, [x2, _firefly_kernel_base@pageoff]
+    cbz x2, Lel1_bail_fast
+    sub x3, x1, x2
+    lsr x3, x3, #32
+    cbnz x3, Lel1_bail_fast
+    ldr w2, [x1]
+    movz w3, #0xe800
+    sub w3, w2, w3
+    cmp w3, #2048
+    b.hs Lel1_check_legacy_udf
+    adrp x4, _firefly_pac_palette@page
+    add x4, x4, _firefly_pac_palette@pageoff
+    ldr w0, [x4, w3, uxtw #2]
+    cbz w0, Lel1_bail_fast
+
+    /* Check TCR_EL1 upper VA geometry for kernel-pointer fast paths: T1SZ in 10..32 and TBI1 == 0 */
+    mrs x3, tcr_el1
+    tbnz x3, #38, Lel1_slow_c
+    ubfx x4, x3, #16, #6
+    sub x5, x4, #10
+    cmp x5, #22
+    b.hi Lel1_slow_c
+    mov x5, #64
+    sub x4, x5, x4
+    mov x3, #-1
+    lsl x3, x3, x4              /* x3 = extension mask (UINT64_MAX << upper_va_bits) */
+
+    /* Fast Op 1: autda x16, x17 (0xdac11a30) - 57,732 sites */
+    movz w4, #0x1a30
+    movk w4, #0xdac1, lsl #16
+    cmp w0, w4
+    b.eq Lfast_autda_16_17
+
+    /* Fast Op 2: pacibsp (0xd503237f) - 47,226 sites */
+    movz w4, #0x237f
+    movk w4, #0xd503, lsl #16
+    cmp w0, w4
+    b.eq Lfast_pacibsp
+
+    /* Fast Op 3: retab (0xd65f0fff) - 39,030 sites */
+    movz w4, #0x0fff
+    movk w4, #0xd65f, lsl #16
+    cmp w0, w4
+    b.eq Lfast_retab
+
+    /* Fast Op 4: blraa x8, x17 (0xd73f0911) - 38,770 sites */
+    movz w4, #0x0911
+    movk w4, #0xd73f, lsl #16
+    cmp w0, w4
+    b.eq Lfast_blraa_8_17
+
+    /* Fast Op 5: xpacd x17 (0xdac147f1) - 25,498 sites */
+    movz w4, #0x47f1
+    movk w4, #0xdac1, lsl #16
+    cmp w0, w4
+    b.eq Lfast_xpacd_17
+
+    /* Fast Op 6: blraa x9, x17 (0xd73f0931) - 19,202 sites */
+    movz w4, #0x0931
+    movk w4, #0xd73f, lsl #16
+    cmp w0, w4
+    b.eq Lfast_blraa_9_17
+
+    /* Fast Op 7: autibsp (0xd50323ff) - 11,727 sites */
+    movz w4, #0x23ff
+    movk w4, #0xd503, lsl #16
+    cmp w0, w4
+    b.eq Lfast_autibsp
+
+    /* Fast Op 8: pacda x16, x17 (0xdac10a30) - 8,853 sites */
+    movz w4, #0x0a30
+    movk w4, #0xdac1, lsl #16
+    cmp w0, w4
+    b.eq Lfast_pacda_16_17
+
+    /* Fast Op 9: pacia x16, x17 (0xdac10230) - 5,652 sites */
+    movz w4, #0x0230
+    movk w4, #0xdac1, lsl #16
+    cmp w0, w4
+    b.eq Lfast_pacia_16_17
+
+    /* Fast Op 10: braa x16, x17 (0xd71f0a11) - 4,273 sites */
+    movz w4, #0x0a11
+    movk w4, #0xd71f, lsl #16
+    cmp w0, w4
+    b.eq Lfast_braa_16_17
+
+    /* Fast Op 11: blraa x8, x16 (0xd73f0910) - 3,105 sites */
+    movz w4, #0x0910
+    movk w4, #0xd73f, lsl #16
+    cmp w0, w4
+    b.eq Lfast_blraa_8_16
+
+    b Lel1_slow_c
+
+Lfast_xpacd_17:
+    tbz x17, #55, Lel1_slow_c
+    orr x17, x17, x3
+    add x1, x1, #4
+    msr elr_el1, x1
+    restore_fast6
+    eret
+
+Lfast_pacibsp:
+    tbz x30, #55, Lel1_slow_c
+    tbz x30, #63, Lel1_slow_c
+    mrs x5, spsr_el1
+    tbnz x5, #0, 1f
+    mrs x5, sp_el0
+    b 2f
+1:  add x5, sp, #64
+2:  orr x4, x30, x3             /* signing_input = x30 | ext */
+    mov x0, x3                  /* save ext in x0 */
+    adrp x2, _firefly_pauth_cfg@page
+    add x2, x2, _firefly_pauth_cfg@pageoff
+    add x2, x2, #16             /* PAUTH_IB = key[1] */
+    fast_pac_calc               /* x4 = pac */
+    eor x4, x4, x30
+    mov x2, #(1 << 55)
+    bic x3, x0, x2              /* tag = ext & ~(1 << 55) */
+    and x4, x4, x3
+    bic x30, x30, x0
+    orr x30, x30, x2
+    orr x30, x30, x4
+    add x1, x1, #4
+    msr elr_el1, x1
+    restore_fast6
+    eret
+
+Lfast_retab:
+    tbz x30, #55, Lel1_slow_c
+    mrs x5, spsr_el1
+    tbnz x5, #0, 1f
+    mrs x5, sp_el0
+    b 2f
+1:  add x5, sp, #64
+2:  orr x4, x30, x3             /* original = x30 | ext */
+    tst x4, #3
+    b.ne Lel1_fail_fast
+    mov x0, x3                  /* ext */
+    mov x1, x4                  /* save original as new ELR */
+    adrp x2, _firefly_pauth_cfg@page
+    add x2, x2, _firefly_pauth_cfg@pageoff
+    add x2, x2, #16             /* PAUTH_IB */
+    fast_pac_calc               /* x4 = pac */
+    eor x4, x4, x30
+    eor x4, x4, x1
+    mov x2, #(1 << 55)
+    bic x3, x0, x2              /* tag */
+    tst x4, x3
+    b.ne Lel1_fail_fast
+    msr elr_el1, x1
+    restore_fast6
+    eret
+
+Lfast_autibsp:
+    tbz x30, #55, Lel1_slow_c
+    mrs x5, spsr_el1
+    tbnz x5, #0, 1f
+    mrs x5, sp_el0
+    b 2f
+1:  add x5, sp, #64
+2:  orr x4, x30, x3             /* original */
+    mov x0, x3                  /* ext */
+    adrp x2, _firefly_pauth_cfg@page
+    add x2, x2, _firefly_pauth_cfg@pageoff
+    add x2, x2, #16             /* PAUTH_IB */
+    fast_pac_calc
+    orr x3, x30, x0             /* original */
+    eor x4, x4, x30
+    eor x4, x4, x3
+    mov x2, #(1 << 55)
+    bic x2, x0, x2              /* tag */
+    tst x4, x2
+    b.ne Lel1_fail_fast
+    mov x30, x3
+    add x1, x1, #4
+    msr elr_el1, x1
+    restore_fast6
+    eret
+
+Lfast_autda_16_17:
+    tbz x16, #55, Lel1_slow_c
+    orr x4, x16, x3             /* original */
+    mov x5, x17
+    mov x0, x3                  /* ext */
+    adrp x2, _firefly_pauth_cfg@page
+    add x2, x2, _firefly_pauth_cfg@pageoff
+    add x2, x2, #32             /* PAUTH_DA = key[2] */
+    fast_pac_calc
+    orr x3, x16, x0             /* original */
+    eor x4, x4, x16
+    eor x4, x4, x3
+    mov x2, #(1 << 55)
+    bic x2, x0, x2
+    tst x4, x2
+    b.ne Lel1_fail_fast
+    mov x16, x3
+    add x1, x1, #4
+    msr elr_el1, x1
+    restore_fast6
+    eret
+
+Lfast_pacda_16_17:
+    tbz x16, #55, Lel1_slow_c
+    tbz x16, #63, Lel1_slow_c
+    orr x4, x16, x3
+    mov x5, x17
+    mov x0, x3
+    adrp x2, _firefly_pauth_cfg@page
+    add x2, x2, _firefly_pauth_cfg@pageoff
+    add x2, x2, #32             /* PAUTH_DA */
+    fast_pac_calc
+    eor x4, x4, x16
+    mov x2, #(1 << 55)
+    bic x3, x0, x2
+    and x4, x4, x3
+    bic x16, x16, x0
+    orr x16, x16, x2
+    orr x16, x16, x4
+    add x1, x1, #4
+    msr elr_el1, x1
+    restore_fast6
+    eret
+
+Lfast_pacia_16_17:
+    tbz x16, #55, Lel1_slow_c
+    tbz x16, #63, Lel1_slow_c
+    orr x4, x16, x3
+    mov x5, x17
+    mov x0, x3
+    adrp x2, _firefly_pauth_cfg@page
+    add x2, x2, _firefly_pauth_cfg@pageoff /* PAUTH_IA = key[0] */
+    fast_pac_calc
+    eor x4, x4, x16
+    mov x2, #(1 << 55)
+    bic x3, x0, x2
+    and x4, x4, x3
+    bic x16, x16, x0
+    orr x16, x16, x2
+    orr x16, x16, x4
+    add x1, x1, #4
+    msr elr_el1, x1
+    restore_fast6
+    eret
+
+Lfast_blraa_8_17:
+    tbz x8, #55, Lel1_slow_c
+    mov x5, x17
+    orr x4, x8, x3
+    b Lfast_blraa_common_8
+
+Lfast_blraa_8_16:
+    tbz x8, #55, Lel1_slow_c
+    mov x5, x16
+    orr x4, x8, x3
+Lfast_blraa_common_8:
+    tst x4, #3
+    b.ne Lel1_fail_fast
+    mov x0, x3
+    adrp x2, _firefly_pauth_cfg@page
+    add x2, x2, _firefly_pauth_cfg@pageoff /* PAUTH_IA */
+    fast_pac_calc
+    orr x3, x8, x0              /* original */
+    eor x4, x4, x8
+    eor x4, x4, x3
+    mov x2, #(1 << 55)
+    bic x2, x0, x2
+    tst x4, x2
+    b.ne Lel1_fail_fast
+    add x30, x1, #4
+    msr elr_el1, x3
+    restore_fast6
+    eret
+
+Lfast_blraa_9_17:
+    tbz x9, #55, Lel1_slow_c
+    mov x5, x17
+    orr x4, x9, x3
+    tst x4, #3
+    b.ne Lel1_fail_fast
+    mov x0, x3
+    adrp x2, _firefly_pauth_cfg@page
+    add x2, x2, _firefly_pauth_cfg@pageoff /* PAUTH_IA */
+    fast_pac_calc
+    orr x3, x9, x0              /* original */
+    eor x4, x4, x9
+    eor x4, x4, x3
+    mov x2, #(1 << 55)
+    bic x2, x0, x2
+    tst x4, x2
+    b.ne Lel1_fail_fast
+    add x30, x1, #4
+    msr elr_el1, x3
+    restore_fast6
+    eret
+
+Lfast_braa_16_17:
+    tbz x16, #55, Lel1_slow_c
+    mov x5, x17
+    orr x4, x16, x3
+    tst x4, #3
+    b.ne Lel1_fail_fast
+    mov x0, x3
+    adrp x2, _firefly_pauth_cfg@page
+    add x2, x2, _firefly_pauth_cfg@pageoff /* PAUTH_IA */
+    fast_pac_calc
+    orr x3, x16, x0             /* original */
+    eor x4, x4, x16
+    eor x4, x4, x3
+    mov x2, #(1 << 55)
+    bic x2, x0, x2
+    tst x4, x2
+    b.ne Lel1_fail_fast
+    msr elr_el1, x3
+    restore_fast6
+    eret
+
+Lel1_check_legacy_udf:
+    movz w3, #0xf15f
+    cmp w2, w3
+    b.ne Lel1_bail_fast
+
+Lel1_slow_c:
+    restore_fast6
     sub sp, sp, #272
     stp x0, x1, [sp, #0]
     stp x2, x3, [sp, #16]
@@ -52,86 +417,226 @@ _firefly_soft_pauth_vector:
     mov x0, sp
     bl _firefly_soft_pauth_dispatch
     cmp w0, #1
-    b.eq completed
-    cbnz w0, failure
+    b.eq L_completed
+    cbnz w0, L_failure
     mrs x2, spsr_el1
-    tbnz x2, #0, original_sp1
+    tbnz x2, #0, L_original_sp1
     restore_frame
     b _firefly_pauth_original_sp0
-original_sp1:
+L_original_sp1:
     restore_frame
     b _firefly_pauth_original_sp1
-completed:
+L_completed:
     ldr x2, [sp, #256]
     msr elr_el1, x2
     restore_frame
     eret
-failure:
+Lel1_fail_fast:
+    restore_fast6
+L_failure:
     brk #0xfa
     b .
 
+Lel1_bail_fast:
+    mrs x2, spsr_el1
+    tbnz x2, #0, 1f
+    restore_fast6
+    b _firefly_pauth_original_sp0
+1:
+    restore_fast6
+    b _firefly_pauth_original_sp1
+
+.macro restore_el0_fast
+    ldr x30, [sp, #64]
+    ldp x10, x11, [sp, #48]
+    ldp x8, x9, [sp, #32]
+    ldp x2, x3, [sp, #16]
+    ldp x0, x1, [sp, #0]
+    add sp, sp, #80
+.endm
+
+.p2align 4
 .globl _firefly_soft_pauth_el0_vector
 _firefly_soft_pauth_el0_vector:
-    sub sp, sp, #32
+    sub sp, sp, #80
     stp x0, x1, [sp, #0]
     stp x2, x3, [sp, #16]
+    stp x8, x9, [sp, #32]
+    stp x10, x11, [sp, #48]
+    str x30, [sp, #64]
     mrs x0, esr_el1
     lsr x0, x0, #26
-    cbnz x0, el0_bail_fast
+    cbnz x0, L_el0_bail_fast
     mrs x1, elr_el1
     tst x1, #3
-    b.ne el0_bail_fast
+    b.ne L_el0_bail_fast
     at s1e0r, x1
     isb
     mrs x2, par_el1
-    tbnz x2, #0, el0_bail_fast
-    ldtr w0, [x1]
+    tbnz x2, #0, L_el0_bail_fast
+    /* Reject Device-nGnRnE MMIO mappings (PAR_EL1.ATTR[63:56] == 0) */
+    lsr x3, x2, #56
+    cbz x3, L_el0_bail_fast
+    /* Read user instruction via XNU kernel linear map (AF=1 always, never faults on SP1 when user PTE AF=0!) */
+    and x2, x2, #0x0000fffffffff000
+    and x3, x1, #0xfff
+    orr x2, x2, x3
+    mov x0, x2
+    bl _pmap_valid_address
+    cbz w0, L_el0_bail_fast
+    mov x0, x2
+    bl _phystokv
+    cbz x0, L_el0_bail_fast
+    ldr w0, [x0]
     /* Fast case 1: retaa (0xd65f0bff) / retab (0xd65f0fff) */
     and w2, w0, #0xfffffbff
     movz w3, #0x0bff
     movk w3, #0xd65f, lsl #16
     cmp w2, w3
-    b.ne el0_check_pac
-    msr elr_el1, x30
-    ldp x2, x3, [sp, #16]
-    ldp x0, x1, [sp, #0]
-    add sp, sp, #32
+    b.ne L_el0_check_br
+    ldr x3, [sp, #64]
+    msr elr_el1, x3
+    restore_el0_fast
     eret
-el0_check_pac:
-    /* Fast case 2a: (w0 & 0xffffe000) == 0xdac10000 */
+L_el0_check_br:
+    /* Fast case 2: braa/blraa/brab/blrab (0xd71f0800) or braaz/blraaz/brabz/blrabz (0xd61f081f) */
+    movz w3, #0xf800
+    movk w3, #0xffdf, lsl #16
+    and w2, w0, w3
+    movz w3, #0x0800
+    movk w3, #0xd71f, lsl #16
+    cmp w2, w3
+    b.eq L_el0_do_br
+    movz w3, #0x0800
+    movk w3, #0xd61f, lsl #16
+    cmp w2, w3
+    b.ne L_el0_check_pac
+    and w2, w0, #31
+    cmp w2, #31
+    b.ne L_el0_check_pac
+L_el0_do_br:
+    ubfx x2, x0, #5, #5
+    adr x3, Lel0_rn_table
+    add x3, x3, x2, lsl #3
+    br x3
+Lel0_rn_table:
+    ldr x3, [sp, #0]
+    b Lel0_br_target
+    ldr x3, [sp, #8]
+    b Lel0_br_target
+    ldr x3, [sp, #16]
+    b Lel0_br_target
+    ldr x3, [sp, #24]
+    b Lel0_br_target
+    mov x3, x4
+    b Lel0_br_target
+    mov x3, x5
+    b Lel0_br_target
+    mov x3, x6
+    b Lel0_br_target
+    mov x3, x7
+    b Lel0_br_target
+    ldr x3, [sp, #32]
+    b Lel0_br_target
+    ldr x3, [sp, #40]
+    b Lel0_br_target
+    ldr x3, [sp, #48]
+    b Lel0_br_target
+    ldr x3, [sp, #56]
+    b Lel0_br_target
+    mov x3, x12
+    b Lel0_br_target
+    mov x3, x13
+    b Lel0_br_target
+    mov x3, x14
+    b Lel0_br_target
+    mov x3, x15
+    b Lel0_br_target
+    mov x3, x16
+    b Lel0_br_target
+    mov x3, x17
+    b Lel0_br_target
+    mov x3, x18
+    b Lel0_br_target
+    mov x3, x19
+    b Lel0_br_target
+    mov x3, x20
+    b Lel0_br_target
+    mov x3, x21
+    b Lel0_br_target
+    mov x3, x22
+    b Lel0_br_target
+    mov x3, x23
+    b Lel0_br_target
+    mov x3, x24
+    b Lel0_br_target
+    mov x3, x25
+    b Lel0_br_target
+    mov x3, x26
+    b Lel0_br_target
+    mov x3, x27
+    b Lel0_br_target
+    mov x3, x28
+    b Lel0_br_target
+    mov x3, x29
+    b Lel0_br_target
+    ldr x3, [sp, #64]
+    b Lel0_br_target
+    mov x3, xzr
+Lel0_br_target:
+    msr elr_el1, x3
+    tbz w0, #21, 1f
+    add x1, x1, #4
+    str x1, [sp, #64]
+1:
+    restore_el0_fast
+    eret
+
+L_el0_check_pac:
+    /* Fast case 3a: (w0 & 0xffffe000) == 0xdac10000 */
     and w2, w0, #0xffffe000
     movz w3, #0x0000
     movk w3, #0xdac1, lsl #16
     cmp w2, w3
-    b.eq el0_skip4
-    /* Fast case 2b: (w0 & 0xfffffbe0) == 0xdac143e0 (xpaci/xpacd) */
+    b.eq L_el0_skip4
+    /* Fast case 3b: (w0 & 0xfffffbe0) == 0xdac143e0 (xpaci/xpacd) */
     bic w2, w0, #0x1f
     bic w2, w2, #0x400
     movz w3, #0x43e0
     movk w3, #0xdac1, lsl #16
     cmp w2, w3
-    b.eq el0_skip4
-    /* Fast case 2c: (w0 & 0xffffc3e0) == 0xdac103e0 && ((w0 >> 10) & 31) < 16 */
+    b.eq L_el0_skip4
+    /* Fast case 3c: (w0 & 0xffffc3e0) == 0xdac103e0 && ((w0 >> 10) & 31) < 16 */
     bic w2, w0, #0x1f
     bic w2, w2, #0x3c00
     movz w3, #0x03e0
     movk w3, #0xdac1, lsl #16
     cmp w2, w3
-    b.ne el0_check_full
+    b.ne L_el0_check_full
     ubfx w2, w0, #10, #5
     cmp w2, #16
-    b.lo el0_skip4
-el0_check_full:
-    ldp x2, x3, [sp, #16]
-    ldp x0, x1, [sp, #0]
-    add sp, sp, #32
+    b.lo L_el0_skip4
+L_el0_check_full:
+    /* Only pacga (0x9ac03000) needs C dispatch; reject all other opcodes immediately */
+    movz w3, #0xfc00
+    movk w3, #0xffe0, lsl #16
+    and w2, w0, w3
+    movz w3, #0x3000
+    movk w3, #0x9ac0, lsl #16
+    cmp w2, w3
+    b.ne L_el0_bail_fast
     sub sp, sp, #272
-    stp x0, x1, [sp, #0]
+    str w0, [sp, #264]
+    ldp x2, x3, [sp, #272]
+    stp x2, x3, [sp, #0]
+    ldp x2, x3, [sp, #288]
     stp x2, x3, [sp, #16]
     stp x4, x5, [sp, #32]
     stp x6, x7, [sp, #48]
-    stp x8, x9, [sp, #64]
-    stp x10, x11, [sp, #80]
+    ldp x2, x3, [sp, #304]
+    stp x2, x3, [sp, #64]
+    ldp x2, x3, [sp, #320]
+    stp x2, x3, [sp, #80]
     stp x12, x13, [sp, #96]
     stp x14, x15, [sp, #112]
     stp x16, x17, [sp, #128]
@@ -141,30 +646,29 @@ el0_check_full:
     stp x24, x25, [sp, #192]
     stp x26, x27, [sp, #208]
     stp x28, x29, [sp, #224]
+    ldr x30, [sp, #336]
     mrs x1, sp_el0
     stp x30, x1, [sp, #240]
     mrs x2, elr_el1
     str x2, [sp, #256]
-    ldtr w1, [x2]
+    ldr w1, [sp, #264]
     mov x0, sp
     bl _firefly_soft_pauth_el0_dispatch
-    cbz w0, el0_bail_full
+    cbz w0, L_el0_bail_full
     ldr x2, [sp, #256]
     msr elr_el1, x2
     restore_frame
+    add sp, sp, #80
     eret
-el0_bail_full:
+L_el0_bail_full:
     restore_frame
+    add sp, sp, #80
     b _firefly_pauth_original_el0
-el0_skip4:
+L_el0_skip4:
     add x1, x1, #4
     msr elr_el1, x1
-    ldp x2, x3, [sp, #16]
-    ldp x0, x1, [sp, #0]
-    add sp, sp, #32
+    restore_el0_fast
     eret
-el0_bail_fast:
-    ldp x2, x3, [sp, #16]
-    ldp x0, x1, [sp, #0]
-    add sp, sp, #32
+L_el0_bail_fast:
+    restore_el0_fast
     b _firefly_pauth_original_el0

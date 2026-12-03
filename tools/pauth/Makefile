@@ -100,7 +100,7 @@ $(BUILD_DIR)/PauthEarly.a: $(MACH_OBJECTS)
 SOFT_OBJECTS = $(addprefix $(BUILD_DIR)/mach-soft/,xnu-soft.o xnu-soft-vectors.o pauth.o qarma5.o stub-target.o)
 SOFT_CC1 = -cc1 -triple arm64e-apple-macosx15.0.0 -target-cpu cortex-a55 \
 	-target-feature -fp-armv8 -target-feature -neon -mrelocation-model pic -pic-level 2 \
-	-ffreestanding -fno-builtin -emit-obj -O2 $(WARNINGS) -I "$(HANDOFF_HEADERS)" \
+	-ffreestanding -fno-builtin -DFIREFLY_XNU_SOFT_FAST=1 -emit-obj -O3 $(WARNINGS) -I "$(HANDOFF_HEADERS)" \
 	-internal-isystem "$(shell $(MACH_CC) -print-resource-dir)/include"
 
 .PHONY: xnu-soft

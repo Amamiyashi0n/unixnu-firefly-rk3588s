@@ -16,7 +16,7 @@ BootROM -> eMMC idblock (SPL v1.13 / BL31 v1.44 / OP-TEE v1.15 / DDR v1.15)
 
 ### Software Pointer Authentication (Soft-PAuth)
 - RK3588S Cortex-A76/A55 cores lack hardware `FEAT_PAuth` (`ID_AA64ISAR1_EL1` APA/API/GPA/GPI = 0).
-- `tools/pauth/` provides a QARMA5 FEAT_PAuth2 XOR decoder and static Mach-O rewriter (`rewrite-xnu.py`) integrated into `build/sequoia-xnu/package-probe.sh`.
+- `tools/pauth/` provides a 2-pass frequency-sorted 2,048-entry opcode palette (`UDF #0xe800..0xefff` -> `_firefly_pac_palette`), 9-instruction keyed PRF (`pauth_fast_pac` under `FIREFLY_XNU_SOFT_FAST` with QARMA5 fallback), 64-byte zero-full-frame EL1 assembly fast paths for the top 11 kernel opcodes (94.7% of sites), and an EL0 vector (`_firefly_soft_pauth_el0_vector`) that translates `ELR_EL1` via `AT S1E0R` + `_pmap_valid_address` + `_phystokv` so instruction reads never take an `SP1` Access-Flag fault when `vm_pageout` ages user code pages.
 - UEFI (`UniXNUFirefly/Entropy/`) seeds `/chosen/random-seed` from the RK3588 TRNGv1 and populates early PAuth handoff keys (`firefly-early-pauth=1`).
 
 ### Storage & Watchdog (`NativeEmmc`)
@@ -35,7 +35,7 @@ BootROM -> eMMC idblock (SPL v1.13 / BL31 v1.44 / OP-TEE v1.15 / DDR v1.15)
   - `NativeLegacyDisplay.cpp` + `OriginalLegacyFramebufferABI.h` expose `max_layers = 2`, synchronize against Mali-G610 CSF fences, track swaps via `gFireflyValidated[256]`, and unlink out-of-order prepended cursor swaps (`TAILQ_INSERT_HEAD` on `self + 5744`) from any queue position before `retireSwapLocked()`.
 
 ### GPU & Metal Stack (`Mali` + `build/sequoia-metal/`)
-- Kernel Mali-G610 CSF driver (`UniXNU-firefly/package/Mali/Mali.cpp`, 750 MHz OPP, `mali=8 mali-pool=512 mali-postflush=1 mali-metal=1 mali-grant=* mali-plugin-grant=*`) with exported CSF fence wait synchronization for VOP2 scanout.
+- Kernel Mali-G610 CSF driver (`UniXNU-firefly/package/Mali/Mali.cpp`, 800 MHz `NPLL`, `mali=8 mali-pool=256 mali-postflush=1 mali-metal=1 mali-epri=50 mali-aflush=1 mali-ycbcr-filter=device`) with decoupled `gPoolLock`, `48 MiB` WC BO recycle cache, `kIOReturnNotReady` lossless ring-full backpressure (`128 KiB` 1,024-job rings), `64 KiB` R/W `GPU VA 0x0` null-buffer scratch guard, `gpuHardRecover()` live MCU self-healing, `24 MiB`/`8 MiB` per-process tiler heaps, and scoped `NativeSandboxGrantProcess` desktop allowlist.
 - Userspace `NativeMaliMetal.gpuaddon` bridges Metal to **Mesa PanVK** via **metal2vulkan** (`NativeBridgeMetalDevice`), verified active for `WindowServer`, `Installer Progress`, `loginwindow`, `SecurityAgent`, and `VTDecoderXPCService`.
 
 ### Type-C USB 2.0 Device & Native ADB (`UniXNU-firefly/package/Rk3588UsbAdb/`)

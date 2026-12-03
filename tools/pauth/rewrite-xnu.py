@@ -87,29 +87,66 @@ def rewrite(contents, recognizes, *, macos_members=()):
     if any(contents[table_at + 8:table_at + table["size"]]):
         raise ValueError("expected a blank PAuth site table")
 
-    sites = []
-    out = bytearray(contents)
-    per_member, seals = {}, {}
+    import collections
+    symbols_early = {name: address for address, names in image.symbols().items() for name in names}
+    pal_va = symbols_early.get("_firefly_pac_palette")
+    pal_at = None
+    if pal_va is not None:
+        pal_at = image.offset(pal_va, 2048 * 4)
+        if struct.unpack_from("<I", contents, pal_at)[0] != 0x46504150:
+            raise ValueError("unexpected magic in _firefly_pac_palette")
+
+    # Pass 1: collect frequencies and verify reserved UDF range is clear
+    freq = collections.Counter()
+    member_scans = []
     for name, member in images:
         excluded = set()
         if (command := member.command(LC_DATA_IN_CODE)) is not None:
             pos, size = struct.unpack_from("<II", contents, command[0] + 8)
             for offset, length, _ in struct.iter_unpack("<IHH", contents[pos:pos + size]):
                 excluded.update(range(offset & ~3, offset + length, 4))
-        begin = len(sites)
+        sec_list = []
         for va, length in sections(member, include_unflagged_text=True):
             if va == table["va"] and length == table["size"]:
                 continue
+            if pal_va is not None and va == pal_va:
+                continue
             start = member.offset(va, length)
+            sec_list.append((va, length, start))
             for i, (word,) in enumerate(struct.iter_unpack("<I", contents[start:start + length])):
                 pos = start + 4 * i
                 if pos in excluded:
                     continue
-                if word == TRAP:
-                    raise ValueError(f"{name} already contains the reserved UDF")
+                if word == TRAP or (pal_at is not None and 0xe800 <= word < 0xf000):
+                    raise ValueError(f"{name} already contains a reserved PAuth UDF ({hex(word)})")
+                if recognizes(word):
+                    freq[word] += 1
+        member_scans.append((name, member, excluded, sec_list))
+
+    palette_words = [w for w, _ in freq.most_common()]
+    use_palette = pal_at is not None and 0 < len(palette_words) <= 2048
+    pal_map = {w: idx for idx, w in enumerate(palette_words)} if use_palette else {}
+
+    sites = []
+    out = bytearray(contents)
+    if use_palette:
+        for idx, w in enumerate(palette_words):
+            struct.pack_into("<I", out, pal_at + idx * 4, w)
+        for idx in range(len(palette_words), 2048):
+            struct.pack_into("<I", out, pal_at + idx * 4, 0)
+
+    per_member, seals = {}, {}
+    for name, member, excluded, sec_list in member_scans:
+        begin = len(sites)
+        for va, length, start in sec_list:
+            for i, (word,) in enumerate(struct.iter_unpack("<I", contents[start:start + length])):
+                pos = start + 4 * i
+                if pos in excluded:
+                    continue
                 if recognizes(word):
                     sites.append((va + 4 * i - root.base, word))
-                    struct.pack_into("<I", out, pos, TRAP)
+                    trap_op = (0xe800 | pal_map[word]) if use_palette else TRAP
+                    struct.pack_into("<I", out, pos, trap_op)
         per_member[name] = len(sites) - begin
         if name == CORECRYPTO:
             seals[name] = reseal_corecrypto(member, contents, out)

@@ -43,6 +43,7 @@
 #include "mali_uapi.h"
 
 extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
+extern "C" void proc_selfname(char *buf, int size);
 // The display driver's GPU hand-off (drivers/GopFramebuffer/NativeGOPPresenter.cpp, linked with the display archive only): the render server's
 // presenter reaches it through its connection to this driver, because the sandbox lets it open the accelerator and not the presenter's service.
 // Weak fallbacks keep a kernel that links this driver without the display archive linkable; the display driver's strong definitions replace them.
@@ -436,7 +437,7 @@ constexpr uint32_t kSharedVa = 0x04000000;
 constexpr unsigned kMaxSections = 16;
 
 struct Section {
-  uint32_t flags, vaStart, vaEnd;
+  uint32_t flags, vaStart, vaEnd, dataStart, dataEnd;
   Mem mem;
 };
 Section gSections[kMaxSections];
@@ -468,7 +469,7 @@ bool loadFirmware() {
       } else if (vaEnd > vaStart) {
         if (gSectionCount == kMaxSections) { printf("mali: too many firmware sections\n"); return false; }
         Section &s = gSections[gSectionCount];
-        s.flags = flags; s.vaStart = vaStart; s.vaEnd = vaEnd;
+        s.flags = flags; s.vaStart = vaStart; s.vaEnd = vaEnd; s.dataStart = dataStart; s.dataEnd = dataEnd;
         if (!memAlloc(s.mem, vaEnd - vaStart)) { printf("mali: no memory for section %#x-%#x\n", vaStart, vaEnd); return false; }
         memcpy(s.mem.kva, kFirmware + dataStart, dataEnd - dataStart);   // the rest is zero (memAlloc cleared it; kSecZero is the same thing)
         const bool cached = (flags & kSecCacheMask) == kSecCached;
@@ -915,9 +916,16 @@ struct Bo {
   unsigned poolCount;
   bool readOnly;         // BO_CREATE_HOST over pages the task maps read-only (a mapped file, a constant segment): the GPU maps them read-only too
   bool hostCopy;         // BO_CREATE_HOST over a file's pages: a copy in pages of its own (md, kva), not a pin of the caller's (see boCreateHost)
+  Bo *freeNext;          // intrusive deferred-free link
 };
 unsigned gBoLive;
 uint64_t gBoContig[2];    // buffer objects of 2 MiB or more: [0] made of one 2 MiB aligned run of physical memory, [1] of whatever pages the allocator had
+extern IOLock *gLock;
+IOLock *gPoolLock;
+Bo *gDeferredBoFree;
+constexpr unsigned kRecycleCap = 32;
+constexpr size_t kRecycleMaxBytes = 48ull << 20;
+struct BoRecycle { Bo *items[kRecycleCap]; unsigned count; size_t bytes; uint64_t hits; } gBoRecycle;
 
 // ---- a pool of 2 MiB aligned physical memory for the big buffer objects, taken once at start. By the time the first client asks for a texture
 // (about 100 s after boot) physical memory is so fragmented that not even one 2 MiB run is left (blk2: every contiguous try failed from 115 s on, the
@@ -931,6 +939,7 @@ struct BoPool { PoolGranule *g; unsigned granules, inUse, peak; } gBoPool;
 uint64_t gPoolHits, gPoolMisses;
 
 void boPoolInit() {
+  if (!gPoolLock) gPoolLock = IOLockAlloc();
   unsigned mib = 512;
   PE_parse_boot_argn("mali-pool", &mib, sizeof mib);
   unsigned want = mib / 2;
@@ -960,19 +969,29 @@ void boPoolInit() {
 
 // `count` free granules (any), marked used and listed in `out`; false if the pool has fewer.
 bool boPoolTake(unsigned count, unsigned *out) {
+  if (gPoolLock) IOLockLock(gPoolLock);
   BoPool &p = gBoPool;
-  if (!p.g || p.granules - p.inUse < count) return false;
+  if (!p.g || p.granules - p.inUse < count) {
+    if (gPoolLock) IOLockUnlock(gPoolLock);
+    return false;
+  }
   unsigned got = 0;
   for (unsigned i = 0; i < p.granules && got < count; ++i)
     if (!p.g[i].used) { p.g[i].used = 1; out[got++] = i; }
   p.inUse += count;
   if (p.inUse > p.peak) p.peak = p.inUse;
+  if (gPoolLock) IOLockUnlock(gPoolLock);
   return true;
 }
 
-void boFree(Bo *bo) {
-  if (!bo) return;
-  if (bo->pooled) { for (unsigned i = 0; i < bo->poolCount; ++i) gBoPool.g[bo->poolIdx[i]].used = 0; gBoPool.inUse -= bo->poolCount; IODeleteData(bo->poolIdx, unsigned, bo->poolCount); }
+void boPoolPut(const unsigned *idx, unsigned count) {
+  if (gPoolLock) IOLockLock(gPoolLock);
+  for (unsigned i = 0; i < count; ++i) gBoPool.g[idx[i]].used = 0;
+  gBoPool.inUse -= count;
+  if (gPoolLock) IOLockUnlock(gPoolLock);
+}
+
+void boDestroyRaw(Bo *bo) {
   if (!bo->host && !bo->pooled) {
     for (size_t off = 0; bo->pages && off < bo->size; off += PAGE_SIZE)
       if (bo->pages[off >> 12]) pmap_set_cache_attributes(static_cast<unsigned int>(bo->pages[off >> 12] >> PAGE_SHIFT), 0x2U);
@@ -982,21 +1001,99 @@ void boFree(Bo *bo) {
   if (bo->md) { (void)bo->md->complete(); bo->md->release(); }
   if (bo->pages) IODeleteData(bo->pages, uint64_t, bo->size >> 12);
   IODelete(bo, Bo, 1);
-  --gBoLive;
 }
-void boRelease(Bo *bo) { if (bo && --bo->refs == 0) boFree(bo); }
+
+void boFree(Bo *bo) {
+  if (!bo) return;
+  if (bo->pooled) {
+    boPoolPut(bo->poolIdx, bo->poolCount);
+    IODeleteData(bo->poolIdx, unsigned, bo->poolCount);
+    if (bo->md) { (void)bo->md->complete(); bo->md->release(); }
+    if (bo->pages) IODeleteData(bo->pages, uint64_t, bo->size >> 12);
+    IODelete(bo, Bo, 1);
+    __atomic_sub_fetch(&gBoLive, 1u, __ATOMIC_RELAXED);
+    return;
+  }
+  if (gPoolLock && !bo->host && bo->md && bo->kva && bo->pages && bo->size >= (64ull << 10) && bo->size <= (64ull << 20)) {
+    Bo *evict[kRecycleCap] = {};
+    unsigned evictCnt = 0;
+    IOLockLock(gPoolLock);
+    while (gBoRecycle.count > 0 && (gBoRecycle.count >= kRecycleCap || gBoRecycle.bytes + bo->size > kRecycleMaxBytes)) {
+      Bo *old = gBoRecycle.items[0];
+      gBoRecycle.bytes -= old->size;
+      --gBoRecycle.count;
+      if (gBoRecycle.count) memmove(&gBoRecycle.items[0], &gBoRecycle.items[1], gBoRecycle.count * sizeof(Bo *));
+      evict[evictCnt++] = old;
+    }
+    if (gBoRecycle.count < kRecycleCap && gBoRecycle.bytes + bo->size <= kRecycleMaxBytes) {
+      bo->owner = nullptr; bo->refs = 0; bo->freeNext = nullptr;
+      gBoRecycle.items[gBoRecycle.count++] = bo;
+      gBoRecycle.bytes += bo->size;
+      IOLockUnlock(gPoolLock);
+      __atomic_sub_fetch(&gBoLive, 1u, __ATOMIC_RELAXED);
+      for (unsigned i = 0; i < evictCnt; ++i) boDestroyRaw(evict[i]);
+      return;
+    }
+    IOLockUnlock(gPoolLock);
+    for (unsigned i = 0; i < evictCnt; ++i) boDestroyRaw(evict[i]);
+  }
+  boDestroyRaw(bo);
+  __atomic_sub_fetch(&gBoLive, 1u, __ATOMIC_RELAXED);
+}
+
+void boRelease(Bo *bo) {
+  if (!bo || --bo->refs != 0) return;
+  if (gLock) {
+    bo->freeNext = gDeferredBoFree;
+    gDeferredBoFree = bo;
+  } else {
+    boFree(bo);
+  }
+}
+
+void boUnlockAndDrainDeferredFree() {
+  Bo *list = gDeferredBoFree;
+  gDeferredBoFree = nullptr;
+  IOLockUnlock(gLock);
+  while (list) {
+    Bo *nxt = list->freeNext;
+    list->freeNext = nullptr;
+    boFree(list);
+    list = nxt;
+  }
+}
 
 Bo *boCreate(size_t size, void *owner) {
   size = (size + 0xfff) & ~static_cast<size_t>(0xfff);
   if (!size || size > (1ull << 32)) return nullptr;
+  if (gPoolLock && owner && size >= (64ull << 10) && size <= (64ull << 20)) {
+    Bo *reused = nullptr;
+    IOLockLock(gPoolLock);
+    for (unsigned i = gBoRecycle.count; i > 0; --i) {
+      if (gBoRecycle.items[i - 1]->size == size) {
+        reused = gBoRecycle.items[i - 1];
+        gBoRecycle.bytes -= size;
+        --gBoRecycle.count;
+        if (i - 1 < gBoRecycle.count)
+          memmove(&gBoRecycle.items[i - 1], &gBoRecycle.items[i], (gBoRecycle.count - (i - 1)) * sizeof(Bo *));
+        ++gBoRecycle.hits;
+        break;
+      }
+    }
+    IOLockUnlock(gPoolLock);
+    if (reused) {
+      __atomic_add_fetch(&gBoLive, 1u, __ATOMIC_RELAXED);
+      reused->refs = 1; reused->owner = owner; reused->readOnly = false; reused->hostCopy = false; reused->freeNext = nullptr;
+      memset(reused->kva, 0, size);
+      __asm__ volatile("dsb sy" ::: "memory");
+      return reused;
+    }
+  }
   Bo *bo = IONewZero(Bo, 1);
   if (!bo) return nullptr;
-  ++gBoLive;
+  __atomic_add_fetch(&gBoLive, 1u, __ATOMIC_RELAXED);
   bo->size = size; bo->refs = 1; bo->owner = owner;
   bo->pages = IONewZeroData(uint64_t, size >> 12);
-  // A buffer of 2 MiB or more first tries one 2 MiB aligned run of physical memory, which the page table maps as 2 MiB blocks (ctxMapBo): the GPU's
-  // translation of a big texture is then a few entries, not one per 4 KiB. Fragmented memory has no such run: the pages the allocator has will do.
-  // mali-contig=0 skips the try.
   static unsigned contigOn = 99;
   if (contigOn == 99) { unsigned v = 1; PE_parse_boot_argn("mali-contig", &v, sizeof v); contigOn = v ? 1 : 0; }
   bool prepared = false;
@@ -1018,16 +1115,15 @@ Bo *boCreate(size_t size, void *owner) {
         bo->pooled = true; bo->poolIdx = idx; bo->poolCount = count;
         __asm__ volatile("dsb sy" ::: "memory");
         IODeleteData(ranges, IOAddressRange, count);
-        ++gPoolHits;
+        __atomic_add_fetch(&gPoolHits, 1ull, __ATOMIC_RELAXED);
         return bo;
       }
       if (bo->md) { bo->md->release(); bo->md = nullptr; }
-      for (unsigned i = 0; i < count; ++i) gBoPool.g[idx[i]].used = 0;
-      gBoPool.inUse -= count;
+      boPoolPut(idx, count);
     }
     if (idx) IODeleteData(idx, unsigned, count);
     if (ranges) IODeleteData(ranges, IOAddressRange, count);
-    ++gPoolMisses;
+    __atomic_add_fetch(&gPoolMisses, 1ull, __ATOMIC_RELAXED);
   }
   if (bo->pages && contigOn && size >= 0x200000 && !gBoPool.g) {
     bo->md = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
@@ -1035,7 +1131,7 @@ Bo *boCreate(size_t size, void *owner) {
         size, 0x000000ffffe00000ULL);
     prepared = bo->md && bo->md->prepare() == kIOReturnSuccess;
     if (bo->md && !prepared) { bo->md->release(); bo->md = nullptr; }
-    ++gBoContig[prepared ? 0 : 1];
+    __atomic_add_fetch(&gBoContig[prepared ? 0 : 1], 1ull, __ATOMIC_RELAXED);
     static unsigned reported;
     if ((!prepared || size >= 0x1000000) && reported < 40) { ++reported; printf("mali: bo of %lu KiB: %s\n", static_cast<unsigned long>(size >> 10), prepared ? "one aligned run" : "no aligned run, scattered pages"); }
   }
@@ -1091,7 +1187,7 @@ Bo *boCreateHost(task_t task, uint64_t ptr, uint64_t size, void *owner) {
   }
   Bo *bo = IONewZero(Bo, 1);
   if (!bo) return refuse("no memory");
-  ++gBoLive;
+  __atomic_add_fetch(&gBoLive, 1u, __ATOMIC_RELAXED);
   bo->size = static_cast<size_t>(size); bo->refs = 1; bo->owner = owner;
   bo->pages = IONewZeroData(uint64_t, bo->size >> 12);
   bo->host = bo->pages ? IOMemoryDescriptor::withAddressRange(ptr, size, static_cast<IOOptionBits>(kIODirectionInOut), task) : nullptr;
@@ -1153,6 +1249,7 @@ struct Ctx {
 Ctx *gCtx = nullptr;
 Ctx *gAsCtx[kAsCount];     // who holds which address space (0 is the MCU's and never handed out)
 uint64_t gUseClock;
+Mem gNullGuard;            // 64 KiB zero/scratch guard mapped at GPU VA 0x0..0x10000 for unbound/null MTLBuffer reads
 
 // userVaRange 0: the default, everything below the kernel's region.
 Ctx *ctxCreate(uint64_t userVaRange = 0, void *owner = nullptr) {
@@ -1162,6 +1259,10 @@ Ctx *ctxCreate(uint64_t userVaRange = 0, void *owner = nullptr) {
     if (c.used) continue;
     memset(&c, 0, sizeof c);
     if (!vmInit(c.pt, kCtxPtPages)) { printf("mali: ctx: no memory for the page tables\n"); return nullptr; }
+    if (owner) {
+      if (!gNullGuard.kva) (void)memAlloc(gNullGuard, 0x10000);
+      if (gNullGuard.kva) (void)vmMap(c.pt, 0, gNullGuard, kLeafData);
+    }
     c.used = true; c.id = i + 1; c.owner = owner;
     c.userVaRange = userVaRange ? userVaRange : kKernelVaBase;
     c.kernelNext = c.userVaRange;
@@ -1350,6 +1451,12 @@ void heapsFree(Ctx *c) {
 // initialChunks chunks of chunkSize (a multiple of 4 KiB, 128 KiB .. 8 MiB), chained newest first. Returns the heap's index or -1.
 int heapCreate(Ctx &c, uint32_t initialChunks, uint32_t chunkSize, uint32_t maxChunks, void *owner, uint64_t *ctxVa, uint64_t *firstChunkVa) {
   if (!initialChunks || initialChunks > maxChunks || (chunkSize & 0xfff) || chunkSize < 0x20000 || chunkSize > 0x800000) return -1;
+  if (owner && chunkSize <= 0x200000) {
+    char hname[17] = {};
+    proc_selfname(hname, sizeof hname);
+    const uint32_t wantChunks = (strcmp(hname, "WindowServer") == 0) ? 12u : 4u;
+    if (maxChunks >= wantChunks && initialChunks < wantChunks) initialChunks = wantChunks;
+  }
   if (!c.heapPool) {
     Bo *pool = boCreate(kMaxHeapsPerCtx * kHeapCtxStride, nullptr);
     if (!pool) return -1;
@@ -1514,6 +1621,8 @@ bool groupIdle(Group &g) {
   return true;
 }
 
+bool gpuHardRecover(const char *why);
+
 // Take the group out of its slot (what it has run is done, or it is being destroyed).
 void groupStop(Group &g) {
   if (g.csg == kNoSlot) return;
@@ -1521,8 +1630,13 @@ void groupStop(Group &g) {
   if (slotView(g.csg, s)) {
     s.in->req = s.in->req & ~kCsgStateMask;   // CSG_STATE_TERMINATE = 0
     ringGlobalDoorbell(g.csg);
-    const bool gone = waitUs(1000000, [&s] { return (s.out->ack & kCsgStateMask) == 0; });
-    if (!gone) { printf("mali: group %u did NOT terminate (req %#x ack %#x)\n", g.csg, s.in->req, s.out->ack); faultReport(); }
+    const bool gone = waitUs(500000, [&s] { return (s.out->ack & kCsgStateMask) == 0; });
+    if (!gone) {
+      printf("mali: group %u did NOT terminate (req %#x ack %#x)\n", g.csg, s.in->req, s.out->ack);
+      faultReport();
+      (void)gpuHardRecover("group terminate timeout");
+      return;
+    }
     for (unsigned q = 0; q < g.queues; ++q) {
       CsView c;
       if (csView(s, q, c)) c.in->req = c.in->req & ~kCsStateMask;   // CS_STATE_STOP
@@ -1539,6 +1653,9 @@ bool groupStart(Group &g, unsigned csg) {
   Ctx &ctx = *g.ctx;
   const GroupParams &gp = g.gp;
   const unsigned queues = g.queues;
+  bool recoveredOnce = false;
+retry_prog:
+  if (!ctx.as && !ctxActivate(ctx)) return false;
   SlotView s;
   if (!slotView(csg, s)) { printf("mali: group: slot %u interface outside the shared section\n", csg); return false; }
   if (queues > s.ctl->streamNum) { printf("mali: group: %u queues wanted, the slot has %u\n", queues, s.ctl->streamNum); return false; }
@@ -1594,6 +1711,10 @@ bool groupStart(Group &g, unsigned csg) {
   if (!started) {
     printf("mali: group: slot %u did NOT start (req %#x ack %#x)\n", csg, s.in->req, s.out->ack);
     faultReport();
+    if (!recoveredOnce && gpuHardRecover("slot start timeout")) {
+      recoveredOnce = true;
+      goto retry_prog;
+    }
     return false;
   }
   for (unsigned q = 0; q < queues; ++q) {
@@ -1697,7 +1818,10 @@ bool groupSubmit(Group &g, unsigned q, uint64_t csVa, uint32_t csSize, uint32_t 
   if (g.csg == kNoSlot || !slotView(g.csg, s) || !csView(s, q, c)) return false;
   volatile RingInput *ri = reinterpret_cast<volatile RingInput *>(gSlotRes[g.csg].iface[q].kva);
   volatile RingOutput *ro = reinterpret_cast<volatile RingOutput *>(gSlotRes[g.csg].iface[q].kva + 0x1000);
-  if (qu.insert + kJobBytes - ro->extract > qu.ringSize) return false;
+  volatile uint64_t *donePtr = reinterpret_cast<volatile uint64_t *>(g.sync.kva + q * 16);
+  const uint64_t retiredBytes = (*donePtr) * kJobBytes;
+  const uint64_t ringHead = ro->extract < retiredBytes ? ro->extract : retiredBytes;
+  if (qu.insert + 4 * kJobBytes - ringHead > qu.ringSize) return false;
 
   const unsigned regs = (c.ctl->features & 0xff) + 1;
   if (regs < 8) return false;
@@ -1749,6 +1873,54 @@ bool groupWait(Group &g, unsigned q, uint64_t seqno, unsigned timeoutUs) {
 
 // Say what went wrong on the GPU as it happens: an MMU fault (which address space, which address) and a queue that faulted or died (what the firmware says).
 // Polled, like everything else of this driver: after the calls that touch the groups and when a fence wait ran out.
+bool gpuHardRecover(const char *why) {
+  static unsigned recoveries;
+  static uint64_t lastRecTicks;
+  uint64_t freq = 0, now = 0;
+  __asm__ volatile("mrs %0, cntfrq_el0\n\tmrs %1, cntvct_el0" : "=r"(freq), "=r"(now));
+  if (lastRecTicks && freq && now - lastRecTicks < freq) return false;
+  lastRecTicks = now;
+  printf("mali: RECOVERING wedged GPU/MCU #%u (%s)\n", ++recoveries, why);
+  for (unsigned slot = 0; slot < kMaxGroups; ++slot) {
+    if (Group *sg = gSlotGroup[slot]) {
+      for (unsigned q = 0; q < sg->queues; ++q) {
+        volatile uint64_t *done = reinterpret_cast<volatile uint64_t *>(sg->sync.kva + q * 16);
+        if (*done < sg->q[q].seqno) *done = sg->q[q].seqno;
+      }
+      gSlotGroup[slot] = nullptr;
+      if (sg->ctx && sg->ctx->residentGroups) --sg->ctx->residentGroups;
+      sg->csg = kNoSlot;
+    }
+    if (gSlotRes[slot].ready) {
+      if (gSlotRes[slot].suspend.kva) memset(gSlotRes[slot].suspend.kva, 0, gSlotRes[slot].suspend.size);
+      if (gSlotRes[slot].protm.md && gSlotRes[slot].protm.kva) memset(gSlotRes[slot].protm.kva, 0, gSlotRes[slot].protm.size);
+      for (unsigned q = 0; q < kMaxQueues; ++q)
+        if (gSlotRes[slot].iface[q].kva) memset(gSlotRes[slot].iface[q].kva, 0, gSlotRes[slot].iface[q].size);
+    }
+  }
+  for (unsigned as = 1; as < kAsCount; ++as) {
+    if (Ctx *ac = gAsCtx[as]) {
+      ac->as = 0;
+      ac->residentGroups = 0;
+      gAsCtx[as] = nullptr;
+    }
+  }
+  gpuWrite(kMcuControl, 0);
+  if (!softReset()) return false;
+  l2Test();
+  for (unsigned i = 0; i < gSectionCount; ++i) {
+    Section &s = gSections[i];
+    if (s.flags & kSecWr) {
+      memset(s.mem.kva, 0, s.mem.size);
+      if (s.dataEnd > s.dataStart) memcpy(s.mem.kva, kFirmware + s.dataStart, s.dataEnd - s.dataStart);
+    }
+  }
+  __asm__ volatile("dsb sy" ::: "memory");
+  const bool ok = asEnable(0, gMcuVm.pool.pa) && startMcu() && globalInterface();
+  printf("mali: GPU/MCU recovery %s\n", ok ? "SUCCEEDED" : "FAILED");
+  return ok;
+}
+
 void gpuFaultScan(const char *when) {
   static unsigned shown;
   static uint32_t lastFault[kMaxGroups][kMaxQueues], lastFatal[kMaxGroups][kMaxQueues];
@@ -2007,14 +2179,46 @@ void fillInfo(mali_dev_info &i) {
 
 }  // namespace
 
-extern "C" void proc_selfname(char *buf, int size);
+
+static bool maliIsBlockedBgProcess(const char *name) {
+  static int allowBg = -1;
+  if (allowBg < 0) {
+    unsigned v = 0;
+    PE_parse_boot_argn("mali-allow-bg", &v, sizeof v);
+    allowBg = v ? 1 : 0;
+  }
+  if (allowBg || !name || !name[0]) return false;
+  static const char *const kExact[] = {
+    "mds", "mds_stores", "visiond", "parsecd", "suggestd", "triald",
+    "financed", "tipsd", "chronod", "weatherd", "routined", "passd",
+    "rapportd", "aneuserd", "mil2ane", "sirittsd", "akd", "cloudd", "avconferenced", "UIKitSystem", "WidgetRenderer",
+  };
+  for (const char *ex : kExact)
+    if (strcmp(name, ex) == 0) return true;
+  static const char *const kPrefixes[] = {
+    "iconservicesagen", "Installer Progre", "ChronoCore", "mediaanalysisd", "photoanalysisd", "photolibraryd", "cloudphotod",
+    "intelligenceplat", "knowledgeconstru", "naturallanguaged",
+    "contextualunders", "proactiveeventtr", "generativeexperi", "modelmanagerd",
+    "assistantd", "siriknowledged", "siriactionsd", "parsec-fbf",
+    "BiomeAgent", "biomesyncd", "duetexpertd", "coreduetd",
+    "mdworker", "corespotlightd", "spotlightknowled",
+    "amsengagementd", "searchpartyd", "ScreenTime",
+  };
+  for (const char *pfx : kPrefixes)
+    if (strncmp(name, pfx, strlen(pfx)) == 0) return true;
+  return false;
+}
 
 IOReturn MaliService::newUserClient(task_t owningTask, void *securityID, UInt32 type, IOUserClient **handler) {
   if (!handler) return kIOReturnBadArgument;
   {
-    static unsigned seen;   // who opens a connection (the first few dozen): which processes got past the sandbox
+    static unsigned seen, refused;
     char name[17] = {};
     proc_selfname(name, sizeof name);
+    if (maliIsBlockedBgProcess(name)) {
+      if (refused++ < 24) printf("mali: refused background daemon %s\n", name);
+      return kIOReturnNotPermitted;
+    }
     if (seen < 64) { ++seen; printf("mali: connection opened by %s\n", name); }
   }
   MaliClient *client = OSTypeAlloc(MaliClient);
@@ -2049,7 +2253,7 @@ void MaliClient::releaseAll() {
     if (gCtx[i].used && gCtx[i].owner == this) ctxDestroy(&gCtx[i]);
   for (unsigned h = 0; bos && h < kMaxBoHandles; ++h)
     if (bos[h]) { boRelease(bos[h]); bos[h] = nullptr; }
-  IOLockUnlock(gLock);
+  boUnlockAndDrainDeferredFree();
 }
 
 IOReturn MaliClient::clientClose() {
@@ -2191,6 +2395,9 @@ void gpuStallScan() {
     }
     printf("mali: STALL   mmu AS%u: fault status %#x, status %#x; job irq raw %#x, mcu %u\n", g->ctx ? g->ctx->as : 0u, g->ctx ? gpu(asReg(g->ctx->as, kAsFaultStatus)) : 0u,
            g->ctx ? gpu(asReg(g->ctx->as, kAsStatus)) : 0u, gpu(kJobIntRaw), gpu(kMcuStatus));
+    since[idx] = 0; reported[idx] = 0;
+    (void)gpuHardRecover("gpuStallScan");
+    break;
   }
 }
 
@@ -2227,10 +2434,11 @@ void callStatRecord(uint32_t selector, uint64_t began, uint64_t locked, uint64_t
       static uint64_t lastBind[2];
       if (gBindPages[0] != lastBind[0] || gBindPages[1] != lastBind[1]) {
         lastBind[0] = gBindPages[0]; lastBind[1] = gBindPages[1];
-        printf("mali: client mappings so far: %llu pages cached, %llu pages uncached, of them %llu 2 MiB blocks (%llu MiB); buffers of 2 MiB or more: %llu in one aligned run, %llu in scattered pages; pool %u of %u granules in use (peak %u), %llu buffers from it, %llu it had no room for\n",
+        printf("mali: client mappings so far: %llu pages cached, %llu pages uncached, %llu 2M blocks (%llu MiB); pool %u/%u (peak %u, hits %llu, miss %llu); wc-recycle %u (%llu MiB, hits %llu)\n",
                static_cast<unsigned long long>(gBindPages[0]), static_cast<unsigned long long>(gBindPages[1]), static_cast<unsigned long long>(gBindBlocks),
-               static_cast<unsigned long long>(gBindBlocks * 2), static_cast<unsigned long long>(gBoContig[0]), static_cast<unsigned long long>(gBoContig[1]), gBoPool.inUse, gBoPool.granules, gBoPool.peak,
-               static_cast<unsigned long long>(gPoolHits), static_cast<unsigned long long>(gPoolMisses));
+               static_cast<unsigned long long>(gBindBlocks * 2), gBoPool.inUse, gBoPool.granules, gBoPool.peak,
+               static_cast<unsigned long long>(gPoolHits), static_cast<unsigned long long>(gPoolMisses),
+               gBoRecycle.count, static_cast<unsigned long long>(gBoRecycle.bytes >> 20), static_cast<unsigned long long>(gBoRecycle.hits));
       }
     }
   }
@@ -2262,20 +2470,87 @@ IOReturn MaliClient::externalMethod(uint32_t selector, IOExternalMethodArguments
     memcpy(&in, a->structureInput, sizeof in);
     r = fenceWait(in, &out);
     if (r == kIOReturnSuccess) { memcpy(a->structureOutput, &out, sizeof out); outSize = sizeof out; }
+  } else if (selector == MALI_BO_CREATE) {
+    mali_bo_create_in in;
+    if (a->structureInputSize < sizeof in || a->structureOutputSize < sizeof(mali_bo_create_out) || !a->structureInput || !a->structureOutput) return kIOReturnBadArgument;
+    memcpy(&in, a->structureInput, sizeof in);
+    if (!in.size || in.size > (1ull << 32)) return kIOReturnBadArgument;
+    Bo *bo = boCreate(static_cast<size_t>(in.size), this);
+    if (!bo) {
+      r = kIOReturnNoMemory;
+    } else {
+      const uint64_t lw0 = cntvct();
+      IOLockLock(gLock);
+      locked = began + (cntvct() - lw0);
+      unsigned h = 0;
+      while (!closed && bos && h < kMaxBoHandles && bos[h]) ++h;
+      if (closed || !bos || h == kMaxBoHandles) {
+        IOLockUnlock(gLock);
+        boFree(bo);
+        r = closed ? static_cast<IOReturn>(kIOReturnNotAttached) : kIOReturnNoResources;
+      } else {
+        bos[h] = bo;
+        boCreated++;
+        boLiveBytes += bo->size;
+        if (boLiveBytes > boPeakBytes) boPeakBytes = boLiveBytes;
+        IOLockUnlock(gLock);
+        mali_bo_create_out o = {h + 1, 0, bo->size};
+        memcpy(a->structureOutput, &o, sizeof o);
+        outSize = sizeof o;
+        r = kIOReturnSuccess;
+      }
+    }
+  } else if (selector == MALI_BO_CREATE_HOST) {
+    mali_bo_create_host_in in;
+    if (a->structureInputSize < sizeof in || a->structureOutputSize < sizeof(mali_bo_create_out) || !a->structureInput || !a->structureOutput) return kIOReturnBadArgument;
+    memcpy(&in, a->structureInput, sizeof in);
+    if (!in.size || (in.ptr | in.size) & 0xfff || in.size > (1ull << 30)) return kIOReturnBadArgument;
+    Bo *bo = boCreateHost(ownerTask, in.ptr, in.size, this);
+    if (!bo) {
+      r = kIOReturnNoMemory;
+    } else {
+      const uint64_t lw0 = cntvct();
+      IOLockLock(gLock);
+      locked = began + (cntvct() - lw0);
+      unsigned h = 0;
+      while (!closed && bos && h < kMaxBoHandles && bos[h]) ++h;
+      if (closed || !bos || h == kMaxBoHandles) {
+        IOLockUnlock(gLock);
+        boFree(bo);
+        r = closed ? static_cast<IOReturn>(kIOReturnNotAttached) : kIOReturnNoResources;
+      } else {
+        bos[h] = bo;
+        boHostBytes += bo->size;
+        IOLockUnlock(gLock);
+        mali_bo_create_out o = {h + 1, 0, bo->size};
+        memcpy(a->structureOutput, &o, sizeof o);
+        outSize = sizeof o;
+        r = kIOReturnSuccess;
+      }
+    }
   } else {
     IOLockLock(gLock);
     locked = cntvct();
     for (unsigned tries = 0;; ++tries) {
       r = closed ? static_cast<IOReturn>(kIOReturnNotAttached)
                  : dispatch(selector, static_cast<const uint8_t *>(a->structureInput), a->structureInputSize, static_cast<uint8_t *>(a->structureOutput), a->structureOutputSize, &outSize);
-      if (selector == MALI_GROUP_SUBMIT || selector == MALI_GROUP_DESTROY) gpuFaultScan(selector == MALI_GROUP_SUBMIT ? "after a submit" : "after a group destroy");
+      if (selector == MALI_GROUP_DESTROY) {
+        gpuFaultScan("after a group destroy");
+      } else if (selector == MALI_GROUP_SUBMIT) {
+        static uint64_t lastFaultScan = 0;
+        const uint64_t now = cntvct();
+        if (r != kIOReturnSuccess || !lastFaultScan || (gCallStatFreq && now - lastFaultScan >= gCallStatFreq / 20)) {
+          lastFaultScan = now;
+          gpuFaultScan("after a submit");
+        }
+      }
       gpuStallScan();
-      if (r != kIOReturnNotReady || tries >= 10000) break;   // a submit that found no slot: the busy groups finish on their own, without the lock
-      IOLockUnlock(gLock);
+      if (r != kIOReturnNotReady || tries >= 10000) break;
+      boUnlockAndDrainDeferredFree();
       IOSleep(1);
       IOLockLock(gLock);
     }
-    IOLockUnlock(gLock);
+    boUnlockAndDrainDeferredFree();
   }
   if (r == kIOReturnSuccess) a->structureOutputSize = outSize;
   if (selector != MALI_LOG && selector != MALI_GOP) callStatRecord(selector, began, locked, cntvct());   // (a wait for a frame is mostly idle time)
@@ -2389,7 +2664,7 @@ IOReturn MaliClient::dispatch(uint32_t selector, const uint8_t *in, uint32_t inS
           i.max_tiler_cores > __builtin_popcountll(i.tiler_core_mask) || i.group_priority > 15) return kIOReturnBadArgument;
       GroupParams p{};
       p.queues = i.queue_count;
-      for (unsigned q = 0; q < kMaxQueues; ++q) { p.ringSize[q] = i.ring_size[q]; p.queuePriority[q] = i.priority[q] > 15 ? 15 : i.priority[q]; }
+      for (unsigned q = 0; q < kMaxQueues; ++q) { p.ringSize[q] = (i.ring_size[q] == 0x10000u) ? 0x20000u : i.ring_size[q]; p.queuePriority[q] = i.priority[q] > 15 ? 15 : i.priority[q]; }
       p.computeMask = i.compute_core_mask; p.fragmentMask = i.fragment_core_mask; p.tilerMask = i.tiler_core_mask;
       p.maxCompute = i.max_compute_cores; p.maxFragment = i.max_fragment_cores; p.maxTiler = i.max_tiler_cores; p.priority = i.group_priority;
       Group *g = groupCreate(*c, p, this, false);   // it gets a slot when it first has work
@@ -2446,7 +2721,7 @@ IOReturn MaliClient::dispatch(uint32_t selector, const uint8_t *in, uint32_t inS
                  (unsigned long long)burstCnt, (unsigned long long)o.seqno);
         }
       }
-      if (!subOk) return kIOReturnNoSpace;
+      if (!subOk) return kIOReturnNotReady;   // ring full: externalMethod drops gLock, waits 1ms for GPU drain, and retries!
       PUT_OUT(mali_group_submit_out, o);
       return kIOReturnSuccess;
     }
@@ -2682,7 +2957,7 @@ MaliAccelerator::~MaliAccelerator() { static_cast<const AccelMeta *>(gAccelMeta)
 IOService *gAccelerator;
 
 void publishAccelerator() {
-  char plugin[32] = "NativeMaliMetal", klass[32] = "NativeMaliMetalDevice", grant[512] = "WindowServer,backboardd,iconservicesagen,Preferences,SpringBoard,PosterBoard,WidgetRenderer_D,AegirPoster,KaleidoscopePost,CollectionsPoste,PhotosPosterProv,MercuryPosterExt,GradientPosterEx,EmojiPosterExten,ExtragalacticPos,HelloPosterExten,PridePosterExten,UnityPosterExten";   // names are compared up to 16 characters: the wallpaper extensions render too (which of them is on the lock screen depends on the Data volume, so all of them are named)
+  char plugin[32] = "NativeMaliMetal", klass[32] = "NativeMaliMetalDevice", grant[512] = "WindowServer,SecurityAgent,loginwindow,Dock,com.apple.dock.e,Finder,SystemUIServer,ControlCenter,WallpaperAgent,SystemSettings,Terminal,Console,ActivityMonitor,Safari,TextEdit,Preview,Calculator,Chess,gpu-test";   // names are compared up to 16 characters: the wallpaper extensions render too (which of them is on the lock screen depends on the Data volume, so all of them are named)
   PE_parse_boot_argn("mali-plugin", plugin, sizeof plugin);
   PE_parse_boot_argn("mali-plugin-grant", grant, sizeof grant);
   const OSReturn loaded = OSKextLoadKextWithIdentifier("com.apple.iokit.IOGraphicsFamily");
@@ -2712,7 +2987,7 @@ void publishAccelerator() {
 }
 
 void serviceRegister() {
-  char grant[512] = "gpu-test,WindowServer,backboardd,iconservicesagen,Preferences,SpringBoard,PosterBoard,WidgetRenderer_D,AegirPoster,KaleidoscopePost,CollectionsPoste,PhotosPosterProv,MercuryPosterExt,GradientPosterEx,EmojiPosterExten,ExtragalacticPos,HelloPosterExten,PridePosterExten,UnityPosterExten";
+  char grant[512] = "WindowServer,SecurityAgent,loginwindow,Dock,com.apple.dock.e,Finder,SystemUIServer,ControlCenter,WallpaperAgent,SystemSettings,Terminal,Console,ActivityMonitor,Safari,TextEdit,Preview,Calculator,Chess,gpu-test";
   PE_parse_boot_argn("mali-grant", grant, sizeof grant);
   gService->setProperty("NativeSandboxGrantProcess", grant);
   gService->registerService();

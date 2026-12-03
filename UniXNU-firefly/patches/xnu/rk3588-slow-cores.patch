@@ -1,0 +1,116 @@
+--- a/osfmk/kern/sched_prim.c
++++ b/osfmk/kern/sched_prim.c
+@@ -5293,6 +5293,37 @@
+ 	return nset;
+ }
+ 
++
++/*
++ * RK3588 heterogeneous scheduling: logical 0..3 are Cortex-A76 fast cores and 4..7 are Cortex-A55 slow cores.
++ * sched-slowcpus=240 keeps interactive/UI threads (base_pri >= sched-slowpri, default 37) on fast cores whenever
++ * any fast core is idle or running a lower-priority preemptible thread.
++ */
++TUNABLE(uint32_t, sched_slow_cpu_mask, "sched-slowcpus", 0);
++TUNABLE(int, sched_slow_min_pri, "sched-slowpri", 37);
++
++static bool
++choose_processor_fast_victim(processor_set_t pset, thread_t thread, uint64_t slow_cpus)
++{
++	uint64_t active_map = ((pset->cpu_state_map[PROCESSOR_RUNNING] | pset->cpu_state_map[PROCESSOR_DISPATCHING]) &
++	    pset->recommended_bitmask & ~pset->pending_AST_URGENT_cpu_mask & ~slow_cpus);
++
++	if (SCHED(priority_is_urgent)(thread->sched_pri) == FALSE) {
++		active_map &= ~pset->pending_AST_PREEMPT_cpu_mask;
++	}
++	for (int cpuid = lsb_first(active_map); cpuid >= 0; cpuid = lsb_next(active_map, cpuid)) {
++		processor_t candidate = processor_array[cpuid];
++		#if CONFIG_SCHED_SMT
++		if (candidate->processor_primary == candidate && candidate->current_pri < thread->sched_pri) {
++#else
++		if (candidate->current_pri < thread->sched_pri) {
++#endif
++			return true;
++		}
++	}
++	return false;
++}
++
+ #if CONFIG_SCHED_SMT
+ /*
+  *	choose_processor_smt:
+@@ -5319,6 +5350,11 @@
+ 		processor = processor->processor_primary;
+ 	}
+ 
++	const uint64_t slow_cpus = (sched_slow_cpu_mask != 0 && thread->base_pri >= sched_slow_min_pri) ? (uint64_t)sched_slow_cpu_mask : 0;
++	if (slow_cpus != 0 && processor != PROCESSOR_NULL && bit_test(slow_cpus, processor->cpu_id)) {
++		processor = PROCESSOR_NULL;
++	}
++
+ 	/*
+ 	 * Only consult platform layer if pset is active, which
+ 	 * it may not be in some cases when a multi-set system
+@@ -5524,6 +5560,15 @@
+ 		 * Choose an idle processor, in pset traversal order
+ 		 */
+ 		uint64_t idle_primary_map = (pset->cpu_state_map[PROCESSOR_IDLE] & pset->primary_map & pset->recommended_bitmask);
++		bool slow_cpus_avoided = false;
++		if (slow_cpus != 0) {
++			if ((idle_primary_map & ~slow_cpus) != 0) {
++				idle_primary_map &= ~slow_cpus;
++			} else if (choose_processor_fast_victim(pset, thread, slow_cpus)) {
++				idle_primary_map = 0;
++				slow_cpus_avoided = true;
++			}
++		}
+ 		uint64_t preferred_idle_primary_map = idle_primary_map & pset->perfcontrol_cpu_preferred_bitmask;
+ 
+ 		/* there shouldn't be a pending AST if the processor is idle */
+@@ -5579,6 +5624,9 @@
+ 		if (SCHED(priority_is_urgent)(thread->sched_pri) == FALSE) {
+ 			active_map &= ~pset->pending_AST_PREEMPT_cpu_mask;
+ 		}
++		if (slow_cpus_avoided) {
++			active_map &= ~slow_cpus;
++		}
+ 
+ 		active_map = bit_ror64(active_map, (pset->last_chosen + 1));
+ 		for (int rotid = lsb_first(active_map); rotid >= 0; rotid = lsb_next(active_map, rotid)) {
+@@ -5802,6 +5850,11 @@
+ 
+ 	assert(thread->sched_pri <= MAXPRI);
+ 
++	const uint64_t slow_cpus = (sched_slow_cpu_mask != 0 && thread->base_pri >= sched_slow_min_pri) ? (uint64_t)sched_slow_cpu_mask : 0;
++	if (slow_cpus != 0 && processor != PROCESSOR_NULL && bit_test(slow_cpus, processor->cpu_id)) {
++		processor = PROCESSOR_NULL;
++	}
++
+ 	/*
+ 	 * At this point, we may have a processor hint, and we may have
+ 	 * an initial starting pset. If the hint is not in the pset, or
+@@ -5978,6 +6031,15 @@
+ 		 * Choose an idle processor, in pset traversal order
+ 		 */
+ 		uint64_t idle_map = (pset->cpu_state_map[PROCESSOR_IDLE] & pset->recommended_bitmask);
++		bool slow_cpus_avoided = false;
++		if (slow_cpus != 0) {
++			if ((idle_map & ~slow_cpus) != 0) {
++				idle_map &= ~slow_cpus;
++			} else if (choose_processor_fast_victim(pset, thread, slow_cpus)) {
++				idle_map = 0;
++				slow_cpus_avoided = true;
++			}
++		}
+ 		uint64_t preferred_idle_map = idle_map & pset->perfcontrol_cpu_preferred_bitmask;
+ 
+ 		/* there shouldn't be a pending AST if the processor is idle */
+@@ -6033,6 +6095,9 @@
+ 		if (SCHED(priority_is_urgent)(thread->sched_pri) == FALSE) {
+ 			active_map &= ~pset->pending_AST_PREEMPT_cpu_mask;
+ 		}
++		if (slow_cpus_avoided) {
++			active_map &= ~slow_cpus;
++		}
+ 
+ 		active_map = bit_ror64(active_map, (pset->last_chosen + 1));
+ 		for (int rotid = lsb_first(active_map); rotid >= 0; rotid = lsb_next(active_map, rotid)) {

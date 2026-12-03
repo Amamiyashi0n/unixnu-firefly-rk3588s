@@ -1,5 +1,11 @@
 #include "pauth.h"
 
+#ifdef FIREFLY_XNU_SOFT_FAST
+#define PAUTH_CIPHER(v, t, k) pauth_fast_pac((v), (t), (k))
+#else
+#define PAUTH_CIPHER(v, t, k) pauth_qarma5((v), (t), (k))
+#endif
+
 enum action { UNKNOWN, SIGN, AUTH, STRIP, GENERIC, BRANCH, CALL, RETURN };
 enum operand { REG31 = 31, USE_SP, USE_ZERO };
 
@@ -94,7 +100,7 @@ enum pauth_result pauth_execute(const struct pauth_config *config,
         const unsigned extension_bit = ignore_top ? 55 : 63;
         const uint64_t signing_input = pointer & (1ull << extension_bit)
             ? pointer | extension : pointer & ~extension;
-        const uint64_t pac = pauth_qarma5(signing_input, modifier, config->keys[insn.key]);
+        const uint64_t pac = PAUTH_CIPHER(signing_input, modifier, config->keys[insn.key]);
         /* FEAT_PAuth2 XORs into the incoming field, even for a tagged LR. */
         result = (pointer & ~extension) | (signing_input & range_bit) |
             ((pointer ^ pac) & tag);
@@ -104,7 +110,7 @@ enum pauth_result pauth_execute(const struct pauth_config *config,
     case BRANCH:
     case CALL:
     case RETURN:
-        if (((pointer ^ original ^ pauth_qarma5(original, modifier, config->keys[insn.key])) & tag))
+        if (((pointer ^ original ^ PAUTH_CIPHER(original, modifier, config->keys[insn.key])) & tag))
             return PAUTH_REJECTED;
         if (insn.action != AUTH) {
             if (original & 3)
@@ -116,7 +122,7 @@ enum pauth_result pauth_execute(const struct pauth_config *config,
         }
         break;
     case GENERIC:
-        result = pauth_qarma5(get(frame, insn.source), modifier, config->keys[PAUTH_GA]);
+        result = PAUTH_CIPHER(get(frame, insn.source), modifier, config->keys[PAUTH_GA]);
         result &= 0xffffffff00000000ull;
         break;
     case STRIP:
