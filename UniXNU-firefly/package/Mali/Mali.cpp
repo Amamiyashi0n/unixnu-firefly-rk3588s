@@ -346,8 +346,8 @@ constexpr uint64_t kMemAttr = 0x4c4c4c4c9c4c9f4cULL;
 // The tables are handed out of physically contiguous chunks: `pool` first (page 0 is the root table), then `more`, 64 KiB each when it is full.
 // Small on purpose: a lot of processes come and go, and after a few minutes the physical memory has no 1 MiB hole left (gpu33: "no memory for the page tables"
 // from the fifth client on, with plenty of free pages).
-constexpr unsigned kPtMore = 255;
-constexpr size_t kPtChunk = 0x10000;
+constexpr unsigned kPtMore = 1024;
+constexpr size_t kPtChunk = 0x4000;
 struct Vm {
   Mem pool;
   size_t used;                 // bytes handed out of the newest chunk
@@ -627,7 +627,7 @@ struct RingOutput { uint64_t extract; uint32_t active; };  // page 1
 
 enum : uint32_t {
   kCsStateMask = 7, kCsStateStart = 1, kCsExtractEvent = 1u << 4, kCsIdleSyncWait = 1u << 8, kCsIdleEmpty = 1u << 10,
-  kCsgStateMask = 7, kCsgStateStart = 1, kCsgEndpointConfig = 1u << 4,
+  kCsgStateMask = 7, kCsgStateTerminate = 0, kCsgStateStart = 1, kCsgStateSuspend = 2, kCsgStateResume = 3, kCsgEndpointConfig = 1u << 4,
 };
 
 constexpr uint64_t kRingVa = 0x20000000ULL, kDataVa = 0x20010000ULL, kCodeVa = 0x20020000ULL, kDescVa = 0x20030000ULL, kData2Va = 0x20040000ULL;   // in the GPU's address space (AS1)
@@ -846,11 +846,8 @@ bool m2() {
 // as it is: a context owns one address space, a group owns one CSG slot with up to kMaxQueues queues, a job is a CALL to a user command stream
 // wrapped in Panthor's own instruction sequence, and it is done when the queue's syncobj counter reaches the job's sequence number.
 
-constexpr unsigned kAsCount = 8, kMaxGroups = 8, kMaxQueues = 4, kCtxPtPages = 16;   // address spaces and CSG slots the hardware has
-// What a client sees is not bound to those: a context (Panthor's VM) holds an address space only while one of its groups sits in a CSG slot, and a
-// group sits in a slot only while it has work (like Panthor's scheduler, minus the time slicing: a group that is idle gives its slot up when
-// another one needs it). So the number of clients is bounded by memory, the number of busy ones by the hardware.
-constexpr unsigned kMaxCtx = 48, kMaxGroupObjs = 64, kNoSlot = ~0u;
+constexpr unsigned kAsCount = 8, kMaxGroups = 8, kMaxQueues = 4, kCtxPtPages = 4;   // 4 * 4 KiB = 16 KiB (1 Darwin page)
+constexpr unsigned kMaxCtx = 128, kMaxGroupObjs = 240, kNoSlot = ~0u;
 constexpr uint64_t kKernelVaBase = 0x7ff000000000ULL;   // kernel-chosen objects (rings, syncobjs) live below 2^47, away from what a client maps
 constexpr uint32_t kMcuSharedEnd = kSharedVa + 0x04000000;
 constexpr unsigned kJobSlots = 16, kJobBytes = kJobSlots * 8;   // Panthor pads every job to two cache lines
@@ -923,8 +920,8 @@ uint64_t gBoContig[2];    // buffer objects of 2 MiB or more: [0] made of one 2 
 extern IOLock *gLock;
 IOLock *gPoolLock;
 Bo *gDeferredBoFree;
-constexpr unsigned kRecycleCap = 32;
-constexpr size_t kRecycleMaxBytes = 48ull << 20;
+constexpr unsigned kRecycleCap = 16;
+constexpr size_t kRecycleMaxBytes = 16ull << 20;
 struct BoRecycle { Bo *items[kRecycleCap]; unsigned count; size_t bytes; uint64_t hits; } gBoRecycle;
 
 // ---- a pool of 2 MiB aligned physical memory for the big buffer objects, taken once at start. By the time the first client asks for a texture
@@ -1411,7 +1408,7 @@ struct Heap {
   uint64_t *chunkVa;
   uint64_t ctxVa;
 };
-constexpr unsigned kMaxHeaps = 64;
+constexpr unsigned kMaxHeaps = 256;
 Heap gHeap[kMaxHeaps];
 
 uint64_t ctxKernelVaAligned(Ctx &c, size_t size, uint64_t align) {
@@ -1454,8 +1451,9 @@ int heapCreate(Ctx &c, uint32_t initialChunks, uint32_t chunkSize, uint32_t maxC
   if (owner && chunkSize <= 0x200000) {
     char hname[17] = {};
     proc_selfname(hname, sizeof hname);
-    const uint32_t wantChunks = (strcmp(hname, "WindowServer") == 0) ? 12u : 4u;
-    if (maxChunks >= wantChunks && initialChunks < wantChunks) initialChunks = wantChunks;
+    const bool minimalHeap = (strncmp(hname, "VTDecoderXPCServ", 16) == 0 || strncmp(hname, "TextInputMenuAge", 16) == 0 || strncmp(hname, "CursorUIViewServ", 16) == 0 || strcmp(hname, "SystemUIServer") == 0 || strncmp(hname, "NotificationCent", 16) == 0 || strncmp(hname, "iconservicesagen", 16) == 0 || strcmp(hname, "Spotlight") == 0 || strcmp(hname, "loginwindow") == 0 || strcmp(hname, "SecurityAgent") == 0 || strcmp(hname, "mali-vk-bench") == 0);
+    const uint32_t wantChunks = (strcmp(hname, "WindowServer") == 0) ? 10u : (minimalHeap ? 1u : 2u);
+    if (maxChunks >= wantChunks) initialChunks = wantChunks;
   }
   if (!c.heapPool) {
     Bo *pool = boCreate(kMaxHeapsPerCtx * kHeapCtxStride, nullptr);
@@ -1509,28 +1507,27 @@ int heapCreate(Ctx &c, uint32_t initialChunks, uint32_t chunkSize, uint32_t maxC
   return static_cast<int>(slot);
 }
 
-// What lives in the MCU's address space for a CSG slot: the queues' input / output pages and the suspend buffers. Allocated on first use, kept.
-struct SlotRes {
-  bool ready;
-  Mem iface[kMaxQueues];
-  uint32_t ifaceVa[kMaxQueues];
-  Mem suspend, protm;
-  uint32_t suspendVa, protmVa;
-};
-SlotRes gSlotRes[kMaxGroups];
-uint32_t gMcuNext = 0x04300000;
+// Per-Group MCU shared-region mapping (0x04400000..0x08000000: 240 groups * 256 KiB = 60 MiB):
+// Each group owns its own queue RingInput/RingOutput pages (ifaceBo) and CSF suspend buffers (suspendBo, protmBo)
+// backed by scatter-gather BOs so evicting an idle group via CSG_STATE_SUSPEND preserves all 92 CSF stream registers
+// across slot rotations and resumes cleanly via CSG_STATE_RESUME in any CSG slot.
+constexpr uint32_t kMcuGroupBase = 0x04400000u, kMcuGroupStride = 0x40000u;
+uint64_t gCsgSuspends, gCsgResumes;
 
-bool mcuAlloc(Mem &m, size_t size, uint32_t &va) {
-  if (!memAlloc(m, size)) return false;
-  if (gMcuNext + m.size > kMcuSharedEnd) { memFree(m); return false; }
-  va = gMcuNext;
-  gMcuNext += static_cast<uint32_t>(m.size);
-  if (!vmMap(gMcuVm, va, m, kLeafData)) return false;
+bool mcuMapBo(uint32_t va, Bo *bo) {
+  if (!bo || (va & 0xfff) || va < kSharedVa || va + bo->size > kMcuSharedEnd) return false;
+  for (size_t off = 0; off < bo->size; off += 0x1000) {
+    if (!ptMap(gMcuVm, va + static_cast<uint32_t>(off), bo->pages[off >> 12], kLeafData)) {
+      vmUnmap(gMcuVm, va, off);
+      return false;
+    }
+  }
   return true;
 }
 
 struct Queue {
-  Mem ring;
+  Bo *ringBo;
+  uint8_t *ringKva;
   uint64_t ringVa;
   uint32_t ringSize;
   uint64_t insert, seqno;   // byte offset ever written / jobs ever submitted
@@ -1544,21 +1541,35 @@ struct GroupParams {
 };
 struct Group {
   bool used;
+  bool isServer;
+  bool mcuReady;
+  bool suspended;
   unsigned id;            // the client's handle: index + 1
   Ctx *ctx;
   void *owner;
-  unsigned csg, queues;   // csg: the CSG slot it sits in now, kNoSlot when in none (the rings and syncobjs are all it has then)
+  unsigned csg, queues;   // csg: the CSG slot it sits in now, kNoSlot when in none
   uint64_t lastUse;
   GroupParams gp;
   Queue q[kMaxQueues];
-  Mem sync;               // one { seqno, status } pair of 16 bytes per queue (Panthor's panthor_syncobj_64b)
+  Bo *syncBo;             // one { seqno, status } pair of 16 bytes per queue (scatter-gather 1-page BO)
+  uint8_t *syncKva;
   uint64_t syncVa;
+  Bo *ifaceBo;            // kMaxQueues * 8 KiB RingInput/RingOutput pages in MCU AS0
+  uint8_t *ifaceKva;
+  uint32_t ifaceVa;
+  Bo *suspendBo;          // CSF normal-mode suspend buffer in MCU AS0
+  uint8_t *suspendKva;
+  uint32_t suspendVa;
+  Bo *protmBo;            // CSF protected-mode suspend buffer in MCU AS0 (if protmSuspendSize > 0)
+  uint8_t *protmKva;
+  uint32_t protmVa;
   uint64_t serial;        // never repeats: tells a group from the one that had its place before (the display's fence)
 };
 uint64_t gGroupSerial;
 Group *gGroup = nullptr;
 Group *gSlotGroup[kMaxGroups];   // who sits in which slot
-uint32_t gSkipSlots;   // boot-arg mali-skipslot: a mask of CSG slots no group is put into (an experiment: a slot that never runs its jobs)
+uint32_t gSkipSlots;   // boot-arg mali-skipslot
+uint32_t gLastFault[kMaxGroups][kMaxQueues], gLastFatal[kMaxGroups][kMaxQueues];
 
 struct SlotView {
   uint8_t *base;
@@ -1592,8 +1603,47 @@ void ringGlobalDoorbell(unsigned csg) {
 }
 
 void groupRelease(Group &g) {
-  for (unsigned q = 0; q < kMaxQueues; ++q) memFree(g.q[q].ring);
-  memFree(g.sync);
+  for (unsigned q = 0; q < kMaxQueues; ++q) {
+    if (g.q[q].ringBo) {
+      if (g.ctx && g.q[q].ringVa) vmUnmap(g.ctx->pt, g.q[q].ringVa, g.q[q].ringSize);
+      boRelease(g.q[q].ringBo);
+      g.q[q].ringBo = nullptr;
+      g.q[q].ringKva = nullptr;
+    }
+  }
+  if (g.syncBo) {
+    if (g.ctx && g.syncVa) vmUnmap(g.ctx->pt, g.syncVa, g.syncBo->size);
+    boRelease(g.syncBo);
+    g.syncBo = nullptr;
+    g.syncKva = nullptr;
+  }
+  if (g.ctx) (void)ctxFlush(*g.ctx);
+
+  bool mcuDirty = false;
+  if (g.ifaceBo) {
+    vmUnmap(gMcuVm, g.ifaceVa, g.ifaceBo->size);
+    boRelease(g.ifaceBo);
+    g.ifaceBo = nullptr;
+    g.ifaceKva = nullptr;
+    mcuDirty = true;
+  }
+  if (g.suspendBo) {
+    vmUnmap(gMcuVm, g.suspendVa, g.suspendBo->size);
+    boRelease(g.suspendBo);
+    g.suspendBo = nullptr;
+    g.suspendKva = nullptr;
+    mcuDirty = true;
+  }
+  if (g.protmBo) {
+    vmUnmap(gMcuVm, g.protmVa, g.protmBo->size);
+    boRelease(g.protmBo);
+    g.protmBo = nullptr;
+    g.protmKva = nullptr;
+    mcuDirty = true;
+  }
+  if (mcuDirty) (void)asFlushAll(0);
+  g.mcuReady = false;
+  g.suspended = false;
   g.used = false;
   g.ctx = nullptr;
 }
@@ -1613,9 +1663,10 @@ GroupParams defaultParams(unsigned queues, uint32_t ringSize) {
 // A group in a slot that has nothing left to run: the firmware read the whole ring and the syncobj reached every job's number.
 bool groupIdle(Group &g) {
   if (g.csg == kNoSlot) return true;
+  if (!g.ifaceKva || !g.syncKva) return false;
   for (unsigned q = 0; q < g.queues; ++q) {
-    const volatile uint64_t *done = reinterpret_cast<volatile uint64_t *>(g.sync.kva + q * 16);
-    const volatile RingOutput *ro = reinterpret_cast<volatile RingOutput *>(gSlotRes[g.csg].iface[q].kva + 0x1000);
+    const volatile uint64_t *done = reinterpret_cast<volatile uint64_t *>(g.syncKva + q * 16);
+    const volatile RingOutput *ro = reinterpret_cast<volatile RingOutput *>(g.ifaceKva + q * 0x2000 + 0x1000);
     if (*done < g.q[q].seqno || ro->extract != g.q[q].insert) return false;
   }
   return true;
@@ -1623,16 +1674,20 @@ bool groupIdle(Group &g) {
 
 bool gpuHardRecover(const char *why);
 
-// Take the group out of its slot (what it has run is done, or it is being destroyed).
+// Terminate a group permanently (used only on groupDestroy or when suspend fails).
 void groupStop(Group &g) {
-  if (g.csg == kNoSlot) return;
+  if (g.csg == kNoSlot) {
+    g.suspended = false;
+    return;
+  }
+  const unsigned slot = g.csg;
   SlotView s;
-  if (slotView(g.csg, s)) {
-    s.in->req = s.in->req & ~kCsgStateMask;   // CSG_STATE_TERMINATE = 0
-    ringGlobalDoorbell(g.csg);
-    const bool gone = waitUs(500000, [&s] { return (s.out->ack & kCsgStateMask) == 0; });
+  if (slotView(slot, s)) {
+    s.in->req = (s.in->req & ~kCsgStateMask) | kCsgStateTerminate;
+    ringGlobalDoorbell(slot);
+    const bool gone = waitUs(500000, [&s] { return (s.out->ack & kCsgStateMask) == kCsgStateTerminate; });
     if (!gone) {
-      printf("mali: group %u did NOT terminate (req %#x ack %#x)\n", g.csg, s.in->req, s.out->ack);
+      printf("mali: group %u (slot %u) did NOT terminate (req %#x ack %#x)\n", g.id, slot, s.in->req, s.out->ack);
       faultReport();
       (void)gpuHardRecover("group terminate timeout");
       return;
@@ -1641,14 +1696,52 @@ void groupStop(Group &g) {
       CsView c;
       if (csView(s, q, c)) c.in->req = c.in->req & ~kCsStateMask;   // CS_STATE_STOP
     }
+    s.in->csIrqAck = s.out->csIrqReq;
+    constexpr uint32_t kCsgEvtMask = (1u << 28) | (1u << 29) | (1u << 31);
+    s.in->req = (s.in->req & ~kCsgEvtMask) | (s.out->ack & kCsgEvtMask);
     __asm__ volatile("dsb sy" ::: "memory");
   }
-  gSlotGroup[g.csg] = nullptr;
+  gSlotGroup[slot] = nullptr;
   if (g.ctx && g.ctx->residentGroups) --g.ctx->residentGroups;
   g.csg = kNoSlot;
+  g.suspended = false;
 }
 
-// Put the group into the given slot (its context already holds an address space). The queues take up where they left off: insert = extract = what has been written so far.
+// Suspend an idle group out of its hardware CSG slot into g.suspendBo so all 92 preserved CSF CS registers remain intact!
+bool groupSuspend(Group &g) {
+  if (g.csg == kNoSlot) return true;
+  const unsigned slot = g.csg;
+  SlotView s;
+  if (!slotView(slot, s)) {
+    groupStop(g);
+    return true;
+  }
+  s.in->req = (s.in->req & ~kCsgStateMask) | kCsgStateSuspend;
+  ringGlobalDoorbell(slot);
+  const bool susp = waitUs(500000, [&s] { return (s.out->ack & kCsgStateMask) == kCsgStateSuspend; });
+  if (!susp) {
+    printf("mali: group %u (slot %u) did NOT suspend (req %#x ack %#x), escalating to terminate\n", g.id, slot, s.in->req, s.out->ack);
+    groupStop(g);
+    return false;
+  }
+  for (unsigned q = 0; q < g.queues; ++q) {
+    CsView c;
+    if (csView(s, q, c)) c.in->req = c.in->req & ~kCsStateMask;   // CS_STATE_STOP on slot before reuse (Panthor cs_slot_reset_locked)
+  }
+  s.in->csIrqAck = s.out->csIrqReq;
+  constexpr uint32_t kCsgEvtMask = (1u << 28) | (1u << 29) | (1u << 31);
+  s.in->req = (s.in->req & ~kCsgEvtMask) | (s.out->ack & kCsgEvtMask);
+  __asm__ volatile("dsb sy" ::: "memory");
+
+  gSlotGroup[slot] = nullptr;
+  if (g.ctx && g.ctx->residentGroups) --g.ctx->residentGroups;
+  g.csg = kNoSlot;
+  g.suspended = true;
+  __atomic_add_fetch(&gCsgSuspends, 1ull, __ATOMIC_RELAXED);
+  return true;
+}
+
+// Put the group into the given CSG slot: start fresh (CSG_STATE_START) on first run, or restore from g.suspendBo (CSG_STATE_RESUME).
 bool groupStart(Group &g, unsigned csg) {
   Ctx &ctx = *g.ctx;
   const GroupParams &gp = g.gp;
@@ -1660,58 +1753,105 @@ retry_prog:
   if (!slotView(csg, s)) { printf("mali: group: slot %u interface outside the shared section\n", csg); return false; }
   if (queues > s.ctl->streamNum) { printf("mali: group: %u queues wanted, the slot has %u\n", queues, s.ctl->streamNum); return false; }
 
-  SlotRes &sr = gSlotRes[csg];
-  if (!sr.ready) {
-    const size_t suspendSize = s.ctl->suspendSize ? s.ctl->suspendSize : 0x1000, protmSize = s.ctl->protmSuspendSize;
-    bool ok = true;
-    for (unsigned q = 0; ok && q < kMaxQueues; ++q) ok = mcuAlloc(sr.iface[q], 0x2000, sr.ifaceVa[q]);
-    ok = ok && mcuAlloc(sr.suspend, suspendSize, sr.suspendVa);
-    if (ok && protmSize) ok = mcuAlloc(sr.protm, protmSize, sr.protmVa);
-    if (!ok || !asFlushAll(0)) { printf("mali: group: no memory for the slot %u interface pages\n", csg); return false; }
-    sr.ready = true;
+  if (!g.mcuReady) {
+    const unsigned idx = g.id - 1;
+    const uint32_t baseVa = kMcuGroupBase + idx * kMcuGroupStride;
+    const size_t suspendSize = s.ctl->suspendSize ? s.ctl->suspendSize : 0x1000;
+    const size_t protmSize = s.ctl->protmSuspendSize;
+    if (suspendSize > 0x18000 || protmSize > 0x20000) {
+      printf("mali: group %u: suspend size %zu/%zu exceeds window\n", g.id, suspendSize, protmSize);
+      return false;
+    }
+    g.ifaceVa = baseVa;
+    g.suspendVa = baseVa + 0x08000u;
+    g.protmVa = baseVa + 0x20000u;
+    g.ifaceBo = boCreate(kMaxQueues * 0x2000, nullptr);
+    g.ifaceKva = g.ifaceBo ? g.ifaceBo->kva : nullptr;
+    g.suspendBo = boCreate(suspendSize, nullptr);
+    g.suspendKva = g.suspendBo ? g.suspendBo->kva : nullptr;
+    if (protmSize) {
+      g.protmBo = boCreate(protmSize, nullptr);
+      g.protmKva = g.protmBo ? g.protmBo->kva : nullptr;
+    }
+    const bool ok = g.ifaceKva && g.suspendKva && (!protmSize || g.protmKva) &&
+                    mcuMapBo(g.ifaceVa, g.ifaceBo) &&
+                    mcuMapBo(g.suspendVa, g.suspendBo) &&
+                    (!protmSize || mcuMapBo(g.protmVa, g.protmBo)) &&
+                    asFlushAll(0);
+    if (!ok) {
+      printf("mali: group %u: no memory for MCU iface/suspend buffers\n", g.id);
+      return false;
+    }
+    g.mcuReady = true;
+    g.suspended = false;
   }
-  memset(sr.suspend.kva, 0, sr.suspend.size);
-  if (sr.protm.md) memset(sr.protm.kva, 0, sr.protm.size);
-  for (unsigned q = 0; q < kMaxQueues; ++q) memset(sr.iface[q].kva, 0, sr.iface[q].size);
-  __asm__ volatile("dsb sy" ::: "memory");
+
+  const bool resuming = g.suspended;
+  if (!resuming) {
+    memset(g.suspendKva, 0, g.suspendBo->size);
+    if (g.protmKva) memset(g.protmKva, 0, g.protmBo->size);
+    memset(g.ifaceKva, 0, g.ifaceBo->size);
+    for (unsigned q = 0; q < queues; ++q) {
+      volatile RingInput *ri = reinterpret_cast<volatile RingInput *>(g.ifaceKva + q * 0x2000);
+      volatile RingOutput *ro = reinterpret_cast<volatile RingOutput *>(g.ifaceKva + q * 0x2000 + 0x1000);
+      ro->extract = g.q[q].insert;
+      ri->insert = g.q[q].insert;
+      ri->extract = g.q[q].insert;
+    }
+    __asm__ volatile("dsb sy" ::: "memory");
+  }
 
   // cs_slot_prog_locked() for every queue, then csg_slot_prog_locked()
   unsigned mask = 0;
   const uint32_t csMask = kCsIdleSyncWait | kCsIdleEmpty | kCsStateMask | kCsExtractEvent;
+  constexpr uint32_t kCsEvtAckMask = (1u << 27) | (1u << 30) | (1u << 31);
   for (unsigned q = 0; q < queues; ++q) {
     CsView c;
     if (!csView(s, q, c)) { printf("mali: group: stream %u interface outside the shared section\n", q); return false; }
-    volatile RingInput *ri = reinterpret_cast<volatile RingInput *>(sr.iface[q].kva);
-    volatile RingOutput *ro = reinterpret_cast<volatile RingOutput *>(sr.iface[q].kva + 0x1000);
-    ro->extract = g.q[q].insert;
-    ri->insert = g.q[q].insert;
+    volatile RingInput *ri = reinterpret_cast<volatile RingInput *>(g.ifaceKva + q * 0x2000);
+    volatile RingOutput *ro = reinterpret_cast<volatile RingOutput *>(g.ifaceKva + q * 0x2000 + 0x1000);
     ri->extract = ro->extract;
+    ri->insert = g.q[q].insert;
     c.in->ringbufBase = g.q[q].ringVa;
     c.in->ringbufSize = g.q[q].ringSize;
-    c.in->ringbufInput = sr.ifaceVa[q];
-    c.in->ringbufOutput = sr.ifaceVa[q] + 0x1000;
+    c.in->ringbufInput = g.ifaceVa + q * 0x2000;
+    c.in->ringbufOutput = g.ifaceVa + q * 0x2000 + 0x1000;
     c.in->config = (gp.queuePriority[q] & 0xfu) | ((csg + 1) << 8);
     c.in->ackIrqMask = ~0u;
-    c.in->req = (c.in->req & ~csMask) | ((kCsIdleSyncWait | kCsIdleEmpty | kCsStateStart | kCsExtractEvent) & csMask);
+    const uint32_t csEvtSync = c.out->ack & kCsEvtAckMask;
+    c.in->req = (c.in->req & ~(csMask | kCsEvtAckMask)) |
+                ((kCsIdleSyncWait | kCsIdleEmpty | kCsStateStart | kCsExtractEvent) & csMask) | csEvtSync;
     mask |= 1u << q;
   }
+
+  // Assign strictly distinct CSF priority per active CSG slot (mod 8), with WindowServer in [8..15] and clients in [0..7]
+  // to prevent both firmware equal-priority resource deadlocks and client compute bursts starving compositor flips.
+  const unsigned slotPrio = (g.isServer ? 8u : 0u) + (7u - (csg & 7u));
   s.in->allowCompute = gp.computeMask;
   s.in->allowFragment = gp.fragmentMask;
   s.in->allowOther = gp.tilerMask;
-  s.in->endpointReq = (gp.maxCompute & 0xffu) | ((gp.maxFragment & 0xffu) << 8) | ((gp.maxTiler & 0xffu) << 16) | ((gp.priority & 0xfu) << 28);
+  s.in->endpointReq = (gp.maxCompute & 0xffu) | ((gp.maxFragment & 0xffu) << 8) | ((gp.maxTiler & 0xffu) << 16) | (slotPrio << 28);
   s.in->config = ctx.as;
-  s.in->suspendBuf = sr.suspendVa;
-  s.in->protmSuspendBuf = sr.protm.md ? sr.protmVa : 0;
+  s.in->suspendBuf = g.suspendVa;
+  s.in->protmSuspendBuf = g.protmBo ? g.protmVa : 0;
   s.in->ackIrqMask = ~0u;
+  s.in->csIrqAck = s.out->csIrqReq;
   s.in->doorbellReq = (s.in->doorbellReq & ~mask) | ((~s.out->doorbellAck) & mask);
   __asm__ volatile("dsb sy" ::: "memory");
-  s.in->req = (s.in->req & ~(kCsgStateMask | kCsgEndpointConfig)) | kCsgStateStart | ((s.out->ack ^ kCsgEndpointConfig) & kCsgEndpointConfig);
+
+  const uint32_t targetState = resuming ? kCsgStateResume : kCsgStateStart;
+  const uint32_t epToggle = (s.out->ack ^ kCsgEndpointConfig) & kCsgEndpointConfig;
+  constexpr uint32_t kCsgEvtMask = (1u << 28) | (1u << 29) | (1u << 31);
+  const uint32_t evtSync = s.out->ack & kCsgEvtMask;
+  s.in->req = (s.in->req & ~(kCsgStateMask | kCsgEndpointConfig | kCsgEvtMask)) | targetState | epToggle | evtSync;
   ringGlobalDoorbell(csg);
-  const bool started = waitUs(1000000, [&s] { return (s.out->ack & (kCsgStateMask | kCsgEndpointConfig)) == (kCsgStateStart | (s.in->req & kCsgEndpointConfig)); });
+  const bool started = waitUs(1000000, [&s, targetState, epToggle] {
+    return (s.out->ack & (kCsgStateMask | kCsgEndpointConfig)) == (targetState | epToggle);
+  });
   if (!started) {
-    printf("mali: group: slot %u did NOT start (req %#x ack %#x)\n", csg, s.in->req, s.out->ack);
+    printf("mali: group %u: slot %u did NOT %s (req %#x ack %#x)\n", g.id, csg, resuming ? "resume" : "start", s.in->req, s.out->ack);
     faultReport();
-    if (!recoveredOnce && gpuHardRecover("slot start timeout")) {
+    if (!recoveredOnce && gpuHardRecover("slot start/resume timeout")) {
       recoveredOnce = true;
       goto retry_prog;
     }
@@ -1721,33 +1861,40 @@ retry_prog:
     CsView c;
     (void)csView(s, q, c);
     if (!waitUs(300000, [&c] { return (c.out->ack & kCsStateMask) == kCsStateStart; })) {
-      printf("mali: group: slot %u stream %u did NOT start (req %#x ack %#x)\n", csg, q, c.in->req, c.out->ack);
+      printf("mali: group %u: slot %u stream %u did NOT start (req %#x ack %#x)\n", g.id, csg, q, c.in->req, c.out->ack);
       faultReport();
     }
+    gLastFault[csg][q] = c.out->fault;
+    gLastFatal[csg][q] = c.out->fatal;
   }
   gSlotGroup[csg] = &g;
   g.csg = csg;
+  g.suspended = false;
+  if (resuming) __atomic_add_fetch(&gCsgResumes, 1ull, __ATOMIC_RELAXED);
   ++ctx.residentGroups;
   g.lastUse = ++gUseClock;
   static unsigned shown;
   CsView c0;
-  if (shown++ < 32)
-    printf("mali: group %u in slot %u: address space %u, %u queues, rings %#x bytes at %#llx.., syncobjs at %#llx, cs features %#x\n", g.id, csg, ctx.as, queues, g.q[0].ringSize,
+  if (!resuming && shown++ < 40)
+    printf("mali: group %u in slot %u (prio %u): address space %u, %u queues, rings %#x bytes at %#llx.., syncobjs at %#llx, cs features %#x\n",
+           g.id, csg, slotPrio, ctx.as, queues, g.q[0].ringSize,
            static_cast<unsigned long long>(g.q[0].ringVa), static_cast<unsigned long long>(g.syncVa), csView(s, 0, c0) ? c0.ctl->features : 0u);
   return true;
 }
 
-// Make room: take the least recently used group that sits idle in a slot out of it.
+// Make room: suspend the least recently used idle non-server group first (falling back to any idle group).
 bool groupEvictIdle(const Group *except) {
   Group *victim = nullptr;
-  for (unsigned i = 0; i < kMaxGroups; ++i) {
-    Group *x = gSlotGroup[i];
-    if (!x || x == except || !groupIdle(*x)) continue;
-    if (!victim || x->lastUse < victim->lastUse) victim = x;
+  for (int pass = 0; pass < 2 && !victim; ++pass) {
+    for (unsigned i = 0; i < kMaxGroups; ++i) {
+      Group *x = gSlotGroup[i];
+      if (!x || x == except || !groupIdle(*x)) continue;
+      if (pass == 0 && x->isServer) continue;   // keep WindowServer resident whenever any client slot is idle!
+      if (!victim || x->lastUse < victim->lastUse) victim = x;
+    }
   }
   if (!victim) return false;
-  groupStop(*victim);
-  return true;
+  return groupSuspend(*victim);
 }
 
 // 0: the group sits in a slot now; 1: every slot or address space is held by a group with work in flight (try again later); -1: it would not start.
@@ -1778,7 +1925,7 @@ void groupDestroy(Group *g) {
 }
 
 // A group's rings and syncobjs are made here; activate: put it into a slot at once (the kernel's own tests), else it gets one when it first has work.
-Group *groupCreate(Ctx &ctx, const GroupParams &gp, void *owner = nullptr, bool activate = true) {
+Group *groupCreate(Ctx &ctx, const GroupParams &gp, void *owner = nullptr, bool activate = true, bool isServer = false) {
   const unsigned queues = gp.queues;
   if (!queues || queues > kMaxQueues) return nullptr;
   for (unsigned q = 0; q < queues; ++q)
@@ -1790,14 +1937,18 @@ Group *groupCreate(Ctx &ctx, const GroupParams &gp, void *owner = nullptr, bool 
   Group &g = gGroup[idx];
   memset(&g, 0, sizeof g);
   g.serial = ++gGroupSerial;
-  g.used = true; g.id = idx + 1; g.ctx = &ctx; g.owner = owner; g.csg = kNoSlot; g.queues = queues; g.gp = gp; g.lastUse = ++gUseClock;
-  bool ok = memAlloc(g.sync, 0x1000);
-  if (ok) { g.syncVa = ctxKernelVa(ctx, 0x1000); ok = ctxBind(ctx, g.syncVa, g.sync, kLeafData); }
+  g.used = true; g.isServer = isServer; g.id = idx + 1; g.ctx = &ctx; g.owner = owner; g.csg = kNoSlot; g.queues = queues; g.gp = gp; g.lastUse = ++gUseClock;
+  g.syncBo = boCreate(0x1000, nullptr);
+  g.syncKva = g.syncBo ? g.syncBo->kva : nullptr;
+  bool ok = g.syncKva != nullptr;
+  if (ok) { g.syncVa = ctxKernelVaAligned(ctx, 0x1000, 0x1000); ok = ctxMapKernelBo(ctx, g.syncBo, g.syncVa, kLeafData); }
   for (unsigned q = 0; ok && q < queues; ++q) {
     Queue &qu = g.q[q];
     qu.ringSize = gp.ringSize[q];
-    ok = memAlloc(qu.ring, qu.ringSize);
-    if (ok) { qu.ringVa = ctxKernelVa(ctx, qu.ringSize); ok = ctxBind(ctx, qu.ringVa, qu.ring, kLeafData); }
+    qu.ringBo = boCreate(qu.ringSize, nullptr);
+    qu.ringKva = qu.ringBo ? qu.ringBo->kva : nullptr;
+    ok = qu.ringKva != nullptr;
+    if (ok) { qu.ringVa = ctxKernelVaAligned(ctx, qu.ringSize, 0x1000); ok = ctxMapKernelBo(ctx, qu.ringBo, qu.ringVa, kLeafData); }
   }
   if (!ok) { printf("mali: group: no memory for the rings\n"); groupRelease(g); return nullptr; }
   if (activate && groupActivate(g) != 0) {
@@ -1808,17 +1959,15 @@ Group *groupCreate(Ctx &ctx, const GroupParams &gp, void *owner = nullptr, bool 
   return &g;
 }
 
-// Panthor's prepare_job_instrs() without profiling: flush, CALL the user's stream, wait for everything, bump the syncobj, error barrier.
-// Returns the job's sequence number in *seqno, or false when the ring has no room (the caller waits and retries).
 bool groupSubmit(Group &g, unsigned q, uint64_t csVa, uint32_t csSize, uint32_t latestFlush, uint64_t *seqno) {
-  if (q >= g.queues) return false;
+  if (q >= g.queues || !g.ifaceKva || !g.syncKva) return false;
   Queue &qu = g.q[q];
   SlotView s;
   CsView c;
   if (g.csg == kNoSlot || !slotView(g.csg, s) || !csView(s, q, c)) return false;
-  volatile RingInput *ri = reinterpret_cast<volatile RingInput *>(gSlotRes[g.csg].iface[q].kva);
-  volatile RingOutput *ro = reinterpret_cast<volatile RingOutput *>(gSlotRes[g.csg].iface[q].kva + 0x1000);
-  volatile uint64_t *donePtr = reinterpret_cast<volatile uint64_t *>(g.sync.kva + q * 16);
+  volatile RingInput *ri = reinterpret_cast<volatile RingInput *>(g.ifaceKva + q * 0x2000);
+  volatile RingOutput *ro = reinterpret_cast<volatile RingOutput *>(g.ifaceKva + q * 0x2000 + 0x1000);
+  volatile uint64_t *donePtr = reinterpret_cast<volatile uint64_t *>(g.syncKva + q * 16);
   const uint64_t retiredBytes = (*donePtr) * kJobBytes;
   const uint64_t ringHead = ro->extract < retiredBytes ? ro->extract : retiredBytes;
   if (qu.insert + 4 * kJobBytes - ringHead > qu.ringSize) return false;
@@ -1828,9 +1977,6 @@ bool groupSubmit(Group &g, unsigned q, uint64_t csVa, uint32_t csSize, uint32_t 
   const uint64_t addrReg = regs - 4, valReg = addrReg + 2;
   const unsigned waitAll = (1u << ((c.ctl->features >> 8) & 0xff)) - 1;
   const uint64_t syncVa = g.syncVa + q * 16;
-  // mali-postflush=1: after the user's stream has finished (WAIT all), clean the GPU's L2 and load/store caches into memory before the
-  // syncobj says the job is done. The panel's scanout (the VOP) and the CPU read memory, not the GPU's caches, and Panthor's own job end has no
-  // flush of its own: the last megabyte or two of a render target can still sit in the L2 when the job "completes".
   static unsigned postFlush = 99;
   if (postFlush == 99) { postFlush = 0; PE_parse_boot_argn("mali-postflush", &postFlush, sizeof postFlush); }
   const uint64_t zeroReg = addrReg - 1;
@@ -1846,16 +1992,16 @@ bool groupSubmit(Group &g, unsigned q, uint64_t csVa, uint32_t csSize, uint32_t 
   instrs[n++] = (1ull << 56) | (valReg << 48) | 1;                                 // MOV48 val, 1
   instrs[n++] = (3ull << 56) | (static_cast<uint64_t>(waitAll) << 16);             // WAIT(all)
   if (postFlush) {
-    instrs[n++] = (2ull << 56) | (zeroReg << 48);                                  // MOV32 zero, 0 (a flush id register holding 0 always flushes)
-    instrs[n++] = csFlushCaches(1, 1, 0, static_cast<unsigned>(zeroReg), 0);       // FLUSH_CACHE2: L2 clean, load/store cache clean, signal(0)
-    instrs[n++] = (3ull << 56) | (1u << 16);                                       // WAIT(0): the flush
+    instrs[n++] = (2ull << 56) | (zeroReg << 48);
+    instrs[n++] = csFlushCaches(1, 1, 0, static_cast<unsigned>(zeroReg), 0);
+    instrs[n++] = (3ull << 56) | (1u << 16);
   }
   instrs[n++] = (51ull << 56) | (addrReg << 40) | (valReg << 32) | 1;              // SYNC_ADD64.system_scope.nowait addr, val
   instrs[n++] = (47ull << 56);                                                     // ERROR_BARRIER
   const uint64_t start = qu.insert & (qu.ringSize - 1);
   const size_t first = (qu.ringSize - start) < kJobBytes ? (qu.ringSize - start) : kJobBytes;
-  memcpy(qu.ring.kva + start, instrs, first);
-  if (first < kJobBytes) memcpy(qu.ring.kva, reinterpret_cast<const uint8_t *>(instrs) + first, kJobBytes - first);
+  memcpy(qu.ringKva + start, instrs, first);
+  if (first < kJobBytes) memcpy(qu.ringKva, reinterpret_cast<const uint8_t *>(instrs) + first, kJobBytes - first);
   __asm__ volatile("dsb sy" ::: "memory");
   qu.insert += kJobBytes;
   *seqno = ++qu.seqno;
@@ -1867,12 +2013,10 @@ bool groupSubmit(Group &g, unsigned q, uint64_t csVa, uint32_t csSize, uint32_t 
 }
 
 bool groupWait(Group &g, unsigned q, uint64_t seqno, unsigned timeoutUs) {
-  volatile uint64_t *done = reinterpret_cast<volatile uint64_t *>(g.sync.kva + q * 16);
+  volatile uint64_t *done = reinterpret_cast<volatile uint64_t *>(g.syncKva + q * 16);
   return waitUs(timeoutUs, [done, seqno] { return *done >= seqno; });
 }
 
-// Say what went wrong on the GPU as it happens: an MMU fault (which address space, which address) and a queue that faulted or died (what the firmware says).
-// Polled, like everything else of this driver: after the calls that touch the groups and when a fence wait ran out.
 bool gpuHardRecover(const char *why) {
   static unsigned recoveries;
   static uint64_t lastRecTicks;
@@ -1884,20 +2028,19 @@ bool gpuHardRecover(const char *why) {
   for (unsigned slot = 0; slot < kMaxGroups; ++slot) {
     if (Group *sg = gSlotGroup[slot]) {
       for (unsigned q = 0; q < sg->queues; ++q) {
-        volatile uint64_t *done = reinterpret_cast<volatile uint64_t *>(sg->sync.kva + q * 16);
+        volatile uint64_t *done = reinterpret_cast<volatile uint64_t *>(sg->syncKva + q * 16);
         if (*done < sg->q[q].seqno) *done = sg->q[q].seqno;
       }
       gSlotGroup[slot] = nullptr;
       if (sg->ctx && sg->ctx->residentGroups) --sg->ctx->residentGroups;
       sg->csg = kNoSlot;
     }
-    if (gSlotRes[slot].ready) {
-      if (gSlotRes[slot].suspend.kva) memset(gSlotRes[slot].suspend.kva, 0, gSlotRes[slot].suspend.size);
-      if (gSlotRes[slot].protm.md && gSlotRes[slot].protm.kva) memset(gSlotRes[slot].protm.kva, 0, gSlotRes[slot].protm.size);
-      for (unsigned q = 0; q < kMaxQueues; ++q)
-        if (gSlotRes[slot].iface[q].kva) memset(gSlotRes[slot].iface[q].kva, 0, gSlotRes[slot].iface[q].size);
-    }
   }
+  for (unsigned i = 0; gGroup && i < kMaxGroupObjs; ++i) {
+    if (gGroup[i].used) gGroup[i].suspended = false;
+  }
+  memset(gLastFault, 0, sizeof gLastFault);
+  memset(gLastFatal, 0, sizeof gLastFatal);
   for (unsigned as = 1; as < kAsCount; ++as) {
     if (Ctx *ac = gAsCtx[as]) {
       ac->as = 0;
@@ -1923,14 +2066,13 @@ bool gpuHardRecover(const char *why) {
 
 void gpuFaultScan(const char *when) {
   static unsigned shown;
-  static uint32_t lastFault[kMaxGroups][kMaxQueues], lastFatal[kMaxGroups][kMaxQueues];
   if (shown >= 80) return;
   const uint32_t raw = gpu(kMmuIntRaw);
   if (raw) {
     for (unsigned as = 0; as < kAsCount; ++as) {
       if (!(raw & ((1u << as) | (1u << (16 + as))))) continue;
       const uint32_t status = gpu(asReg(as, kAsFaultStatus));
-      if (!status) continue;   // the raw bits at 16 + as are command-completed noise: only a non-zero fault status is a fault
+      if (!status) continue;
       const uint64_t address = (static_cast<uint64_t>(gpu(asReg(as, kAsFaultAddress) + 4)) << 32) | gpu(asReg(as, kAsFaultAddress));
       printf("mali: MMU %s in AS%u (%s): status %#x address %#llx, AS status %#x [%s]\n", (raw & (1u << (16 + as))) ? "bus fault" : "page fault", as,
              gAsCtx[as] ? "a client's" : "none", status, static_cast<unsigned long long>(address), gpu(asReg(as, kAsStatus)), when);
@@ -1946,11 +2088,11 @@ void gpuFaultScan(const char *when) {
       CsView c;
       if (!csView(s, q, c)) continue;
       const uint32_t fault = c.out->fault, fatal = c.out->fatal;
-      if ((fault && fault != lastFault[slot][q]) || (fatal && fatal != lastFatal[slot][q])) {
+      if ((fault && fault != gLastFault[slot][q]) || (fatal && fatal != gLastFatal[slot][q])) {
         printf("mali: group %u (slot %u, AS%u) queue %u: fault %#x (info %#llx) fatal %#x (info %#llx), %llu of %llu jobs done [%s]\n", g->id, slot, g->ctx->as, q, fault,
                static_cast<unsigned long long>(c.out->faultInfo), fatal, static_cast<unsigned long long>(c.out->fatalInfo),
-               static_cast<unsigned long long>(*reinterpret_cast<volatile uint64_t *>(g->sync.kva + q * 16)), static_cast<unsigned long long>(g->q[q].seqno), when);
-        lastFault[slot][q] = fault; lastFatal[slot][q] = fatal;
+               static_cast<unsigned long long>(*reinterpret_cast<volatile uint64_t *>(g->syncKva + q * 16)), static_cast<unsigned long long>(g->q[q].seqno), when);
+        gLastFault[slot][q] = fault; gLastFatal[slot][q] = fatal;
         ++shown;
       }
     }
@@ -1987,7 +2129,7 @@ void jobFailure(Group &g, unsigned q, const char *what) {
   printf("mali: m3: %s failed on group %u queue %u\n", what, g.csg, q);
   if (g.csg != kNoSlot && slotView(g.csg, s) && csView(s, q, c))
     printf("mali: m3: cs ack %#x fault %#x fatal %#x (info %#llx), syncobj %llu of %llu\n", c.out->ack, c.out->fault, c.out->fatal, static_cast<unsigned long long>(c.out->fatalInfo),
-           static_cast<unsigned long long>(*reinterpret_cast<volatile uint64_t *>(g.sync.kva + q * 16)), static_cast<unsigned long long>(g.q[q].seqno));
+           static_cast<unsigned long long>(*reinterpret_cast<volatile uint64_t *>(g.syncKva + q * 16)), static_cast<unsigned long long>(g.q[q].seqno));
   faultReport();
 }
 
@@ -2190,19 +2332,19 @@ static bool maliIsBlockedBgProcess(const char *name) {
   if (allowBg || !name || !name[0]) return false;
   static const char *const kExact[] = {
     "mds", "mds_stores", "visiond", "parsecd", "suggestd", "triald",
-    "financed", "tipsd", "chronod", "weatherd", "routined", "passd",
-    "rapportd", "aneuserd", "mil2ane", "sirittsd", "akd", "cloudd", "avconferenced", "UIKitSystem", "WidgetRenderer",
+    "financed", "tipsd", "weatherd", "routined", "passd",
+    "rapportd", "aneuserd", "mil2ane", "sirittsd", "akd", "cloudd", "avconferenced",
   };
   for (const char *ex : kExact)
     if (strcmp(name, ex) == 0) return true;
   static const char *const kPrefixes[] = {
-    "iconservicesagen", "Installer Progre", "ChronoCore", "mediaanalysisd", "photoanalysisd", "photolibraryd", "cloudphotod",
+    "KeyboardSetupAss", "Installer Progre", "mediaanalysisd", "photoanalysisd", "photolibraryd", "cloudphotod",
     "intelligenceplat", "knowledgeconstru", "naturallanguaged",
     "contextualunders", "proactiveeventtr", "generativeexperi", "modelmanagerd",
     "assistantd", "siriknowledged", "siriactionsd", "parsec-fbf",
     "BiomeAgent", "biomesyncd", "duetexpertd", "coreduetd",
     "mdworker", "corespotlightd", "spotlightknowled",
-    "amsengagementd", "searchpartyd", "ScreenTime",
+    "amsengagementd", "searchpartyd", "ScreenTime", "chronod", "WeatherWidget", "StocksWidget", "WorldClockWidget", "CalendarWidgetEx", "RemindersWidgetE",
   };
   for (const char *pfx : kPrefixes)
     if (strncmp(name, pfx, strlen(pfx)) == 0) return true;
@@ -2219,7 +2361,7 @@ IOReturn MaliService::newUserClient(task_t owningTask, void *securityID, UInt32 
       if (refused++ < 24) printf("mali: refused background daemon %s\n", name);
       return kIOReturnNotPermitted;
     }
-    if (seen < 64) { ++seen; printf("mali: connection opened by %s\n", name); }
+    if (seen < 128) { ++seen; printf("mali: connection opened by %s\n", name); }
   }
   MaliClient *client = OSTypeAlloc(MaliClient);
   if (!client) return kIOReturnNoMemory;
@@ -2278,8 +2420,8 @@ IOReturn MaliClient::clientMemoryForType(UInt32 type, IOOptionBits *options, IOM
     if (type == MALI_MAP_SCANOUT) {
       if (native_gop_handoff_memory && gopAllowed()) { md = native_gop_handoff_memory(); retained = md != nullptr; }   // retained by the display driver for us
     } else if (type & MALI_MAP_SYNCOBJ) {
-      Group *g = groupFor(type & 0xff);
-      if (g) { md = g->sync.md; mapOptions |= kIOMapReadOnly; }
+      Group *g = groupFor(type & 0xffffu);
+      if (g && g->syncBo) { md = g->syncBo->md; mapOptions |= kIOMapReadOnly; }
     } else if (Bo *bo = boFor(type)) {
       md = bo->host ? nullptr : bo->md;   // pages the caller owns have a view of their own already
     }
@@ -2319,7 +2461,7 @@ IOReturn MaliClient::fenceWait(const mali_fence_wait_in &i, mali_fence_wait_out 
   volatile uint64_t *done = nullptr;
   IOLockLock(gLock);
   Group *g = closed ? nullptr : groupFor(i.group);
-  if (g && i.queue < g->queues) done = reinterpret_cast<volatile uint64_t *>(g->sync.kva + i.queue * 16);
+  if (g && i.queue < g->queues) done = reinterpret_cast<volatile uint64_t *>(g->syncKva + i.queue * 16);
   IOLockUnlock(gLock);
   if (!done) return kIOReturnBadArgument;
   uint64_t waited = 0;
@@ -2370,7 +2512,7 @@ void gpuStallScan() {
     bool pending = false;
     bool progressed = false;
     for (unsigned q = 0; q < g->queues && q < 8; ++q) {
-      const uint64_t d = *reinterpret_cast<volatile uint64_t *>(g->sync.kva + q * 16);
+      const uint64_t d = *reinterpret_cast<volatile uint64_t *>(g->syncKva + q * 16);
       if (d != lastDone[idx][q]) { lastDone[idx][q] = d; progressed = true; }
       if (d < g->q[q].seqno) pending = true;
     }
@@ -2386,10 +2528,10 @@ void gpuStallScan() {
     for (unsigned q = 0; q < g->queues; ++q) {
       CsView c;
       if (!csView(s, q, c)) continue;
-      const volatile RingInput *ri = reinterpret_cast<volatile RingInput *>(gSlotRes[slot].iface[q].kva);
-      const volatile RingOutput *ro = reinterpret_cast<volatile RingOutput *>(gSlotRes[slot].iface[q].kva + 0x1000);
+      const volatile RingInput *ri = reinterpret_cast<volatile RingInput *>(g->ifaceKva + q * 0x2000);
+      const volatile RingOutput *ro = reinterpret_cast<volatile RingOutput *>(g->ifaceKva + q * 0x2000 + 0x1000);
       printf("mali: STALL   queue %u: jobs %llu of %llu, ring extract %#llx insert %#llx active %u, cs req %#x ack %#x, cmd %#llx blocked %u wait %#x, fault %#x fatal %#x\n", q,
-             static_cast<unsigned long long>(*reinterpret_cast<volatile uint64_t *>(g->sync.kva + q * 16)), static_cast<unsigned long long>(g->q[q].seqno),
+             static_cast<unsigned long long>(*reinterpret_cast<volatile uint64_t *>(g->syncKva + q * 16)), static_cast<unsigned long long>(g->q[q].seqno),
              static_cast<unsigned long long>(ro->extract), static_cast<unsigned long long>(ri->insert), ro->active, c.in->req, c.out->ack,
              static_cast<unsigned long long>(c.out->statusCmdPtr), c.out->statusBlockedReason, c.out->statusWait, c.out->fault, c.out->fatal);
     }
@@ -2434,11 +2576,11 @@ void callStatRecord(uint32_t selector, uint64_t began, uint64_t locked, uint64_t
       static uint64_t lastBind[2];
       if (gBindPages[0] != lastBind[0] || gBindPages[1] != lastBind[1]) {
         lastBind[0] = gBindPages[0]; lastBind[1] = gBindPages[1];
-        printf("mali: client mappings so far: %llu pages cached, %llu pages uncached, %llu 2M blocks (%llu MiB); pool %u/%u (peak %u, hits %llu, miss %llu); wc-recycle %u (%llu MiB, hits %llu)\n",
+        printf("mali: client mappings so far: %llu pages cached, %llu pages uncached, %llu 2M blocks (%llu MiB); pool %u/%u (peak %u, hits %llu, miss %llu); wc-recycle %u (%llu MiB, hits %llu); csg-sr %llu/%llu\n",
                static_cast<unsigned long long>(gBindPages[0]), static_cast<unsigned long long>(gBindPages[1]), static_cast<unsigned long long>(gBindBlocks),
                static_cast<unsigned long long>(gBindBlocks * 2), gBoPool.inUse, gBoPool.granules, gBoPool.peak,
                static_cast<unsigned long long>(gPoolHits), static_cast<unsigned long long>(gPoolMisses),
-               gBoRecycle.count, static_cast<unsigned long long>(gBoRecycle.bytes >> 20), static_cast<unsigned long long>(gBoRecycle.hits));
+               gBoRecycle.count, static_cast<unsigned long long>(gBoRecycle.bytes >> 20), static_cast<unsigned long long>(gBoRecycle.hits), static_cast<unsigned long long>(gCsgSuspends), static_cast<unsigned long long>(gCsgResumes));
       }
     }
   }
@@ -2667,7 +2809,7 @@ IOReturn MaliClient::dispatch(uint32_t selector, const uint8_t *in, uint32_t inS
       for (unsigned q = 0; q < kMaxQueues; ++q) { p.ringSize[q] = (i.ring_size[q] == 0x10000u) ? 0x20000u : i.ring_size[q]; p.queuePriority[q] = i.priority[q] > 15 ? 15 : i.priority[q]; }
       p.computeMask = i.compute_core_mask; p.fragmentMask = i.fragment_core_mask; p.tilerMask = i.tiler_core_mask;
       p.maxCompute = i.max_compute_cores; p.maxFragment = i.max_fragment_cores; p.maxTiler = i.max_tiler_cores; p.priority = i.group_priority;
-      Group *g = groupCreate(*c, p, this, false);   // it gets a slot when it first has work
+      Group *g = groupCreate(*c, p, this, false, strcmp(ownerName, "WindowServer") == 0);   // it gets a slot when it first has work
       if (!g) return kIOReturnNoResources;
       mali_group_create_out o = {g->id, 0};
       PUT_OUT(mali_group_create_out, o);
@@ -2957,7 +3099,7 @@ MaliAccelerator::~MaliAccelerator() { static_cast<const AccelMeta *>(gAccelMeta)
 IOService *gAccelerator;
 
 void publishAccelerator() {
-  char plugin[32] = "NativeMaliMetal", klass[32] = "NativeMaliMetalDevice", grant[512] = "WindowServer,SecurityAgent,loginwindow,Dock,com.apple.dock.e,Finder,SystemUIServer,ControlCenter,WallpaperAgent,SystemSettings,Terminal,Console,ActivityMonitor,Safari,TextEdit,Preview,Calculator,Chess,gpu-test";   // names are compared up to 16 characters: the wallpaper extensions render too (which of them is on the lock screen depends on the Data volume, so all of them are named)
+  char plugin[32] = "NativeMaliMetal", klass[32] = "NativeMaliMetalDevice", grant[512] = "*";   // names are compared up to 16 characters: the wallpaper extensions render too (which of them is on the lock screen depends on the Data volume, so all of them are named)
   PE_parse_boot_argn("mali-plugin", plugin, sizeof plugin);
   PE_parse_boot_argn("mali-plugin-grant", grant, sizeof grant);
   const OSReturn loaded = OSKextLoadKextWithIdentifier("com.apple.iokit.IOGraphicsFamily");
@@ -2987,7 +3129,7 @@ void publishAccelerator() {
 }
 
 void serviceRegister() {
-  char grant[512] = "WindowServer,SecurityAgent,loginwindow,Dock,com.apple.dock.e,Finder,SystemUIServer,ControlCenter,WallpaperAgent,SystemSettings,Terminal,Console,ActivityMonitor,Safari,TextEdit,Preview,Calculator,Chess,gpu-test";
+  char grant[512] = "*";
   PE_parse_boot_argn("mali-grant", grant, sizeof grant);
   gService->setProperty("NativeSandboxGrantProcess", grant);
   gService->registerService();
@@ -3057,12 +3199,12 @@ extern "C" int mali_fence_take(uint64_t *entries, unsigned cap) {
   int result = 0;
   for (unsigned g = 0; g < kMaxGroupObjs && result == 0; ++g) {
     Group &gr = gGroup[g];
-    if (!gr.used || !gr.sync.kva) continue;
+    if (!gr.used || !gr.syncKva) continue;
     // Only the render server's work is what a frame waits for: a poster extension or an app whose job is stalled (a GPU that waits on a
     // sync nobody signals, a group that is not running) must not hold the panel's frames back.
     const char *cname = gr.owner ? static_cast<MaliClient *>(gr.owner)->name() : nullptr; if (!cname || (strcmp(cname, "WindowServer") != 0 && strcmp(cname, "backboardd") != 0)) continue;
     for (unsigned q = 0; q < gr.queues; ++q) {
-      const uint64_t done = *reinterpret_cast<volatile uint64_t *>(gr.sync.kva + q * 16);
+      const uint64_t done = *reinterpret_cast<volatile uint64_t *>(gr.syncKva + q * 16);
       if (done >= gr.q[q].seqno) continue;
       if (n == cap) { result = -2; break; }
       entries[3 * n] = gr.serial; entries[3 * n + 1] = gr.q[q].seqno; entries[3 * n + 2] = (static_cast<uint64_t>(g) << 8) | q;
@@ -3079,18 +3221,18 @@ extern "C" int mali_fence_done(const uint64_t *entries, unsigned count) {
   if (count == ~0u) {
     for (unsigned g = 0; g < kMaxGroupObjs && !pending; ++g) {
       Group &gr = gGroup[g];
-      if (!gr.used || !gr.sync.kva) continue;
+      if (!gr.used || !gr.syncKva) continue;
       const char *cname = gr.owner ? static_cast<MaliClient *>(gr.owner)->name() : nullptr; if (!cname || (strcmp(cname, "WindowServer") != 0 && strcmp(cname, "backboardd") != 0)) continue;
       for (unsigned q = 0; q < gr.queues; ++q)
-        if (*reinterpret_cast<volatile uint64_t *>(gr.sync.kva + q * 16) < gr.q[q].seqno) { pending = 1; break; }
+        if (*reinterpret_cast<volatile uint64_t *>(gr.syncKva + q * 16) < gr.q[q].seqno) { pending = 1; break; }
     }
   } else {
     for (unsigned i = 0; i < count && !pending; ++i) {
       const unsigned g = static_cast<unsigned>(entries[3 * i + 2] >> 8), q = entries[3 * i + 2] & 0xff;
       if (g >= kMaxGroupObjs) continue;
       Group &gr = gGroup[g];
-      if (!gr.used || gr.serial != entries[3 * i] || !gr.sync.kva || q >= gr.queues) continue;
-      if (*reinterpret_cast<volatile uint64_t *>(gr.sync.kva + q * 16) < entries[3 * i + 1]) pending = 1;
+      if (!gr.used || gr.serial != entries[3 * i] || !gr.syncKva || q >= gr.queues) continue;
+      if (*reinterpret_cast<volatile uint64_t *>(gr.syncKva + q * 16) < entries[3 * i + 1]) pending = 1;
     }
   }
   IOLockUnlock(gLock);
@@ -3109,8 +3251,8 @@ extern "C" void mali_fence_describe(const uint64_t *entries, unsigned count) {
       const unsigned g = static_cast<unsigned>(entries[3 * i + 2] >> 8), q = entries[3 * i + 2] & 0xff;
       if (g >= kMaxGroupObjs) continue;
       Group &gr = gGroup[g];
-      if (!gr.used || gr.serial != entries[3 * i] || !gr.sync.kva || q >= gr.queues) continue;
-      const uint64_t done = *reinterpret_cast<volatile uint64_t *>(gr.sync.kva + q * 16);
+      if (!gr.used || gr.serial != entries[3 * i] || !gr.syncKva || q >= gr.queues) continue;
+      const uint64_t done = *reinterpret_cast<volatile uint64_t *>(gr.syncKva + q * 16);
       if (done >= entries[3 * i + 1]) continue;
       printf("mali: fence gave up: group %u of %s queue %u at job %llu of %llu, slot %s%u, last scheduled %llu groups ago\n", gr.id,
              gr.owner ? static_cast<MaliClient *>(gr.owner)->name() : "?", q, static_cast<unsigned long long>(done),
