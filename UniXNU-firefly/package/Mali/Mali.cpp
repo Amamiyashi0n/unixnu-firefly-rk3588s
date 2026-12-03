@@ -1451,9 +1451,11 @@ int heapCreate(Ctx &c, uint32_t initialChunks, uint32_t chunkSize, uint32_t maxC
   if (owner && chunkSize <= 0x200000) {
     char hname[17] = {};
     proc_selfname(hname, sizeof hname);
-    const bool minimalHeap = (strncmp(hname, "VTDecoderXPCServ", 16) == 0 || strncmp(hname, "TextInputMenuAge", 16) == 0 || strncmp(hname, "CursorUIViewServ", 16) == 0 || strcmp(hname, "SystemUIServer") == 0 || strncmp(hname, "NotificationCent", 16) == 0 || strncmp(hname, "iconservicesagen", 16) == 0 || strcmp(hname, "Spotlight") == 0 || strcmp(hname, "loginwindow") == 0 || strcmp(hname, "SecurityAgent") == 0 || strcmp(hname, "mali-vk-bench") == 0);
-    const uint32_t wantChunks = (strcmp(hname, "WindowServer") == 0) ? 10u : (minimalHeap ? 1u : 2u);
+    const bool minimalHeap = (strncmp(hname, "TextInputMenuAge", 16) == 0 || strncmp(hname, "CursorUIViewServ", 16) == 0 || strcmp(hname, "SystemUIServer") == 0 || strncmp(hname, "NotificationCent", 16) == 0 || strncmp(hname, "iconservicesagen", 16) == 0 || strcmp(hname, "Spotlight") == 0 || strcmp(hname, "loginwindow") == 0);
+    // Mali CSF hardware tiler requires >= 2 chunks so VT can step to the next chunk and FRAG HEAP_OPERATION can recycle completed chunks!
+    const uint32_t wantChunks = (strcmp(hname, "WindowServer") == 0) ? 10u : (minimalHeap ? 2u : 4u);
     if (maxChunks >= wantChunks) initialChunks = wantChunks;
+    if (initialChunks < 2u && maxChunks >= 2u) initialChunks = 2u;
   }
   if (!c.heapPool) {
     Bo *pool = boCreate(kMaxHeapsPerCtx * kHeapCtxStride, nullptr);
@@ -2025,8 +2027,29 @@ bool gpuHardRecover(const char *why) {
   if (lastRecTicks && freq && now - lastRecTicks < freq) return false;
   lastRecTicks = now;
   printf("mali: RECOVERING wedged GPU/MCU #%u (%s)\n", ++recoveries, why);
+  bool lostRegs[kMaxGroupObjs] = {};
+  const bool mcuAlive = (gpu(kMcuStatus) == 1);
   for (unsigned slot = 0; slot < kMaxGroups; ++slot) {
     if (Group *sg = gSlotGroup[slot]) {
+      const unsigned gidx = (sg->id >= 1 && sg->id <= kMaxGroupObjs) ? (sg->id - 1) : 0;
+      bool savedRegs = false;
+      SlotView sv;
+      if (mcuAlive && sg->id >= 1 && sg->id <= kMaxGroupObjs && slotView(slot, sv)) {
+        bool clean = true;
+        for (unsigned q = 0; q < sg->queues; ++q) {
+          CsView cv;
+          if (csView(sv, q, cv) && (cv.out->fault || cv.out->fatal)) clean = false;
+        }
+        if (clean) {
+          sv.in->req = (sv.in->req & ~kCsgStateMask) | kCsgStateSuspend;
+          ringGlobalDoorbell(slot);
+          if (waitUs(50000, [&sv] { return (sv.out->ack & kCsgStateMask) == kCsgStateSuspend; })) {
+            sg->suspended = true;
+            savedRegs = true;
+          }
+        }
+      }
+      if (!savedRegs && sg->id >= 1 && sg->id <= kMaxGroupObjs) lostRegs[gidx] = true;
       for (unsigned q = 0; q < sg->queues; ++q) {
         volatile uint64_t *done = reinterpret_cast<volatile uint64_t *>(sg->syncKva + q * 16);
         if (*done < sg->q[q].seqno) *done = sg->q[q].seqno;
@@ -2037,7 +2060,7 @@ bool gpuHardRecover(const char *why) {
     }
   }
   for (unsigned i = 0; gGroup && i < kMaxGroupObjs; ++i) {
-    if (gGroup[i].used) gGroup[i].suspended = false;
+    if (gGroup[i].used && lostRegs[i]) gGroup[i].suspended = false;
   }
   memset(gLastFault, 0, sizeof gLastFault);
   memset(gLastFatal, 0, sizeof gLastFatal);
@@ -2505,23 +2528,40 @@ void gpuStallScan() {
   const uint64_t now = cntvct();
   if (last && now - last < gCallStatFreq) return;
   last = now;
+  bool slotPending[kMaxGroups] = {}, slotProg[kMaxGroups] = {};
+  bool anyGlobalProg = false;
+  unsigned activePendingSlots = 0;
   for (unsigned slot = 0; slot < kMaxGroups; ++slot) {
     Group *g = gSlotGroup[slot];
     if (!g || g->id == 0 || g->id > kMaxGroupObjs) continue;
     const unsigned idx = g->id - 1;
-    bool pending = false;
-    bool progressed = false;
     for (unsigned q = 0; q < g->queues && q < 8; ++q) {
       const uint64_t d = *reinterpret_cast<volatile uint64_t *>(g->syncKva + q * 16);
-      if (d != lastDone[idx][q]) { lastDone[idx][q] = d; progressed = true; }
-      if (d < g->q[q].seqno) pending = true;
+      if (d != lastDone[idx][q]) { lastDone[idx][q] = d; slotProg[slot] = true; anyGlobalProg = true; }
+      if (d < g->q[q].seqno) slotPending[slot] = true;
     }
-    if (!pending) { since[idx] = 0; reported[idx] = 0; continue; }
-    if (progressed || !since[idx]) { since[idx] = now; reported[idx] = 0; continue; }
-    if (now - since[idx] < 2 * gCallStatFreq || (reported[idx] && now - reported[idx] < 4 * gCallStatFreq)) continue;
-    reported[idx] = now;
+    if (slotPending[slot]) ++activePendingSlots;
+  }
+  for (unsigned slot = 0; slot < kMaxGroups; ++slot) {
+    Group *g = gSlotGroup[slot];
+    if (!g || g->id == 0 || g->id > kMaxGroupObjs) continue;
+    const unsigned idx = g->id - 1;
+    if (!slotPending[slot]) { since[idx] = 0; reported[idx] = 0; continue; }
+    if (slotProg[slot] || !since[idx]) { since[idx] = now; reported[idx] = 0; continue; }
     SlotView s;
     if (!slotView(slot, s)) continue;
+    bool streamFault = false;
+    for (unsigned q = 0; q < g->queues; ++q) {
+      CsView c;
+      if (csView(s, q, c) && (c.out->fault || c.out->fatal)) streamFault = true;
+    }
+    // Lower-priority CSG slots waiting for shader/tiler endpoints while higher-priority slots run are preempted, not wedged!
+    if (!streamFault && s.out->statusEndpointCurrent == 0 && (anyGlobalProg || activePendingSlots > 1)) {
+      since[idx] = now;
+      continue;
+    }
+    if (now - since[idx] < 5 * gCallStatFreq || (reported[idx] && now - reported[idx] < 6 * gCallStatFreq)) continue;
+    reported[idx] = now;
     printf("mali: STALL group %u in slot %u (AS%u) for %llu s: csg req %#x ack %#x state %#x endpoint %#x/%#x\n", g->id, slot, g->ctx ? g->ctx->as : 0u,
            static_cast<unsigned long long>((now - since[idx]) / gCallStatFreq), s.in->req, s.out->ack, s.out->statusState, s.out->statusEndpointCurrent, s.out->statusEndpointReq);
     ++shown;
@@ -2854,7 +2894,7 @@ IOReturn MaliClient::dispatch(uint32_t selector, const uint8_t *in, uint32_t inS
         if (!gCallStatFreq) __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(gCallStatFreq));
         if (!burstWin || now - burstWin >= gCallStatFreq) { burstWin = now; burstCnt = 0; }
         ++burstCnt;
-        if ((!subOk || burstCnt == 300) && burstLogs < 16) {
+        if (!subOk && burstLogs < 16) {
           ++burstLogs;
           char pname[20] = {};
           proc_selfname(pname, sizeof pname);

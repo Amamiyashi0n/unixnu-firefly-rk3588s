@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// macOS Sequoia (arm64e) Mali-G610 Metal plugin:
+// macOS Sequoia (arm64e) Mali-G610 Metal-over-Vulkan plugin:
 //   IOAccelerator (AGXAccelerator) -> MetalPluginName=NativeMaliMetal ->
 //   /Library/GPUBundles/NativeMaliMetal.bundle/Contents/MacOS/NativeMaliMetal ->
 //   NativeMaliMetalDevice (subclass of IOGPUMetalDevice) ->
@@ -7,6 +7,7 @@
 #import <Foundation/Foundation.h>
 #import <CoreFoundation/CoreFoundation.h>
 #import <IOKit/IOKitLib.h>
+#include <ctype.h>
 #include <dlfcn.h>
 #include <errno.h>
 #include <mach-o/dyld.h>
@@ -67,9 +68,32 @@ extern "C" void sys_dcache_flush(void *start, size_t length) {
 
 namespace {
 
-// Deny non-GUI background analysis, indexing, conference, and widget daemons so they do not
-// unnest 64 MiB of DYLD shared cache or wire Mali contexts/tiler heaps on 4064 MiB RAM,
-// while preserving full Metal hardware acceleration for WindowServer, Aqua UI/SwiftUI agents, and apps.
+static bool bootArgValue(const char *key, char *out, size_t cap) {
+    if (!key || !out || !cap) return false;
+    out[0] = '\0';
+    char args[1024] = {};
+    size_t sz = sizeof(args) - 1;
+    if (sysctlbyname("kern.bootargs", args, &sz, nullptr, 0) != 0) return false;
+    const size_t klen = strlen(key);
+    for (const char *p = args; *p;) {
+        while (*p && isspace((unsigned char)*p)) ++p;
+        if (!*p) break;
+        const char *end = p;
+        while (*end && !isspace((unsigned char)*end)) ++end;
+        if ((size_t)(end - p) > klen + 1 && strncmp(p, key, klen) == 0 && p[klen] == '=') {
+            const size_t vlen = std::min<size_t>((size_t)(end - (p + klen + 1)), cap - 1);
+            memcpy(out, p + klen + 1, vlen);
+            out[vlen] = '\0';
+            return true;
+        }
+        p = end;
+    }
+    return false;
+}
+
+// Enable Mali-G610 Vulkan/Metal hardware acceleration across WindowServer, WallpaperVideoExtension,
+// WallpaperSequoiaExtension, VTDecoderXPCService, Aqua UI/SwiftUI components, widgets, apps, and CLI tools.
+// Only pure headless non-rendering indexing/Siri/ML background daemons are skipped.
 static bool shouldOpenMaliDevice(bool server) {
     if (server) return true;
     if (const char *force = getenv("FIREFLY_MALI_ALLOW"); force && strcmp(force, "1") == 0)
@@ -80,33 +104,28 @@ static bool shouldOpenMaliDevice(bool server) {
     const char *prog = getprogname();
     if (!prog || !prog[0]) return false;
 
-    static const char *const kShellAllow[] = {
-        "WindowServer", "SecurityAgent", "loginwindow",
-        "Dock", "com.apple.dock.extra", "Finder", "SystemUIServer", "ControlCenter",
-        "WallpaperAgent", "gpu-test",
+    static const char *const kDenyExact[] = {
+        "KeyboardSetupAssistant",
+        "mds", "mds_stores", "visiond", "parsecd", "suggestd", "triald",
+        "financed", "tipsd", "weatherd", "routined", "passd",
+        "rapportd", "aneuserd", "mil2ane", "sirittsd", "akd", "cloudd", "avconferenced",
     };
-    for (const char *ok : kShellAllow) {
-        if (strcmp(prog, ok) == 0) return true;
+    for (const char *ex : kDenyExact) {
+        if (strcmp(prog, ex) == 0) return false;
     }
-
-    if (strcmp(prog, "KeyboardSetupAssistant") == 0 || strncmp(prog, "KeyboardSetupAss", 16) == 0)
-        return false;
-
-    char execPath[1024] = {};
-    uint32_t execSize = sizeof(execPath);
-    if (_NSGetExecutablePath(execPath, &execSize) == 0) {
-        if (strstr(execPath, ".appex/") || strstr(execPath, ".xpc/"))
-            return false;
-        if (strncmp(execPath, "/Applications/", 14) == 0 ||
-            strncmp(execPath, "/System/Applications/", 21) == 0 ||
-            strncmp(execPath, "/Users/", 7) == 0 ||
-            strncmp(execPath, "/usr/local/", 11) == 0 ||
-            strncmp(execPath, "/tmp/", 5) == 0 ||
-            strncmp(execPath, "/private/tmp/", 13) == 0) {
-            return true;
-        }
+    static const char *const kDenyPrefixes[] = {
+        "KeyboardSetupAss", "Installer Progre", "mediaanalysisd", "photoanalysisd",
+        "photolibraryd", "cloudphotod", "intelligenceplat", "knowledgeconstru",
+        "naturallanguaged", "contextualunders", "proactiveeventtr", "generativeexperi",
+        "modelmanagerd", "assistantd", "siriknowledged", "siriactionsd", "parsec-fbf",
+        "BiomeAgent", "biomesyncd", "duetexpertd", "coreduetd",
+        "mdworker", "corespotlightd", "spotlightknowled",
+        "amsengagementd", "searchpartyd", "ScreenTime",
+    };
+    for (const char *pfx : kDenyPrefixes) {
+        if (strncmp(prog, pfx, strlen(pfx)) == 0) return false;
     }
-    return false;
+    return true;
 }
 
 static bool probeSharedUserCacheDir(char *out, size_t cap) {
@@ -179,17 +198,67 @@ static void missingSelector(const char *cls, const char *sel) {
     mlog("missing %s %s", cls ? cls : "?", sel ? sel : "?");
 }
 
-static void *statusThread(void *) {
-    for (int i = 0; i < 24; ++i) {
-        sleep(5);
+static void extractTelemetryLine(const char *table, const char *prefix, char *out, size_t cap) {
+    out[0] = '\0';
+    if (!table || !prefix) return;
+    const size_t plen = strlen(prefix);
+    for (const char *p = table; *p;) {
+        const char *nl = strchr(p, '\n');
+        const size_t len = nl ? (size_t)(nl - p) : strlen(p);
+        if (len >= plen && strncmp(p, prefix, plen) == 0) {
+            const size_t cp = std::min<size_t>(len, cap - 1);
+            memcpy(out, p, cp);
+            out[cp] = '\0';
+            return;
+        }
+        if (!nl) break;
+        p = nl + 1;
+    }
+}
+
+static void *statusThread(void *arg) {
+    const bool server = (arg != nullptr);
+    const unsigned sleepSec = server ? 10 : 15;
+    const int maxTicks = server ? 36 : 16;
+    char lastStatus[160] = {};
+    char lastYc[140] = {};
+    static thread_local char telem[6144];
+    for (int i = 0; i < maxTicks; ++i) {
+        sleep(sleepSec);
         char status[160] = {};
         native_bridge_metal_status(status, sizeof(status));
-        char prob[120] = {};
+        if (char *bar = strstr(status, " native-metal:")) *bar = 0;
+        if (char *bar2 = strstr(status, " | ")) *bar2 = 0;
+        if (!server && strncmp(status, "c0/", 3) == 0 && strstr(status, " p0 ") != nullptr)
+            continue;
+        if (!server && strcmp(status, lastStatus) == 0)
+            continue;
+        strlcpy(lastStatus, status, sizeof(lastStatus));
+
+        uint64_t ws[10] = {};
+        native_bridge_metal_work_stats(ws);
+        char ycLine[140] = {};
+        const size_t tlen = native_bridge_metal_telemetry(telem, sizeof(telem) - 1);
+        telem[tlen < sizeof(telem) ? tlen : sizeof(telem) - 1] = '\0';
+        extractTelemetryLine(telem, "YC ", ycLine, sizeof(ycLine));
+
+        char prob[96] = {};
         uint64_t probs = native_bridge_metal_first_problem(prob, sizeof(prob));
         if (probs && prob[0]) {
-            mlog("status(%ds): %s | prob(%llu): %s", (i + 1) * 5, status, (unsigned long long)probs, prob);
+            mlog("vk(%us): %s vkpipe=%llu/%llums hit=%llu/%llu | prob(%llu): %s",
+                 (i + 1) * sleepSec, status,
+                 (unsigned long long)ws[0], (unsigned long long)(ws[1] / 1000ULL),
+                 (unsigned long long)ws[7], (unsigned long long)ws[8],
+                 (unsigned long long)probs, prob);
         } else {
-            mlog("status(%ds): %s", (i + 1) * 5, status);
+            mlog("vk(%us): %s vkpipe=%llu/%llums hit=%llu/%llu",
+                 (i + 1) * sleepSec, status,
+                 (unsigned long long)ws[0], (unsigned long long)(ws[1] / 1000ULL),
+                 (unsigned long long)ws[7], (unsigned long long)ws[8]);
+        }
+        if (ycLine[0] && strcmp(ycLine, lastYc) != 0) {
+            strlcpy(lastYc, ycLine, sizeof(lastYc));
+            mlog("vk-ycbcr(%us): %s", (i + 1) * sleepSec, ycLine);
         }
     }
     return nullptr;
@@ -234,6 +303,15 @@ static id openMaliDevice(unsigned port) {
     setenv("CA_DISPLAY_EDR_HEADROOM", "1", 1);
     setenv("CA_FP16_MIN_HEADROOM", "1e30", 1);
     setenv("CA_ALLOW_EDR_MIRRORING", "0", 1);
+    setenv("NATIVE_METAL_FLOW", "7", 0);
+    setenv("NATIVE_METAL_YCBCR_PLANES", "1", 0);
+    setenv("METAL2VULKAN_LOG_PIPELINES", "1", 0);
+    char barg[64] = {};
+    if (bootArgValue("mali-epri", barg, sizeof(barg)))
+        setenv("NATIVE_METAL_ENCODE_PRIORITY", barg, 0);
+    if (bootArgValue("mali-aflush", barg, sizeof(barg)))
+        setenv("NATIVE_METAL_ASYNC_FLUSH", barg, 0);
+
     CFPreferencesSetAppValue(CFSTR("CAEnableFramebufferCompression"), kCFBooleanFalse, kCFPreferencesCurrentApplication);
     CFPreferencesSetAppValue(CFSTR("CAEnableIOSurfaceCompression"), kCFBooleanFalse, kCFPreferencesCurrentApplication);
 
@@ -255,6 +333,13 @@ static id openMaliDevice(unsigned port) {
     strlcpy(candidates[4], "/private/var/tmp/", sizeof(candidates[4]));
     if (const struct passwd *pw = getpwuid(getuid()); pw && pw->pw_dir && pw->pw_dir[0]) {
         snprintf(candidates[5], sizeof(candidates[5]) - 32, "%s/Library/Caches/", pw->pw_dir);
+    }
+
+    if (!server && candidates[0][0]) {
+        char sharedLayer[560];
+        snprintf(sharedLayer, sizeof(sharedLayer), "%sm2v-shared", candidates[0]);
+        const uint32_t uid = getuid();
+        native_bridge_metal_system_cache(sharedLayer, &uid, 1, false);
     }
 
     id device = nil;
@@ -303,11 +388,9 @@ static id openMaliDevice(unsigned port) {
         mlog("READY (%llu ms) class=%s",
              (unsigned long long)(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1000000ULL - t0),
              object_getClassName(device));
-        if (server) {
-            pthread_t th;
-            if (pthread_create(&th, nullptr, statusThread, nullptr) == 0)
-                pthread_detach(th);
-        }
+        pthread_t th;
+        if (pthread_create(&th, nullptr, statusThread, server ? (void *)1 : nullptr) == 0)
+            pthread_detach(th);
     } else {
         mlog("FAILED to create Metal device (%llu ms)",
              (unsigned long long)(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1000000ULL - t0));
@@ -322,8 +405,6 @@ static id openMaliDevice(unsigned port) {
 @implementation NativeMaliMetalDevice
 - (id)initWithAcceleratorPort:(unsigned)port {
     // CRITICAL ARC SAFETY: Always retain self in kept BEFORE any early nil return!
-    // -[IOGPUMetalDevice dealloc] dereferences superclass state that is never initialized
-    // without super init, causing SIGSEGV (rv=0xb) if ARC releases self on a nil return.
     static NSMutableArray *kept = nil;
     static dispatch_once_t once;
     dispatch_once(&once, ^{ kept = [NSMutableArray array]; });

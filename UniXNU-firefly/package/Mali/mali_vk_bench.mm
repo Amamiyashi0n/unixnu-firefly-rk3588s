@@ -618,7 +618,7 @@ static int runVideoZeroCopyVulkanBench(void) {
             (id)kIOSurfaceBytesPerElement: @4,
             (id)kIOSurfaceBytesPerRow: @(1920 * 4),
             (id)kIOSurfaceAllocSize: @(1920 * 1080 * 4),
-            (id)kIOSurfacePixelFormat: @(0x42475241), // 'BGRA'
+            (id)kIOSurfacePixelFormat: @(0x42475241),
         };
         IOSurfaceRef outSurf = IOSurfaceCreate((__bridge CFDictionaryRef)outSurfProps);
         MTLTextureDescriptor *outTd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:1920 height:1080 mipmapped:NO];
@@ -626,91 +626,27 @@ static int runVideoZeroCopyVulkanBench(void) {
         outTd.storageMode = MTLStorageModeShared;
         id<MTLTexture> outTex = [mtlDev newTextureWithDescriptor:outTd iosurface:outSurf plane:0];
 
-        unsigned frames = 0;
-        size_t vidW = 1920, vidH = 1080;
-        uint64_t gpuNsTotal = 0;
-        const char *sourceMode = "bt709-420v-iosurface";
-        const uint64_t tStart = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-
-        NSString *movPath = @"/System/Library/Desktop Pictures/.wallpapers/Sequoia Sunrise/Sequoia Sunrise.mov";
-        if (geteuid() >= 500 && [[NSFileManager defaultManager] fileExistsAtPath:movPath]) {
-            dlopen("/System/Library/Frameworks/CoreMedia.framework/CoreMedia", RTLD_NOW | RTLD_GLOBAL);
-            dlopen("/System/Library/Frameworks/AVFoundation.framework/AVFoundation", RTLD_NOW | RTLD_GLOBAL);
-            auto fnGetImageBuf = (CVImageBufferRef (*)(CMSampleBufferRef))dlsym(RTLD_DEFAULT, "CMSampleBufferGetImageBuffer");
-            Class clsURLAsset = NSClassFromString(@"AVURLAsset");
-            Class clsReader = NSClassFromString(@"AVAssetReader");
-            Class clsTrackOut = NSClassFromString(@"AVAssetReaderTrackOutput");
-            if (fnGetImageBuf && clsURLAsset && clsReader && clsTrackOut) {
-                AVURLAsset *asset = [clsURLAsset URLAssetWithURL:[NSURL fileURLWithPath:movPath] options:nil];
-                NSArray<AVAssetTrack *> *tracks = [asset tracksWithMediaType:@"vide"];
-                if (tracks.count > 0) {
-                    AVAssetReader *reader = [[clsReader alloc] initWithAsset:asset error:&err];
-                    NSDictionary *pixSettings = @{
-                        (id)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange),
-                        (id)kCVPixelBufferIOSurfacePropertiesKey: @{},
-                    };
-                    AVAssetReaderTrackOutput *tout = [[clsTrackOut alloc] initWithTrack:tracks.firstObject outputSettings:pixSettings];
-                    tout.alwaysCopiesSampleData = NO;
-                    if (reader && tout && [reader canAddOutput:tout]) {
-                        [reader addOutput:tout];
-                        if ([reader startReading]) {
-                            sourceMode = "SequoiaSunrise-VTDecoder-420v";
-                            while (frames < 16) {
-                                CMSampleBufferRef sb = [tout copyNextSampleBuffer];
-                                if (!sb) break;
-                                CVImageBufferRef imgBuf = fnGetImageBuf(sb);
-                                IOSurfaceRef surf = imgBuf ? CVPixelBufferGetIOSurface(imgBuf) : nullptr;
-                                if (surf) {
-                                    vidW = IOSurfaceGetWidth(surf);
-                                    vidH = IOSurfaceGetHeight(surf);
-                                    MTLTextureDescriptor *ytd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:(MTLPixelFormat)500 width:vidW height:vidH mipmapped:NO];
-                                    ytd.usage = MTLTextureUsageShaderRead;
-                                    ytd.storageMode = MTLStorageModeShared;
-                                    id<MTLTexture> ycbcrTex = [mtlDev newTextureWithDescriptor:ytd iosurface:surf plane:0];
-                                    if (ycbcrTex) {
-                                        const uint64_t fg0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-                                        id<MTLCommandBuffer> cb = [cmdQ commandBuffer];
-                                        MTLRenderPassDescriptor *rpass = [MTLRenderPassDescriptor renderPassDescriptor];
-                                        rpass.colorAttachments[0].texture = outTex;
-                                        rpass.colorAttachments[0].loadAction = MTLLoadActionDontCare;
-                                        rpass.colorAttachments[0].storeAction = MTLStoreActionStore;
-                                        id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rpass];
-                                        [enc setRenderPipelineState:pso];
-                                        [enc setFragmentTexture:ycbcrTex atIndex:0];
-                                        [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
-                                        [enc endEncoding];
-                                        [cb commit];
-                                        [cb waitUntilCompleted];
-                                        gpuNsTotal += (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - fg0);
-                                        ++frames;
-                                    }
-                                }
-                                CFRelease(sb);
-                            }
-                            [reader cancelReading];
-                        }
-                    }
-                }
-            }
-        }
-
-        if (frames == 0) {
+        const unsigned kFormats[2] = { 500u, 520u };
+        const char *kNames[2] = { "bt709-420v-linear", "bt709-420v-srgb" };
+        for (int fi = 0; fi < 2; ++fi) {
             IOSurfaceRef surf = createBt709Biplanar420vSurface(1920, 1080);
             if (!surf) {
+                CFRelease(outSurf);
                 klog_report("FAIL createBt709Biplanar420vSurface returned null");
                 return 1;
             }
-            MTLTextureDescriptor *ytd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:(MTLPixelFormat)500 width:1920 height:1080 mipmapped:NO];
+            MTLTextureDescriptor *ytd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:(MTLPixelFormat)kFormats[fi] width:1920 height:1080 mipmapped:NO];
             ytd.usage = MTLTextureUsageShaderRead;
             ytd.storageMode = MTLStorageModeShared;
             id<MTLTexture> ycbcrTex = [mtlDev newTextureWithDescriptor:ytd iosurface:surf plane:0];
             if (!ycbcrTex) {
                 CFRelease(surf);
-                klog_report("FAIL zero-copy MTLPixelFormatYCBCR8_420_2P import");
+                CFRelease(outSurf);
+                klog_report("FAIL zero-copy format %u import", kFormats[fi]);
                 return 1;
             }
-            for (unsigned i = 0; i < 16; ++i) {
-                const uint64_t fg0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+            const uint64_t cw0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+            {
                 id<MTLCommandBuffer> cb = [cmdQ commandBuffer];
                 MTLRenderPassDescriptor *rpass = [MTLRenderPassDescriptor renderPassDescriptor];
                 rpass.colorAttachments[0].texture = outTex;
@@ -723,33 +659,65 @@ static int runVideoZeroCopyVulkanBench(void) {
                 [enc endEncoding];
                 [cb commit];
                 [cb waitUntilCompleted];
-                gpuNsTotal += (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - fg0);
-                ++frames;
             }
+            const double compileMs = (double)(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - cw0) / 1000000.0;
+
+            const unsigned kSteadyFrames = 64;
+            const uint64_t tSteady0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+            for (unsigned i = 0; i < kSteadyFrames; ++i) {
+                id<MTLCommandBuffer> cb = [cmdQ commandBuffer];
+                MTLRenderPassDescriptor *rpass = [MTLRenderPassDescriptor renderPassDescriptor];
+                rpass.colorAttachments[0].texture = outTex;
+                rpass.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+                rpass.colorAttachments[0].storeAction = MTLStoreActionStore;
+                id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rpass];
+                [enc setRenderPipelineState:pso];
+                [enc setFragmentTexture:ycbcrTex atIndex:0];
+                [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+                [enc endEncoding];
+                [cb commit];
+                [cb waitUntilCompleted];
+            }
+            const uint64_t steadyNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - tSteady0;
+            const double avgMs = (double)steadyNs / 1000000.0 / kSteadyFrames;
+            const double fps = avgMs > 0.0 ? (1000.0 / avgMs) : 0.0;
+
+            IOSurfaceLock(outSurf, kIOSurfaceLockReadOnly, nullptr);
+            const uint32_t *outPx = (const uint32_t *)IOSurfaceGetBaseAddress(outSurf);
+            uint64_t nonZero = 0;
+            uint32_t centerPx = outPx ? outPx[540 * 1920 + 960] : 0;
+            for (size_t i = 0; outPx && i < 1920 * 1080; i += 64) {
+                if ((outPx[i] & 0x00ffffffu) != 0) ++nonZero;
+            }
+            IOSurfaceUnlock(outSurf, kIOSurfaceLockReadOnly, nullptr);
             CFRelease(surf);
+
+            if (nonZero == 0) {
+                CFRelease(outSurf);
+                klog_report("FAIL %s zero-copy Vulkan render: nonZero=0 center=%#x", kNames[fi], centerPx);
+                return 1;
+            }
+            klog_report("VIDEO_YCBCR_VULKAN_OK mode=%s fmt=%u res=1920x1080 frames=%u gpu_avg_ms=%.2f fps=%.1f warmup_ms=%.1f center_bgra=%#x nonzero=%llu",
+                        kNames[fi], kFormats[fi], kSteadyFrames, avgMs, fps, compileMs, centerPx, (unsigned long long)nonZero);
         }
 
-        const uint64_t tEnd = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-        IOSurfaceLock(outSurf, kIOSurfaceLockReadOnly, nullptr);
-        const uint32_t *outPx = (const uint32_t *)IOSurfaceGetBaseAddress(outSurf);
-        uint64_t nonZero = 0;
-        uint32_t centerPx = outPx ? outPx[540 * 1920 + 960] : 0;
-        for (size_t i = 0; outPx && i < 1920 * 1080; i += 64) {
-            if ((outPx[i] & 0x00ffffffu) != 0) ++nonZero;
+        auto fnTelem = (size_t (*)(char *, size_t))dlsym(RTLD_DEFAULT, "native_bridge_metal_telemetry");
+        if (fnTelem) {
+            char tbuf[6144] = {};
+            size_t tn = fnTelem(tbuf, sizeof(tbuf) - 1);
+            tbuf[tn < sizeof(tbuf) ? tn : sizeof(tbuf) - 1] = 0;
+            for (char *p = tbuf; *p;) {
+                char *nl = strchr(p, 10);
+                if (nl) *nl = 0;
+                if (strncmp(p, "YC ", 3) == 0) {
+                    klog_report("VIDEO_YCBCR_TELEMETRY %s", p);
+                    break;
+                }
+                if (!nl) break;
+                p = nl + 1;
+            }
         }
-        IOSurfaceUnlock(outSurf, kIOSurfaceLockReadOnly, nullptr);
         CFRelease(outSurf);
-
-        if (frames == 0 || nonZero == 0) {
-            klog_report("FAIL video zero-copy Vulkan render: frames=%u nonZero=%llu center=%#x",
-                        frames, (unsigned long long)nonZero, centerPx);
-            return 1;
-        }
-        klog_report("VIDEO_YCBCR_VULKAN_OK mode=%s src=%zux%zu->1920x1080 frames=%u gpu_avg_ms=%.2f total_ms=%.1f center_bgra=%#x nonzero_samples=%llu",
-                    sourceMode, vidW, vidH, frames,
-                    (double)gpuNsTotal / 1000000.0 / frames,
-                    (double)(tEnd - tStart) / 1000000.0,
-                    centerPx, (unsigned long long)nonZero);
     }
     return 0;
 }
