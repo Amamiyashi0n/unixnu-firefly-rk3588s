@@ -4,26 +4,28 @@
 
 ```
 BootROM -> eMMC idblock (SPL v1.13 / BL31 v1.44 / OP-TEE v1.15 / DDR v1.15)
-        -> Stock U-Boot (extlinux on eMMC p3 /boot, 238 MiB ext4)
-        -> ARM64 Image launcher (/boot/uefi-sequoia-fileset.img)
+        -> Stock U-Boot (autonomous extlinux.conf on eMMC p3 /boot, 238 MiB ext4)
+        -> ARM64 Image launcher (/boot/uefi-sequoia-fileset.img) + non-sparse /boot/sequoia-probe.img (520 ms load)
         -> edk2-rk3588 + UniXNUFirefly (EL2 -> EL1 drop, TRNGv1 boot-seed, UniXNURamDiskDxe)
         -> DarwinBoot (patched for macOS 15 ARM64e filesets + PAuth handoff)
-        -> XNU 16 KiB ARM64e (xnu-11417.140.69 + 24H241 kexts + QARMA5 soft-PAuth)
-        -> Sealed APFS ROSV (eMMC p7 SHNGROOT) -> /sbin/launchd -> WindowServer / loginwindow
+        -> XNU 16 KiB ARM64e (xnu-11417.140.69 + 24H241 kexts + Palette/PRF Soft-PAuth)
+        -> Sealed APFS ROSV (eMMC p7 SHNGROOT) -> /sbin/launchd -> WindowServer -> UID 501 Aqua Desktop
 ```
 
 ## 2. Key Technical Solutions
 
-### Software Pointer Authentication (Soft-PAuth)
+### Software Pointer Authentication (Soft-PAuth) & big.LITTLE Scheduling
 - RK3588S Cortex-A76/A55 cores lack hardware `FEAT_PAuth` (`ID_AA64ISAR1_EL1` APA/API/GPA/GPI = 0).
-- `tools/pauth/` provides a 2-pass frequency-sorted 2,048-entry opcode palette (`UDF #0xe800..0xefff` -> `_firefly_pac_palette`), 9-instruction keyed PRF (`pauth_fast_pac` under `FIREFLY_XNU_SOFT_FAST` with QARMA5 fallback), 64-byte zero-full-frame EL1 assembly fast paths for the top 11 kernel opcodes (94.7% of sites), and an EL0 vector (`_firefly_soft_pauth_el0_vector`) that translates `ELR_EL1` via `AT S1E0R` + `_pmap_valid_address` + `_phystokv` so instruction reads never take an `SP1` Access-Flag fault when `vm_pageout` ages user code pages.
+- `tools/pauth/` provides a 2-pass frequency-sorted 2,048-entry opcode palette (`UDF #0xe800..0xefff` -> `_firefly_pac_palette`), 9-instruction keyed PRF (`pauth_fast_pac` under `FIREFLY_XNU_SOFT_FAST` with QARMA5 fallback), and 64-byte zero-full-frame EL1 assembly fast paths for the top 11 kernel opcodes (94.7% of sites).
+- `_firefly_soft_pauth_el0_vector` (`tools/pauth/xnu-soft-vectors.S`) accelerates EL0 `retaa`/`retab`, `braa`/`blraa`, `pacia`/`autda`/`xpaci`, `ldraa`/`ldrab` (using a `112 B` caller-saved sub-frame + `AT S1E0R` + `_pmap_valid_address` / `_phystokv` multi-bank `ptov_table` translation across RK3588S's `0xf0000000..0xffffffff` MMIO hole so reads never fault on `SP1` `PTE.AF=0` or discontiguous high RAM `0x100004000..0x1fe004000`), and ARMv8.4/v8.5 `DIT`/`UAO`/`TCO`/`SSBS`/`SB`/`SSBB`/`PSSBB` instructions.
+- `UniXNU-firefly/patches/xnu/rk3588-slow-cores.patch` (`sched-slowcpus=240`) steers interactive threads onto the 4x Cortex-A76 big cores (`cpu 0..3`, `2.14–2.23 GHz`), and `UniXNU-firefly/patches/xnu/armcpu-smp-step-guard.patch` guards `ArmCpu::startThread` (`armcpu_smp_step[id] < 7`) to avoid overwriting secondary cores already brought online by `ml_processor_register`.
 - UEFI (`UniXNUFirefly/Entropy/`) seeds `/chosen/random-seed` from the RK3588 TRNGv1 and populates early PAuth handoff keys (`firefly-early-pauth=1`).
 
 ### Storage & Watchdog (`NativeEmmc`)
 - `UniXNU-firefly/package/Rk3588Emmc/` (`NativeEmmc.cpp`, `EmmcHost.h`) drives the DesignWare MSHC eMMC controller (`mmc@fe2e0000`) with 512 KiB zero-copy Scatter-Gather ADMA2 (`273 MiB/s` kernel DMA) and automatic `< 4 GiB` static DMA descriptor fallback (`0x30000000`) when system RAM resides at `0x100004000` (`4064 MiB`).
 - eMMC partition 7 (`mmcblk0p7`, LBA `21864448..122159039`) holds the 46 GB `SHNGROOT` image containing the sealed Sequoia OS APFS container and reconstructed `SystemOS` cryptex.
 - `UniXNU-firefly/scripts/inject-sequoia-root-adt.py` injects `/chosen/root-snapshot-name` and the 208-byte `xsys` credential under `/chosen/secure-boot-hashes/system-volume-auth-blob`.
-- **Watchdog safety net:** `UniXNUBootWdtDxe` arms RK3588 DesignWare WDT0 (`0xFEAF0000`, ~89.5 s timeout, cannot be disarmed). XNU feeds it via `wdt-kick=1800` (30 minutes) so a hung run always self-recovers.
+- **Watchdog safety net:** `UniXNUBootWdtDxe` arms RK3588 DesignWare WDT0 (`0xFEAF0000`, ~89.5 s timeout). XNU feeds it via `wdt-kick=1800` (30-minute grace window, then held indefinitely while `firefly_usb_adb_is_alive()` is true; clamping USB `2207:0006` to `bConfigurationValue=0` after grace trips a clean hardware reset in ~97 s).
 
 ### Display Pipeline (UEFI VOP2/HDMI0 + XNU `FireflyDisplay`)
 - **UEFI (`uefi-firefly`):**
@@ -34,9 +36,13 @@ BootROM -> eMMC idblock (SPL v1.13 / BL31 v1.44 / OP-TEE v1.15 / DDR v1.15)
   - `Rk3588VopDirect.cpp` programs 40-bit PA `rockchip,iommu-v2` page tables (`0xfdd97e00` / `0xfdd97f00`) for zero-copy `IOSurface` scanout on `VP2` `Esmart2` (`layer0`) and premultiplied BGRA hardware cursor compositing on `Esmart3` (`layer1`, `OVL_LAYER_SEL` layer 7 / mixer 6, distinct AXI1 `ARID` `0x1c04=0x0000b0a0` vs `0x1e04=0x0000d0c0`, `0x1e08=0x2`, `SMART_DLY_NUM=0x17171717`, `vp2int=0x0`).
   - `NativeLegacyDisplay.cpp` + `OriginalLegacyFramebufferABI.h` expose `max_layers = 2`, synchronize against Mali-G610 CSF fences, track swaps via `gFireflyValidated[256]`, and unlink out-of-order prepended cursor swaps (`TAILQ_INSERT_HEAD` on `self + 5744`) from any queue position before `retireSwapLocked()`.
 
-### GPU & Metal Stack (`Mali` + `build/sequoia-metal/`)
-- Kernel Mali-G610 CSF driver (`UniXNU-firefly/package/Mali/Mali.cpp`, 800 MHz `NPLL`, `mali=8 mali-pool=256 mali-postflush=1 mali-metal=1 mali-epri=50 mali-aflush=1 mali-ycbcr-filter=device`) with decoupled `gPoolLock`, `48 MiB` WC BO recycle cache, `kIOReturnNotReady` lossless ring-full backpressure (`128 KiB` 1,024-job rings), `64 KiB` R/W `GPU VA 0x0` null-buffer scratch guard, `gpuHardRecover()` live MCU self-healing, `24 MiB`/`8 MiB` per-process tiler heaps, and scoped `NativeSandboxGrantProcess` desktop allowlist.
-- Userspace `NativeMaliMetal.gpuaddon` bridges Metal to **Mesa PanVK** via **metal2vulkan** (`NativeBridgeMetalDevice`), verified active for `WindowServer`, `Installer Progress`, `loginwindow`, `SecurityAgent`, and `VTDecoderXPCService`.
+### GPU, Native Vulkan 1.4 & Metal-over-Vulkan Stack (`Mali` + `build/sequoia-metal/`)
+- **Kernel Mali-G610 CSF Driver (`UniXNU-firefly/package/Mali/Mali.cpp`):** Runs at `800 MHz` (`NPLL`, `mali=8 mali-pool=320 mali-postflush=1 mali-metal=1 mali-epri=50 mali-aflush=1 mali-ycbcr-filter=device`) with:
+  - Per-`Group` hardware `CSG_STATE_SUSPEND (2)` / `CSG_STATE_RESUME (3)` (`ifaceBo`/`suspendBo`/`protmBo` mapped at `0x04400000 + idx * 0x40000` in MCU `AS0`), distinct CSG slot priorities (`WindowServer` `8..15`, clients `0..7`), and full `suspended = false` reset across `gpuHardRecover()` `softReset()`.
+  - `320 MiB` (`160 x 2 MiB`) aligned physical buffer pool, decoupled `gPoolLock` + WC BO recycle cache, `>=2`-chunk hardware tiler heaps (`10` chunks / `20 MiB` for `WindowServer`, `4` chunks / `8 MiB` for active GPU/video apps, `2` chunks / `4 MiB` for light UI, preventing 1-chunk `CS_TILER_OOM`), `kIOReturnNotReady` lossless submit backpressure on `128 KiB` rings, `64 KiB` R/W `GPU VA 0x0` scratch guard, and `maliIsBlockedBgProcess` filtering non-UI background daemons/widgets from exhausting `AS1..AS7`.
+- **Userspace Vulkan 1.4 & Metal Bridge (`NativeMaliMetal.gpuaddon` + `patches/`):**
+  - Exposes native **Mesa PanVK** Vulkan `1.4.354` (`libvulkan.1.dylib` -> `libvulkan_panfrost.dylib`, verified via `/usr/local/bin/mali-vk-bench`) and bridges Metal via **metal2vulkan** (`NativeBridgeMetalDevice`).
+  - Supports zero-copy biplanar `'420v'` YCbCr `IOSurface` sampling (`VkSamplerYcbcrConversion` for both linear `MTLPixelFormatBGRA8Unorm` `500` and `MTLPixelFormatBGRA8Unorm_sRGB` `520` via `VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT` + `VkImageFormatListCreateInfo` without shadow copies or CPU conversion), 1-queue-per-client startup without synthetic probe storms (`1,078x` fewer boot submits), `64 MiB` 4K media `gHeldImports` caching (`bridge-macos-rk3588-4k-pool-sandbox.patch`), and `0 ms` `sandbox_check` preflight skipping in `NativeMaliMetalPlugin.mm`.
 
 ### Type-C USB 2.0 Device & Native ADB (`UniXNU-firefly/package/Rk3588UsbAdb/`)
 - **Kernel Driver (`Rk3588Dwc3Adb.cpp`):** Drives `usbdrd_dwc3_0` (`0xfc000000`) in USB 2.0 High-Speed Device mode (disables `GPIO1_PB1` 5V VBUS output, forces USB2-only via `USB_GRF + 0x01c = 0xffff0188`, sets Device B-Valid in `USB2PHY0_GRF`), exposes `VID 0x2207 / PID 0x0006` ADB interface (`0xFF/0x42/0x01`), and registers `/dev/firefly_adb` (`cdevsw_add` + `devfs_make_node`) with full `DCTL.CSFTRST` soft-reconnect on open.
@@ -46,4 +52,4 @@ BootROM -> eMMC idblock (SPL v1.13 / BL31 v1.44 / OP-TEE v1.15 / DDR v1.15)
 - **Kernel Driver (`Rk3588Gmac1.cpp`):** Drives RK3588S GMAC1 (`0xfe1c0000`, DWC EQoS 4.20a) with 32-slot TX/RX DMA rings (< 4 GiB contiguous DMA), polls Realtek RTL8211F-VD PHY (`0x001c:0xc878` @ addr 1), switches `PHP_GRF_CLK_CON1` (`0xfd5b0070`) for 10/100/1000M RGMII clocks, and attaches BSD `en0` via `ifnet_allocate_extended` + `bpf_attach`.
 
 ### USB Host & HID Input (`UniXNU-firefly/package/Rk3588Hid/`)
-- **Kernel Driver (`FireflyHid.cpp`):** Subclasses `IOHIDDevice` (`com.apple.iokit.IOHIDFamily`, 334-slot vtable, `sizeof=0xd0`) via late-init + `hid-vtable-divs.json` PAC patching, exposes a 3-in-1 HID descriptor (Boot Keyboard + Relative Mouse + Absolute Pointer), registers `/dev/firefly_hid` for ADB/userspace injection, and polls RK3588S OHCI0/1 (`0xfc840000` / `0xfc8c0000`, `< 4 GiB` DMA pool `0x30200000`/`0x30210000`) across both root ports and downstream USB 2.0 Hub ports (`DataToggleMismatch` `cc == 3` auto-recovery, 8-bit/12-bit mouse decoder, continuous `HIDIdleTime` reset).
+- **Kernel Driver (`FireflyHid.cpp`):** Subclasses `IOHIDDevice` (`com.apple.iokit.IOHIDFamily`, 334-slot vtable, `sizeof=0xd0`) via late-init + `hid-vtable-divs.json` PAC patching, exposes Keyboard + Relative Mouse HID reports, registers `/dev/firefly_hid` for ADB/userspace injection, and polls RK3588S OHCI0/1 (`0xfc840000` / `0xfc8c0000`, `< 4 GiB` DMA pool `0x30200000`/`0x30210000`) across both root ports and downstream USB 2.0 Hub ports (`DataToggleMismatch` `cc == 3` auto-recovery, 8-bit/12-bit mouse decoder, continuous `HIDIdleTime` reset).

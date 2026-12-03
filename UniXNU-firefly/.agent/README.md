@@ -5,22 +5,14 @@ Board integration repository for **Firefly ROC-RK3588S-PC V12** targeting **macO
 
 ## Important Context
 - `board.toml` retains the historical `ipados-17.7.11-21H461` profile for vendored driver builds (`Rk3588Emmc`, `Mali`).
-- The active macOS Sequoia 15.8.3 kernel build (`xnu-11417.140.69`, 16 KiB ARM64e + QARMA5 soft-PAuth) lives in `../build/sequoia-xnu/`, and the userspace Metal/PanVK stack lives in `../build/sequoia-metal/`.
+- The active macOS Sequoia 15.8.3 kernel build (`xnu-11417.140.69`, 16 KiB ARM64e + Palette/PRF Soft-PAuth) lives in `../build/sequoia-xnu/`, and the userspace Metal-over-Vulkan / PanVK stack lives in `../build/sequoia-metal/` (with patches archived under `package/Mali/patches/` and `patches/xnu/`).
 - `scripts/inject-sequoia-root-adt.py` verifies the 229-byte `xsys` IM4P against the sealed OS snapshot name and injects `/chosen/root-snapshot-name` plus the 208-byte credential into `/chosen/secure-boot-hashes/system-volume-auth-blob`.
-- `package/Rk3588Emmc/NativeEmmc.cpp` drives the eMMC `SHNGROOT` container (`mmcblk0p7`, LBA `21864448..122159039`) and feeds RK3588 WDT0 via `wdt-kick=1800`.
 
-## Current Hardware Status (2026-11-30)
-- Probe 141 (`../inventory/sequoia-probe-141-hdmi-vopreset-20261130.log`) boots macOS Sequoia 15.8.3 end-to-end on Firefly: sealed APFS ROSV root mount, `/sbin/launchd`, `WindowServer`, `loginwindow`, `SecurityAgent`, and `VTDecoderXPCService` all run cleanly on Mali-G610 (`NativeBridgeMetalDevice` / PanVK).
-- Paired with the updated `uefi-firefly` (`Vop2Dxe` soft-reset + HDMI0-only 1080p60), the board now renders the full macOS Sequoia login screen over HDMI0.
+## Current Hardware Status (2026-12-04, Probe 195)
+- **Full Unlocked UID 501 Aqua Desktop & Hardware Vulkan 1.4.354:** Boots autonomously via `/boot/extlinux/extlinux.conf` to macOS 15.8.3 ADB online in **`74.1 s`** (`0` `armcpu` SMP warnings, 4x Cortex-A76 at `2,139–2,154 MHz` + A55 active) and logs into the full Aqua desktop (`Finder`, `Dock`, `ControlCenter`, `Spotlight`, `NotificationCenter`, `WallpaperVideoExtension` `0.3%` steady CPU, `WindowServer` `0.0%–1.6%` steady CPU, `218 ms` `adb shell` ping).
+- **Mali-G610 800 MHz (`package/Mali/`):** Hardware CSF `CSG_STATE_SUSPEND` / `CSG_STATE_RESUME` (`csg-sr` `0` failures), `320 MiB` (`160 x 2 MiB`) aligned buffer pool, `>=2`-chunk tiler heaps (`0` `CS_TILER_OOM`), `0 ms` `sandbox_check` preflight, native PanVK Vulkan `1.4.354` (`224.9 us` compute, `2,617.1 FPS` 1080p dynamic rendering), and zero-copy `'420v'` linear (`94.6 FPS`) & `_sRGB` (`87.6 FPS`) video (`0` GPU stalls, `0` `fatal 0x49`, `0` MMU faults).
+- **VOP2 Dual-Plane Scanout & Peripherals:** 1920x1080@60Hz zero-copy `Esmart2` scanout + `Esmart3` hardware cursor (`package/Rk3588VopDirect/`, `package/Rk3588Display/`), `273 MiB/s` zero-copy ADMA2 eMMC + WDT hold (`package/Rk3588Emmc/`), Type-C USB 2.0 ADB (`package/Rk3588UsbAdb/`), `en0` Gigabit Ethernet (`package/Rk3588Gmac1/`), and OHCI0/1 + USB 2.0 Hub physical mouse/keyboard HID (`package/Rk3588Hid/`).
 
 ## Pending Integration
-- Unify the standalone `../build/sequoia-xnu/` macOS 15.8.3 profile into `board.toml` and update `porting.toml` schema status/evidence entries.
-- Validate USB HID / desktop login (`Finder`, `Dock`) and evaluate RK3588 VOP2 direct scanout (`Rk3588VopDirect`).
-
-## Type-C USB 2.0 ADB (2026-12-01, Probe 145)
-- `package/Rk3588UsbAdb/Rk3588Dwc3Adb.cpp` + `firefly-adbd.c` implement RK3588S DWC3 USB 2.0 HS Device mode (`0xfc000000`), `/dev/firefly_adb`, and native ARM64 `adbd`.
-- Verified on hardware (`../inventory/sequoia-probe-145-usb-adb-20261201.log`): `adb devices`, `adb shell` (`macOS 15.8.3 / Darwin 24.6.0`), and 256 KiB `adb push`/`pull` SHA-256 exact match.
-
-## GMAC1 Ethernet & HID Input (2026-12-01, Probes 147–149)
-- `package/Rk3588Gmac1/Rk3588Gmac1.cpp`: Native DWC EQoS 4.20a + RTL8211F-VD `en0` driver (`../inventory/sequoia-probe-147-gmac1-20261201.log`).
-- `package/Rk3588Hid/FireflyHid.cpp`: Native `IOHIDDevice` subclass + `/dev/firefly_hid` + OHCI0/1 USB Boot HID poller (`../inventory/sequoia-probe-149-hid-20261201.log`).
+- Unify the standalone `../build/sequoia-xnu/` + `../build/sequoia-metal/` macOS 15.8.3 build pipeline into `board.toml` and update `porting.toml` evidence entries.
+- Extend USB host support to EHCI/XHCI and bring up HDMI0 / ES8388 audio.

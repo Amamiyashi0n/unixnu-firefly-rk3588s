@@ -3,10 +3,10 @@
 ## 1. Safety Rules (Critical)
 
 1. **Never mount `mmcblk0p7` in Linux:** `mmcblk0p7` holds the sealed macOS `SHNGROOT` APFS container. Always boot Safe Linux with `/rk-kernel-no-userdata.dtb` and verify `mount | grep mmcblk0p7` is empty before touching `/boot`.
-2. **`/boot` space limit:** eMMC p3 (`/boot`, ext4) is 238 MiB and nearly full (~229 MiB used). Always overwrite `/boot/uefi-sequoia-fileset.img` or `/boot/sequoia-probe.img` **in-place** (open `r+b`, seek 0, write, truncate, `fsync`, `sync`), never `cp` a second copy onto `/boot`.
+2. **Non-sparse contiguous `/boot/sequoia-probe.img` install:** eMMC p3 (`/boot`, ext4) is 238 MiB. Always push the probe image to `/tmp/` in RAM first, remove the old `/boot/sequoia-probe.img`, `sync`, copy with `cp --sparse=never /tmp/probe.img /boot/sequoia-probe.img`, `sync`, remove `/tmp/probe.img`, and verify `sha256sum` (contiguous extents let U-Boot load `150 MiB` in **`520 ms`** at `276.9 MiB/s` instead of `35.8 s`).
 3. **Never modify `refs/edk2-rk3588`:** Place overrides in `uefi-firefly/` (which comes first on `PACKAGES_PATH`).
-4. **No secrets or host paths in Git:** Keep local paths, IPs, accounts, and passwords strictly in ignored `.env` files.
-5. **Serial pacing:** UART2 runs at `1500000 8N1`. When sending commands into the macOS `firefly-sequoia#` console, pace transmission (~8–15 ms/byte) to avoid RX FIFO drops.
+4. **No secrets or host paths in Git:** Keep local paths, IPs, accounts, and credentials strictly in ignored `.env` files; audit `git diff --cached` before every commit.
+5. **Serial & U-Boot catch:** UART2 runs at `1500000 8N1`. Even if UART RX is disconnected/silent on the host adapter, anchoring on USB `2207:0006` (`1-4`) disconnect (`T=0`), sending `Ctrl+C` (`0x03`) for `4.2–4.4 s`, and transmitting the Safe Linux U-Boot commands blindly brings Safe Linux ADB online in `9.0–9.9 s`. If macOS is past its 30-minute `wdt-kick=1800` grace window, clamping `2207:0006` `bConfigurationValue=0` (`adb kill-server` + `USBDEVFS_SETCONFIGURATION`) triggers a clean hardware WDT reset in `~97 s`.
 
 ## 2. Building `uefi-firefly` (Launcher Image)
 
@@ -24,7 +24,7 @@ Output: `uefi-firefly/out/launcher-sequoia-hdmi/uefi-launcher.img` (5,251,560 by
 
 ## 3. Booting Safe Linux & Flashing `/boot`
 
-1. Reboot from `firefly-sequoia#` with `sync; /sbin/reboot -q` (or catch U-Boot on reset with `Ctrl+C` only after seeing `DDR ` / `BL31:` / `U-Boot `).
+1. Trigger reboot from macOS (`adb shell "/sbin/reboot -n -q"` or `adb reboot`) and catch U-Boot (`=>`).
 2. At U-Boot `=>`, boot Safe Linux:
    ```text
    mmc dev 0
@@ -34,27 +34,23 @@ Output: `uefi-firefly/out/launcher-sequoia-hdmi/uefi-launcher.img` (5,251,560 by
    load mmc 0:3 0x0c000000 /initrd-5.10.198
    booti 0x02080000 0x0c000000:0x8c72ae 0x0a100000
    ```
-3. Once ADB is online, verify `mmcblk0p7` is unmounted, push the image to `/tmp/`, overwrite the target file in `/boot/` in-place, run `sync`, and verify `sha256sum`.
+3. Once Safe Linux ADB is online (`~9.5 s`), verify `mount | grep mmcblk0p7` is empty, `adb push` the `150 MiB` probe image to `/tmp/probe.img`, install with `rm -f /boot/sequoia-probe.img && sync && cp --sparse=never /tmp/probe.img /boot/sequoia-probe.img && sync && rm -f /tmp/probe.img`, verify `sha256sum`, and run `adb shell /sbin/reboot`.
 
-## 4. Booting macOS Sequoia Probe 141 from U-Boot
+## 4. Autonomous macOS Sequoia Boot & Desktop Verification (Probe 195)
 
-```text
-mmc dev 0
-mmc rescan
-load mmc 0:3 0x0a000000 /uefi-sequoia-fileset.img
-load mmc 0:3 0x0b000000 /roc-rk3588s-pc.dtb
-load mmc 0:3 0x10000000 /sequoia-probe.img
-booti 0x0a000000 0x10000000:0x9000000 0x0b000000
-```
+`/boot/extlinux/extlinux.conf` defaults to `macos` (`/uefi-sequoia-fileset.img` + `/roc-rk3588s-pc.dtb` + `/sequoia-probe.img`):
 
-Expected timeline to login screen:
-- ~10 s: UEFI HDMI0 1920x1080p60 init (`[Firefly-VOP2] DCLK_VOP2 mux 0 -> 1`, `DARWINBOOT: video base=0xE6EE0000`) -> DarwinBoot handoff.
-- ~3 min (`wdt-kick feed 36`): `INTERACTIVE SHELL READY (sh -i on /dev/console)`.
-- ~5 min (`feed 60`): `WindowServer` READY (mouse cursor visible).
-- ~8–11 min (`feed 105–192`): `loginwindow`, `SecurityAgent`, `VTDecoderXPCService` READY -> full Sequoia login wallpaper rendered (`scanout #120 sample=129599/129600`).
+- **T+21 s (kernel time):** 4x Cortex-A76 cores online at `2,139–2,154 MHz` (`hw.activecpu = 5`, `0` `armcpu` warnings) + `NativeEmmc` zero-copy ADMA2 ON.
+- **T+46 s:** `Mali` clocked at `800 MHz` (`NPLL`), `320 MiB` (`160 x 2 MiB`) aligned buffer pool initialized, VOP2 `Esmart2` + `Esmart3` hardware cursor ready.
+- **T+74 s (wall from reboot):** `firefly-adbd` online (`macOS 15.8.3 / Build 24H241`).
+- **T+83–96 s:** `WindowServer` `READY (~4.1 s)`, `FireflyVop: flip #1`, `loginwindow` & `SecurityAgent` `READY`.
+- **Desktop Unlock & GPU Benchmark:**
+  - Unlock `UID 501` via `/dev/firefly_hid` USB HID keystrokes (`Finder`, `Dock`, `ControlCenter`, `Spotlight`, `NotificationCenter`, `WallpaperVideoExtension`, `VTDecoderXPCService`).
+  - Run `/usr/local/bin/mali-vk-bench` (`ALL_MALI_VULKAN_ACCELERATION_CHECKS_PASSED`: Vulkan 1.4.354 compute, 1080p dynamic rendering, and linear + `_sRGB` `'420v'` zero-copy video).
 
-## 5. Built-in Kernel Diagnostics (Probe 141)
+## 5. Built-in Diagnostics
 
-From `firefly-sequoia#`:
-- `sysctl -b debug.firefly_fb > /tmp/fb.raw` — dump raw 1920x1080 BGRA GOP framebuffer (16-byte `FFB1` header + pixels).
-- `sysctl debug.firefly_stacks` — dump thread states and PC/LR for `WindowServer`, `loginwindow`, `Installer`, and `Language`.
+- `/usr/local/bin/mali-vk-bench` — end-to-end native PanVK Vulkan 1.4.354 compute + 1080p graphics + Metal-over-Vulkan `'420v'` zero-copy video verification suite.
+- `/sbin/dmesg` — inspect `mali:` CSF slot/pool/mapping telemetry (`csg-sr`, `wc-recycle`, `vk(...)`, `vk-ycbcr(...)`) and `FireflyVop:` flip counters.
+- `sysctl -b debug.firefly_fb > /tmp/fb.raw` — dump raw 1920x1080 BGRA GOP framebuffer.
+- `sysctl debug.firefly_stacks` — dump kernel/user thread states for display/login troubleshooting.

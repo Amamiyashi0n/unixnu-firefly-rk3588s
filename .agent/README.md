@@ -1,33 +1,33 @@
 # RK3588 Firefly macOS Sequoia Port — Agent Handover Index
 
-This `.agent/` directory documents the current architecture, workflows, verified milestones, and open tasks for porting **macOS Sequoia 15.8.3 (24H241)** onto the **Firefly ROC-RK3588S-PC V12** (RK3588S, 8 GiB LPDDR4x, 64 GiB eMMC, no SPI NOR).
+This `.agent/` directory documents the current architecture, workflows, verified milestones, and open tasks for porting **macOS Sequoia 15.8.3 (24H241)** onto the **Firefly ROC-RK3588S-PC V12** (RK3588S, 8 GiB LPDDR4x with `4064 MiB` high RAM bank, 64 GiB eMMC, no SPI NOR).
 
 ## Document Map
 
 | File | Scope |
 | --- | --- |
-| `.agent/README.md` | High-level workspace map and current status |
-| `.agent/architecture.md` | Boot chain, UEFI/VOP2 display bring-up, soft-PAuth, XNU fileset, storage, and Metal/PanVK stack |
-| `.agent/workflows.md` | Build commands, safe Linux flashing (protecting `mmcblk0p7`), U-Boot handoff, and diagnostics |
-| `.agent/progress-and-todos.md` | Verified milestones through 2026-12-03 (Probe 186) and prioritized next steps |
+| `.agent/README.md` | High-level workspace map and current hardware-verified milestone |
+| `.agent/architecture.md` | Boot chain, UEFI/VOP2 display bring-up, Soft-PAuth, XNU fileset, storage, and Mali-G610 Vulkan 1.4 / Metal stack |
+| `.agent/workflows.md` | Build commands, non-sparse Safe Linux flashing (protecting `mmcblk0p7`), UART2/WDT recovery, and desktop diagnostics |
+| `.agent/progress-and-todos.md` | Verified milestones through 2026-12-04 (Probe 195) and prioritized next steps |
 | `uefi-firefly/.agent/README.md` | UEFI platform repo rules, DarwinBoot patches, and HDMI0/VOP2 fix details |
-| `UniXNU-firefly/.agent/README.md` | Board repo boundaries, Sequoia ADT/eMMC integration, and dual-track profile notes |
+| `UniXNU-firefly/.agent/README.md` | Board repo boundaries, Sequoia ADT/eMMC integration, and kernel driver status |
 
 ## Workspace Layout
 
 | Path | Role | VCS |
 | --- | --- | --- |
-| `uefi-firefly/` | Firefly edk2-rk3588 platform, ARM64 Image launcher, DarwinBoot patches, and local `Vop2Dxe` override | Git (`master`) |
-| `UniXNU-firefly/` | Firefly board definitions, `firefly.dts`, Sequoia kext packages (`Rk3588Display`, `Rk3588VopDirect`, `Rk3588Hid`, `Rk3588Emmc`, `Rk3588UsbAdb`, `Rk3588Gmac1`, `Mali`), and `inject-sequoia-root-adt.py` | Git (`main`) |
-| `build/sequoia-xnu/` | Independent `xnu-11417.140.69` 16 KiB ARM64e build tree, fileset prelink, and probe packager (`sequoia-probe-141.img`) | Untracked build workspace |
-| `build/sequoia-metal/` | Userspace Metal-on-Mali stack: Mesa PanVK + `metal2vulkan` + `NativeMaliMetal.gpuaddon` | Untracked build workspace |
-| `tools/` | UART2 (1.5 Mbps) staging/boot scripts and QARMA5 software PAuth decoder/rewriter (`tools/pauth/`) | Untracked host tooling |
+| `uefi-firefly/` | Firefly edk2-rk3588 platform, ARM64 Image launcher, DarwinBoot patches, and local `Vop2Dxe` override | Git |
+| `UniXNU-firefly/` | Firefly board definitions, `firefly.dts`, Sequoia kext packages (`Rk3588Display`, `Rk3588VopDirect`, `Rk3588Hid`, `Rk3588Emmc`, `Rk3588UsbAdb`, `Rk3588Gmac1`, `Mali`), and `inject-sequoia-root-adt.py` | Git |
+| `build/sequoia-xnu/` | Independent `xnu-11417.140.69` 16 KiB ARM64e build tree, fileset prelink, and probe packager (`sequoia-probe-195.img`) | Untracked build workspace |
+| `build/sequoia-metal/` | Userspace Metal-over-Vulkan stack: Mesa PanVK (`1.4.354`) + `metal2vulkan` + `NativeMaliMetal.gpuaddon` | Untracked build workspace |
+| `tools/` | UART2 (1.5 Mbps) staging/boot scripts and QARMA5/PRF software PAuth implementation (`tools/pauth/`) | Tracked (`tools/`) |
 | `inputs/` | Manifest-verified Apple Sequoia 15.8.3 (24H241) and 15.6.1 reference inputs (never commit) | Untracked |
-| `refs/` | Read-only upstream/reference checkouts (`edk2-rk3588`, `xnu-macos15`, `UniXNU*`, `Mali*`) | Nested Git checkouts |
-| `inventory/` | Hardware inventory (`board-inventory.md`), live DTB/DTS, and serial capture logs | Untracked logs |
+| `refs/` | Read-only upstream/reference checkouts (`edk2-rk3588`, `xnu-macos15`, `UniXNU*`, `Mali*`) | Untracked nested checkouts |
+| `inventory/` | Hardware inventory (`board-inventory.md`), live DTB/DTS, and verified probe telemetry logs | Untracked logs |
 
-## Current Milestone (2026-12-03, Probe 186)
+## Current Milestone (2026-12-04, Probe 195)
 
-- **Fast Soft-PAuth & Cortex-A76 Scheduling (`tools/pauth/` + `rk3588-slow-cores.patch`):** 2,048-opcode `UDF #0xe800..0xefff` palette, 9-instruction keyed PRF (`FIREFLY_XNU_SOFT_FAST`), 64B EL1 assembly fast paths (94.7% of kernel PAC sites), `_pmap_valid_address` + `_phystokv` kernel linear-map EL0 vector (immune to `PTE.AF=0` page-aging faults on `SP1`), and `sched-slowcpus=240` big.LITTLE scheduling cut cold boot to `WindowServer READY` from `346.2 s` to `77.7–81.1 s` (`4.4x` faster) and login-screen `WindowServer` CPU from `97.1%` to `0.7%` (`138.7x` lower).
-- **Full Aqua Desktop Mali-G610 800 MHz Stack (`Mali.cpp` + `NativeMaliMetalPlugin.mm`):** `800 MHz` `NPLL`, decoupled `gPoolLock` + `48 MiB` WC BO recycle pool, `mali-pool=256` (`99/128` steady-state granules on desktop), `kIOReturnNotReady` lossless ring-full backpressure (`1,024`-job `128 KiB` rings), `64 KiB` R/W `GPU VA 0x0` null-buffer guard, `gpuHardRecover()` live MCU soft-reset recovery, `24 MiB`/`8 MiB` tiler heaps, scoped `NativeSandboxGrantProcess` desktop allowlist (preventing widget 64 MiB DYLD shared-cache unnesting), ARC-safe `[kept addObject:self]` ordering, and `-no_corpses corpse_for_fatal_memkill=0 disable_exc_resource=1`.
-- **Verification Logs:** `inventory/sequoia-probe-175-hw-cursor-tailq-smooth-20261202.log`, `inventory/sequoia-probe-180-aqua-desktop-zero-fault-20261202.log`, `inventory/sequoia-probe-186-aqua-desktop-smooth-20261202.log`.
+- **EL0 `LDRAA`/`LDRAB` + `DIT` Soft-PAuth Fast Path, Cortex-A76 Scheduling & Clean SMP Bring-up (`tools/pauth/xnu-soft-vectors.S`, `armcpu-smp-step-guard.patch`):** 2,048-opcode `UDF #0xe800..0xefff` palette, 9-instruction keyed PRF (`FIREFLY_XNU_SOFT_FAST`), 64B EL1 assembly fast paths (94.7% of kernel PAC sites), and `ptov_table`-safe EL0 `AT S1E0R` + `_pmap_valid_address` / `_phystokv` assembly fast paths for `retaa`/`retab`, `braa`/`blraa`, `pacia`/`autda`/`xpaci`, `ldraa`/`ldrab` (`112 B` caller-saved sub-frame safe across RK3588S's `0xf0000000..0xffffffff` MMIO hole), and ARMv8.4 `DIT`/`UAO`/`TCO`/`SSBS`/`SB`. Boots autonomously to macOS 15.8.3 ADB online in **`74.1 s`** (`0` `armcpu: smp bring-up failed` warnings, 4x Cortex-A76 at `2,139–2,154 MHz` + A55 active), eliminates `WallpaperVideoExtension`'s `>60 s` XPC timeout livelock (`0.3%` steady CPU), and delivers **`218 ms`** interactive shell latency on the unlocked Aqua desktop.
+- **Full Mali-G610 800 MHz Hardware Vulkan 1.4.354 (`PanVK`) & Zero-Copy `'420v'` Video (`Mali.cpp`, `NativeMaliMetalPlugin.mm`, `metal2vulkan`):** Per-`Group` CSF hardware `CSG_STATE_SUSPEND (2)` / `CSG_STATE_RESUME (3)` (`0x04400000 + idx * 0x40000` in MCU `AS0`, `csg-sr` `0` failures, `suspended = false` reset across `gpuHardRecover` `softReset()`), distinct CSG slot priorities (`WindowServer` `8..15`, clients `0..7`), `mali-pool=320` (`160 x 2 MiB`), `>=2`-chunk tiler heaps (`20 MiB` `WindowServer`, `8 MiB` active GPU/video, `4 MiB` light UI, `0` `CS_TILER_OOM`), `0 ms` `sandbox_check` preflight skip for tightly-sandboxed background helpers (`0` `Sandbox: ... m2v` denials vs `4,572 ms` stall), `64 MiB` 4K `CVPixelBufferPool` media import cache, and 1-queue-per-client PanVK init (`1,078x` fewer boot submits).
+- **Live Unlocked UID 501 Aqua Desktop Concurrent Benchmark (`mali-vk-bench`, `BENCH_EXIT=0`):** Vulkan 1.4.354 compute `224.9 us` (`wrong=0`), 1080p dynamic rendering **`2,617.1 FPS`** (`0.38 ms/frame`), 1080p `'420v'` zero-copy linear (`fmt=500`) **`94.6 FPS`** & `_sRGB` (`fmt=520`) **`87.6 FPS`** (`YC planes 2 conv 0, img 0M`), `WindowServer` `0.0%–1.6%` steady CPU (`83.8–99.7 MiB` RSS), `Finder`/`Dock`/`ControlCenter`/`Spotlight`/`VTDecoderXPCService` `0.0%` steady CPU, and **`0` GPU stalls, `0` recoveries, `0` `fatal 0x49`, `0` MMU faults**.

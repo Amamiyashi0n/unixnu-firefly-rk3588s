@@ -1,4 +1,4 @@
-# Progress & Next Steps (as of 2026-12-01)
+# Progress & Next Steps (as of 2026-12-04, Probe 195)
 
 ## Verified Milestones
 
@@ -104,13 +104,23 @@
     - Right-sized `mali-pool=256` (`256 MiB`, `99/128` steady-state granules on desktop), `kRecycleMaxBytes = 48 MiB`, and per-process tiler heaps (`24 MiB` / `12` chunks for `WindowServer`, `8 MiB` / `4` chunks for apps); scoped `NativeSandboxGrantProcess` to the Aqua desktop shell + apps (eliminating `64 MiB`/widget DYLD shared-cache unnesting); retained `self` in `kept` prior to returning `nil` in `NativeMaliMetalDevice` (preventing ARC `-[IOGPUMetalDevice dealloc]` `SIGSEGV`); enabled `RTLD_LAZY` and shared `m2v-shared` + `panvk` disk caches; and added `-no_corpses corpse_for_fatal_memkill=0 disable_exc_resource=1`.
   - **Hardware-verified on Probe 186 (`inventory/sequoia-probe-186-aqua-desktop-smooth-20261202.log`, SHA-256 `87ea2e0afa13d85bf0d9e5ff6ce7689149f9bcb1f079058bf7ed5896cc9f9404`):** Logged into UID 501 (`unixnu`) Aqua desktop (`Finder`, `Dock`, `ControlCenter`, `Spotlight`, `WindowServer` `< 2.1%` steady-state CPU), sustaining **`286,950+` submits (`3.76 us`/submit, max `5 ms`), `MALI_VM_BIND` max `19 ms`, `720+` 1080p60 desktop flips, and `0` MMU faults, `0` stalls, `0` `WindowServer` exits, and `0` kernel panics**.
 
+
+- **Mali-G610 CSF Hardware Suspend/Resume, Native Vulkan 1.4.354 & Zero-Copy `'420v'` Video (2026-12-03, Probes 187–192):**
+  - **CSF Hardware `CSG_STATE_SUSPEND (2)` / `CSG_STATE_RESUME (3)` & `>=2`-Chunk Tiler Heaps (`UniXNU-firefly/package/Mali/Mali.cpp`):** Implemented per-`Group` `ifaceBo`/`suspendBo`/`protmBo` in MCU `AS0` (`0x04400000 + idx * 0x40000`) and distinct CSG slot priorities (`WindowServer` `8..15`, clients `0..7`), preserving all 92 CSF stream registers across 8-slot context rotations; enforced `initialChunks >= 2` (`10` chunks for `WindowServer`, `4` for active GPU/video apps, `2` for light UI) so VT/FRAG `HEAP_OPERATION` recycles tiler chunks cleanly (`0` `CS_TILER_OOM` `0x04000011`).
+  - **Native PanVK Vulkan 1.4.354 & Zero-Copy Linear + `_sRGB` `'420v'` Video (`metal2vulkan-rk3588-panvk-zerocopy.patch`, `mali_vk_bench.mm`):** Wired `/usr/local/lib/libvulkan.1.dylib` -> `libvulkan_panfrost.dylib` + `/usr/local/bin/mali-vk-bench`; enabled zero-copy biplanar `'420v'` `IOSurface` `VkSamplerYcbcrConversion` across both `MTLPixelFormatBGRA8Unorm` (`500`) and `MTLPixelFormatBGRA8Unorm_sRGB` (`520`, via `VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT` + `VkImageFormatListCreateInfo`, eliminating `426.56 ms/frame` shadow conversion and `1,076 MB` `VTDecoderXPCService` leak); and switched `NativeMetalObjects` to 1-queue-per-client without synthetic probe storms (cutting boot `MALI_GROUP_SUBMIT` calls **`1,078x`** from `406,702` to `377`).
+
+- **EL0 `LDRAA`/`LDRAB` + `DIT` Soft-PAuth Fast Path, Zero-Stall Sandbox Preflight & Whole-Desktop Responsiveness (2026-12-04, Probes 193–195):**
+  - **EL0 `LDRAA`/`LDRAB` & ARMv8.4 `DIT` Assembly Fast Paths (`tools/pauth/xnu-soft-vectors.S`):** Live sampling (`sample`, `ps -M`) on the unlocked desktop revealed `WallpaperVideoExtension` spending `71.83 s` `UTIME` per `JSONEncoder` XPC reply (`> 60 s` XPC timeout -> infinite retry livelock at `100%–170%` CPU) because `LDRAA`/`LDRAB` (`0xf8200400`, used on every `arm64e` Objective-C ISA/vtable/Swift String bridge lookup) and ARMv8.4 `DIT`/`UAO`/`TCO`/`SSBS`/`SB` fell back to `fleh_synchronous` -> `sleh.c` `COPYIN`. Added zero-full-frame EL1 assembly fast paths using a `112 B` caller-saved sub-frame + `AT S1E0R` + `_pmap_valid_address` / `_phystokv` (multi-bank `ptov_table`-safe across RK3588S's `0xf0000000..0xffffffff` MMIO hole), cutting `WallpaperVideoExtension` below the `60 s` XPC timeout (`0.3%` steady CPU) and bringing interactive `adb shell` ping latency down to **`218 ms`**.
+  - **Zero-Stall Sandbox Preflight & CSF Recovery Hardening (`NativeMaliMetalPlugin.mm`, `Mali.cpp`, `bridge-macos-rk3588-4k-pool-sandbox.patch`, `armcpu-smp-step-guard.patch`):** Added `sandbox_check` preflight across all 7 candidate cache directories in `NativeMaliMetalPlugin.mm` with `< 1 ms` `nil` return for tightly-sandboxed helpers lacking writable cache (`0` `Sandbox: ... m2v` denials vs `4,572 ms` stall on `iconservicesagent`); expanded `maliIsBlockedBgProcess` so non-UI widgets/daemons do not contend for `AS1..AS7`; cleared `gGroup[i].suspended = false` across `gpuHardRecover()` `softReset()` (preventing stale `CSG_STATE_RESUME` `0x20000013` faults); right-sized 4K media `gHeldImports` (`8` buffers / `64 MiB`, cutting `VTDecoderXPCService` `sel 12` warm-up from `148 ms` to `45–54 ms`); raised `mali-pool=320` (`320 MiB`); and guarded `ArmCpu::startThread` (`step < 7`, `0` spurious SMP warnings).
+  - **Hardware-verified on Probe 195 (SHA-256 `1c18b91fa8527f4aeb4d36174c7b9969c17c05731030e0dccc56c68e185ac8c9`):** Autonomous cold boot in **`74.1 s`**, unlocked UID 501 Aqua desktop (`WindowServer` `0.0%–1.6%` CPU / `83.8–99.7 MiB` RSS, `Finder`/`Dock`/`ControlCenter`/`Spotlight`/`VTDecoderXPCService` `0.0%` CPU), and concurrent `/usr/local/bin/mali-vk-bench` **`ALL_MALI_VULKAN_ACCELERATION_CHECKS_PASSED`** (`224.9 us` compute, **`2,617.1 FPS`** 1080p dynamic rendering, **`94.6 FPS`** linear & **`87.6 FPS`** `_sRGB` 1080p `'420v'` zero-copy video with `YC planes 2 conv 0`, **`0` stalls, `0` recoveries, `0` `fatal 0x49`, `0` MMU faults**).
+
 ## Prioritized Next Steps
 
-1. **Desktop App Workload & Wallpaper Policy Polish**
-   - Persist static wallpaper defaults for new user accounts so `WallpaperVideoExtension` does not software-decode aerial H.265 video in the background on 4 GiB RAM, and benchmark native Cocoa/Metal apps (`Terminal`, `System Settings`, `Chess`, `Safari`).
-2. **USB 2.0 High-Speed (EHCI) & XHCI Host Expansion**
-   - Extend USB host support beyond OHCI Full/Low-Speed HID to EHCI/DWC3 Host for High-Speed USB storage, audio DACs, and hubs.
-3. **Audio & Wireless Bring-up**
-   - Port HDMI0 I2S/audio output or onboard codec and evaluate PCIe/SDIO/USB Wi-Fi + Bluetooth adapters on Sequoia.
-4. **Persist Default Boot & Watchdog Service**
-   - Optionally switch `/boot/extlinux/extlinux.conf` default entry to `uefi-sequoia-fileset.img` + `sequoia-probe.img` while keeping Safe Linux (`/rk-kernel-no-userdata.dtb`) as fallback, and move steady-state watchdog feeding to a lightweight userspace daemon.
+1. **Interactive Cocoa / Metal / Vulkan Application Benchmarking**
+   - Benchmark interactive macOS apps (`Terminal`, `System Settings`, `Safari`, `QuickTime Player`, third-party Vulkan/Metal workloads) on the unlocked UID 501 Aqua desktop and tune background Spotlight/Shortcuts daemon policies (`BackgroundShortcutRunner`) on `4064 MiB` RAM.
+2. **USB 2.0 High-Speed (EHCI) & XHCI / USB 3.0 Host Expansion**
+   - Extend USB host support beyond OHCI0/1 Full/Low-Speed HID + USB 2.0 Hub to EHCI/XHCI for High-Speed/SuperSpeed USB storage, audio DACs, and cameras.
+3. **Audio & Wireless Peripherals**
+   - Bring up HDMI0 I2S audio / onboard ES8388 codec (`Evb10Audio`) and evaluate PCIe/SDIO/USB Wi-Fi + Bluetooth on macOS Sequoia.
+4. **Unified Build Profile Consolidation**
+   - Fold the standalone `build/sequoia-xnu/` + `build/sequoia-metal/` macOS 15.8.3 build scripts into `UniXNU-firefly` declarative build targets (`board.toml` / `porting.toml`).
