@@ -11,7 +11,7 @@
  		uint8_t *data = kalloc_data(size ? size : 1, Z_WAITOK);
  		int error = data ? firefly_gpu_inflate(addon + at, packed, data, size) : ENOMEM;
  		if (!error) {
-@@ -9101,3 +9102,27 @@
+@@ -9101,3 +9102,51 @@
  }
  SYSCTL_PROC(_debug, OID_AUTO, firefly_stacks, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
      0, 0, sysctl_firefly_stacks, "A", "Firefly GUI process thread states & PC/LR dump");
@@ -39,3 +39,27 @@
 +}
 +SYSCTL_PROC(_debug, OID_AUTO, firefly_dvfs, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
 +    0, 0, sysctl_firefly_dvfs, "A", "Firefly RK3588S 3-cluster CPU & DSU DVFS telemetry");
++
++extern size_t firefly_trng_format(char *buf, size_t cap);
++static int
++sysctl_firefly_trng SYSCTL_HANDLER_ARGS
++{
++    #pragma unused(oidp, arg1, arg2)
++    char tbuf[512] = {};
++    size_t len = firefly_trng_format(tbuf, sizeof(tbuf));
++    return SYSCTL_OUT(req, tbuf, len + 1);
++}
++SYSCTL_PROC(_debug, OID_AUTO, firefly_trng, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
++    0, 0, sysctl_firefly_trng, "A", "Firefly RK3588S TRNGv1 FIPS 140-2 & Always-On PM telemetry");
++
++extern size_t firefly_usb_format(char *buf, size_t cap);
++static int
++sysctl_firefly_usb SYSCTL_HANDLER_ARGS
++{
++    #pragma unused(oidp, arg1, arg2)
++    char ubuf[512] = {};
++    size_t len = firefly_usb_format(ubuf, sizeof(ubuf));
++    return SYSCTL_OUT(req, ubuf, len + 1);
++}
++SYSCTL_PROC(_debug, OID_AUTO, firefly_usb, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
++    0, 0, sysctl_firefly_usb, "A", "Firefly RK3588S USB 3.0 xHCI & EHCI0 Host telemetry");

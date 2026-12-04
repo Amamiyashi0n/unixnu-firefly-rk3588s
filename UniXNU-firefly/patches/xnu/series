@@ -12,4 +12,5 @@ evb10-userland-mounts.patch
 evb10-vc-mirror.patch
 rk3588-slow-cores.patch
 rk3588-cpu-idle.patch
+rk3588-psci-restart.patch
 sequoia-audio-hal-sensors-sysctl.patch

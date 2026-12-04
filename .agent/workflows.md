@@ -36,7 +36,9 @@ Output: `uefi-firefly/out/launcher-sequoia-hdmi/uefi-launcher.img` (5,251,560 by
    ```
 3. Once Safe Linux ADB is online (`~9.5 s`), verify `mount | grep mmcblk0p7` is empty, `adb push` the `150 MiB` probe image to `/tmp/probe.img`, install with `rm -f /boot/sequoia-probe.img && sync && cp --sparse=never /tmp/probe.img /boot/sequoia-probe.img && sync && rm -f /tmp/probe.img`, verify `sha256sum`, and run `adb shell /sbin/reboot`.
 
-## 4. Autonomous macOS Sequoia Boot & Desktop Verification (Probe 197)
+## 4. Autonomous macOS Sequoia Boot, Instant PSCI Reboot & Desktop Verification (Probe 199)
+
+- **Instant PSCI Hardware Reboot (`< 0.35 s`):** From macOS (`adb shell` or UART2), run `/sbin/reboot -n -q` to invoke `IOPlatformExpert::haltRestart` -> ARM PSCI `SYSTEM_RESET` (`0x84000009`) immediately into U-Boot without waiting 95 s for the PMU watchdog.
 
 `/boot/extlinux/extlinux.conf` defaults to `macos` (`/uefi-sequoia-fileset.img` + `/roc-rk3588s-pc.dtb` + `/sequoia-probe.img`):
 
@@ -50,6 +52,8 @@ Output: `uefi-firefly/out/launcher-sequoia-hdmi/uefi-launcher.img` (5,251,560 by
 
 ## 5. Built-in Diagnostics
 
+- `sysctl debug.firefly_trng` & `dd if=/dev/hwrandom bs=256 count=16` — live hardware TRNGv1 (`0xfe378000`) FIPS 140-2 self-test & entropy stream diagnostics, plus `/usr/bin/pmset -g assertions` to verify `Firefly RK3588S Always-On` (`0x43=CPU,DSPLY`).
+- `sysctl debug.firefly_usb` & `/dev/usb_disk0` — live USB 3.0 `xHCI 1.10` (`0xfcd00000`, `noop_dma_ok=2`), Companion-Safe `EHCI0`, and `BOT` SCSI Mass Storage telemetry.
 - `/usr/local/bin/firefly-audio-bench` — standalone end-to-end CoreAudio HAL + I2S0 48 kHz benchmark.
 - `sysctl debug.firefly_dvfs` — live 3-cluster CPU (`cpub01`, `cpub23`, `cpul`) & `DSU` frequencies/voltages, throttle steps, and modeled dynamic power savings.
 - `sysctl debug.firefly_sensors` — 7-channel TSADC temperatures, PWM11 fan duty & HYM8563 UTC RTC.
