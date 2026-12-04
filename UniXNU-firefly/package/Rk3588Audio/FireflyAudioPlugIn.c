@@ -28,10 +28,12 @@
 
 // The main element (0): kAudioObjectPropertyElementMain in newer SDKs, ...ElementMaster in the macOS 11.3 headers the build fetches.
 #define kMainElement ((AudioObjectPropertyElement)0)
-enum {kPlugIn = kAudioObjectPlugInObject, kDevice = 2, kOutStream = 3, kInStream = 4, kVolume = 5};
+enum {kPlugIn = kAudioObjectPlugInObject, kOutDevice = 2, kOutStream = 3, kInStream = 4, kVolume = 5, kInDevice = 6};
 #define kPlugInBundleID "org.firefly.Rk3588Audio"
-#define kDeviceUID "FireflyRK3588SAudio_UID"
-#define kModelUID "FireflyRK3588SAudio_Model"
+#define kOutDeviceUID "FireflyRK3588SAudio_UID"
+#define kInDeviceUID "FireflyRK3588SMic_UID"
+#define kOutModelUID "FireflyRK3588SAudio_OutModel"
+#define kInModelUID "FireflyRK3588SAudio_InModel"
 static const Float64 kRate = EVB10_AUDIO_RATE;
 // The time stamp period. It must exceed the safety offset plus an IO cycle, or the audio server never runs IO (i543: 8192, no writes).
 static const UInt32 kZeroPeriod = EVB10_AUDIO_RING_FRAMES;
@@ -39,7 +41,7 @@ static const UInt32 kZeroPeriod = EVB10_AUDIO_RING_FRAMES;
 // stamp, up to a period old, for the start, and wrote that much late (least write-ahead -734 frames with a 16384 period, i539; about
 // -9700 with 65536, i540 to i542). Sample times stay those of the shared timeline. Playback is smooth this way (i544); i545 went back to
 // the grid with a 32768 period and SimpleIIR, and both directions stuttered.
-static uint64_t gZeroOrigin, gZeroSeed;
+static uint64_t gOutZeroOrigin, gOutZeroSeed, gInZeroOrigin, gInZeroSeed;
 
 static AudioServerPlugInHostRef gHost;
 static pthread_mutex_t gLock = PTHREAD_MUTEX_INITIALIZER;
@@ -47,7 +49,7 @@ static atomic_uint gRefs = 1;
 static io_connect_t gConnect;
 static Evb10AudioControl *gControl;
 static int16_t *gOut, *gIn;
-static UInt32 gIoUsers;
+static UInt32 gOutIoUsers, gInIoUsers;
 static Float32 gVolume = 1.0f;   // the volume control's scalar (slider position)
 static Float64 gHostTicksPerFrame;
 static void noteHostClock(void);
@@ -151,7 +153,7 @@ static OSStatus IsPropertySettable(AudioServerPlugInDriverRef d, AudioObjectID o
     *out = (o == kVolume && (a->mSelector == kAudioLevelControlPropertyScalarValue || a->mSelector == kAudioLevelControlPropertyDecibelValue)) ||
            ((o == kOutStream || o == kInStream) && (a->mSelector == kAudioStreamPropertyVirtualFormat || a->mSelector == kAudioStreamPropertyPhysicalFormat ||
                                                      a->mSelector == kAudioStreamPropertyIsActive)) ||
-           (o == kDevice && a->mSelector == kAudioDevicePropertyNominalSampleRate);
+           ((o == kOutDevice || o == kInDevice) && a->mSelector == kAudioDevicePropertyNominalSampleRate);
     return HasProperty(d, o, pid, a) ? 0 : kAudioHardwareUnknownPropertyError;
 }
 
@@ -183,7 +185,7 @@ static OSStatus setProperty(AudioObjectID o, const AudioObjectPropertyAddress *a
         const AudioStreamBasicDescription *f = data;
         return size >= sizeof *f && f->mSampleRate == kRate && f->mChannelsPerFrame == (o == kOutStream ? 2u : 1u) ? 0 : kAudioDeviceUnsupportedFormatError;
     }
-    if (o == kDevice && a->mSelector == kAudioDevicePropertyNominalSampleRate)
+    if ((o == kOutDevice || o == kInDevice) && a->mSelector == kAudioDevicePropertyNominalSampleRate)
         return size >= sizeof(Float64) && *(const Float64 *)data == kRate ? 0 : kAudioDeviceUnsupportedFormatError;
     // The audio server turns streams it does not use off and on (i530); both streams stay running, so this only acknowledges it.
     if ((o == kOutStream || o == kInStream) && a->mSelector == kAudioStreamPropertyIsActive) return size >= sizeof(UInt32) ? 0 : kAudioHardwareBadPropertySizeError;
@@ -214,11 +216,11 @@ static OSStatus GetPropertyDataSize(AudioServerPlugInDriverRef d, AudioObjectID 
 
 static UInt32 objects(AudioObjectID o, AudioObjectPropertyScope scope, AudioObjectID *list) {
     UInt32 n = 0;
-    if (o == kPlugIn) list[n++] = kDevice;
-    else if (o == kDevice) {
-        if (scope != kAudioObjectPropertyScopeInput) list[n++] = kOutStream;
+    if (o == kPlugIn) { list[n++] = kOutDevice; list[n++] = kInDevice; }
+    else if (o == kOutDevice) {
+        if (scope != kAudioObjectPropertyScopeInput) { list[n++] = kOutStream; list[n++] = kVolume; }
+    } else if (o == kInDevice) {
         if (scope != kAudioObjectPropertyScopeOutput) list[n++] = kInStream;
-        if (scope != kAudioObjectPropertyScopeInput) list[n++] = kVolume;
     }
     return n;
 }
@@ -228,7 +230,7 @@ static OSStatus propertyData(AudioObjectID o, const AudioObjectPropertyAddress *
     const AudioObjectPropertySelector s = a->mSelector;
     // Lists every object answers, empty here: custom properties ('cust'), and on the plug-in its boxes and clock devices. The audio
     // server's device manager reads them for each new device and drops a device whose answer is an unknown-property error (i525).
-    if (o <= kVolume && (s == kAudioObjectPropertyCustomPropertyInfoList || ((s == kAudioPlugInPropertyBoxList ||
+    if (o <= kInDevice && (s == kAudioObjectPropertyCustomPropertyInfoList || ((s == kAudioPlugInPropertyBoxList ||
         s == kAudioPlugInPropertyClockDeviceList) && o == kPlugIn) || ((s == 'taps') && (o == kOutStream || o == kInStream)))) {
         *outDataSize = 0;
         return 0;
@@ -242,27 +244,35 @@ static OSStatus propertyData(AudioObjectID o, const AudioObjectPropertyAddress *
         case kAudioObjectPropertyManufacturer: REPLY_STR("Firefly / UniXNU");
         case kAudioObjectPropertyOwnedObjects:
         case kAudioPlugInPropertyDeviceList: {
-            if (inDataSize < sizeof(AudioObjectID)) {*outDataSize = 0; return 0;}
-            ((AudioObjectID *)outData)[0] = kDevice; *outDataSize = sizeof(AudioObjectID); return 0;
+            const AudioObjectID devs[2] = {kOutDevice, kInDevice};
+            UInt32 out = 0;
+            for (UInt32 i = 0; i < 2 && (out + 1) * sizeof(AudioObjectID) <= inDataSize; ++i) ((AudioObjectID *)outData)[out++] = devs[i];
+            *outDataSize = out * (UInt32)sizeof(AudioObjectID); return 0;
         }
         case kAudioPlugInPropertyTranslateUIDToDevice: {
             CFStringRef uid = qs >= sizeof(CFStringRef) ? *(const CFStringRef *)q : NULL;
-            REPLY(AudioObjectID, uid && CFStringCompare(uid, CFSTR(kDeviceUID), 0) == kCFCompareEqualTo ? kDevice : kAudioObjectUnknown);
+            AudioObjectID found = kAudioObjectUnknown;
+            if (uid) {
+                if (CFStringCompare(uid, CFSTR(kOutDeviceUID), 0) == kCFCompareEqualTo) found = kOutDevice;
+                else if (CFStringCompare(uid, CFSTR(kInDeviceUID), 0) == kCFCompareEqualTo) found = kInDevice;
+            }
+            REPLY(AudioObjectID, found);
         }
         case kAudioPlugInPropertyResourceBundle: REPLY_STR("");
         default: return kAudioHardwareUnknownPropertyError;
         }
-    case kDevice:
+    case kOutDevice:
+    case kInDevice:
         switch (s) {
         case kAudioObjectPropertyBaseClass: REPLY(AudioClassID, kAudioObjectClassID);
         case kAudioObjectPropertyClass: REPLY(AudioClassID, kAudioDeviceClassID);
         case kAudioObjectPropertyOwner: REPLY(AudioObjectID, kPlugIn);
-        case kAudioObjectPropertyName: REPLY_STR("Firefly RK3588S Audio");
+        case kAudioObjectPropertyName: if (o == kOutDevice) REPLY_STR("Firefly RK3588S Audio"); REPLY_STR("Firefly RK3588S Microphone");
         case kAudioObjectPropertyManufacturer: REPLY_STR("UniXNU");
-        case kAudioDevicePropertyDeviceUID: REPLY_STR(kDeviceUID);
-        case kAudioDevicePropertyModelUID: REPLY_STR(kModelUID);
+        case kAudioDevicePropertyDeviceUID: if (o == kOutDevice) REPLY_STR(kOutDeviceUID); REPLY_STR(kInDeviceUID);
+        case kAudioDevicePropertyModelUID: if (o == kOutDevice) REPLY_STR(kOutModelUID); REPLY_STR(kInModelUID);
         case kAudioObjectPropertyModelName: REPLY_STR("ROC-RK3588S-PC I2S Audio");
-        case kAudioObjectPropertySerialNumber: REPLY_STR("0001");
+        case kAudioObjectPropertySerialNumber: if (o == kOutDevice) REPLY_STR("0001"); REPLY_STR("0002");
         case kAudioObjectPropertyFirmwareVersion: REPLY_STR("1.0");
         case kAudioObjectPropertyIdentify: REPLY(UInt32, 0);
         // Private device properties the audio server reads for each new device (i526: 'accs' and 'auto' were its last unanswered ones).
@@ -274,12 +284,19 @@ static OSStatus propertyData(AudioObjectID o, const AudioObjectPropertyAddress *
         // port of its own. Built-in devices are only used through Apple's port descriptions, and a USB device must carry a USB location
         // ('lcID') that the HAL does not take from a plug-in (i529).
         case kAudioDevicePropertyTransportType: REPLY(UInt32, kAudioDeviceTransportTypeThunderbolt);
-        case kAudioDevicePropertyRelatedDevices: REPLY(AudioObjectID, kDevice);
+        case kAudioDevicePropertyRelatedDevices: {
+            const AudioObjectID rel[2] = {o, o == kOutDevice ? kInDevice : kOutDevice};
+            UInt32 out = 0;
+            for (UInt32 i = 0; i < 2 && (out + 1) * sizeof(AudioObjectID) <= inDataSize; ++i) ((AudioObjectID *)outData)[out++] = rel[i];
+            *outDataSize = out * (UInt32)sizeof(AudioObjectID); return 0;
+        }
         case kAudioDevicePropertyClockDomain: REPLY(UInt32, 0);
         case kAudioDevicePropertyDeviceIsAlive: REPLY(UInt32, 1);
-        case kAudioDevicePropertyDeviceIsRunning: REPLY(UInt32, gIoUsers > 0);
-        case kAudioDevicePropertyDeviceCanBeDefaultDevice: REPLY(UInt32, 1);
-        case kAudioDevicePropertyDeviceCanBeDefaultSystemDevice: REPLY(UInt32, 1);
+        case kAudioDevicePropertyDeviceIsRunning: REPLY(UInt32, (o == kOutDevice ? gOutIoUsers : gInIoUsers) > 0);
+        case kAudioDevicePropertyDeviceCanBeDefaultDevice:
+            REPLY(UInt32, o == kOutDevice ? (a->mScope != kAudioObjectPropertyScopeInput) : (a->mScope != kAudioObjectPropertyScopeOutput));
+        case kAudioDevicePropertyDeviceCanBeDefaultSystemDevice:
+            REPLY(UInt32, o == kOutDevice && a->mScope != kAudioObjectPropertyScopeInput ? 1u : 0u);
         case kAudioDevicePropertyLatency: REPLY(UInt32, latencyFrames());
         // The service takes a period lead_frames before it plays (its own queue and the DSP's); the service measures and publishes it, so
         // the audio server writes each frame at least that early.
@@ -293,11 +310,11 @@ static OSStatus propertyData(AudioObjectID o, const AudioObjectPropertyAddress *
         case kAudioDevicePropertyClockAlgorithm: REPLY(UInt32, kAudioDeviceClockAlgorithmRaw);
         case kAudioDevicePropertyPreferredChannelsForStereo: {
             if (inDataSize < 2 * sizeof(UInt32)) return kAudioHardwareBadPropertySizeError;
-            ((UInt32 *)outData)[0] = 1; ((UInt32 *)outData)[1] = a->mScope == kAudioObjectPropertyScopeInput ? 1 : 2;
+            ((UInt32 *)outData)[0] = 1; ((UInt32 *)outData)[1] = o == kInDevice ? 1 : 2;
             *outDataSize = 2 * sizeof(UInt32); return 0;
         }
         case kAudioDevicePropertyPreferredChannelLayout: {
-            const UInt32 channels = a->mScope == kAudioObjectPropertyScopeInput ? 1 : 2;
+            const UInt32 channels = o == kInDevice ? 1 : 2;
             const UInt32 bytes = (UInt32)(offsetof(AudioChannelLayout, mChannelDescriptions) + channels * sizeof(AudioChannelDescription));
             if (inDataSize < bytes) return kAudioHardwareBadPropertySizeError;
             AudioChannelLayout *l = outData;
@@ -312,7 +329,7 @@ static OSStatus propertyData(AudioObjectID o, const AudioObjectPropertyAddress *
         case kAudioDevicePropertyStreams:
         case kAudioObjectPropertyControlList: {
             AudioObjectID list[3];
-            UInt32 n = objects(kDevice, a->mScope, list), out = 0;
+            UInt32 n = objects(o, a->mScope, list), out = 0;
             for (UInt32 i = 0; i < n; ++i) {
                 if (s == kAudioDevicePropertyStreams && list[i] == kVolume) continue;
                 if (s == kAudioObjectPropertyControlList && list[i] != kVolume) continue;
@@ -329,7 +346,7 @@ static OSStatus propertyData(AudioObjectID o, const AudioObjectPropertyAddress *
         switch (s) {
         case kAudioObjectPropertyBaseClass: REPLY(AudioClassID, kAudioObjectClassID);
         case kAudioObjectPropertyClass: REPLY(AudioClassID, kAudioStreamClassID);
-        case kAudioObjectPropertyOwner: REPLY(AudioObjectID, kDevice);
+        case kAudioObjectPropertyOwner: REPLY(AudioObjectID, o == kOutStream ? kOutDevice : kInDevice);
         case kAudioObjectPropertyName: if (o == kOutStream) REPLY_STR("Headphone / Line Out"); REPLY_STR("Microphone");
         case kAudioObjectPropertyOwnedObjects: *outDataSize = 0; return 0;
         case kAudioStreamPropertyIsActive: REPLY(UInt32, 1);
@@ -351,7 +368,7 @@ static OSStatus propertyData(AudioObjectID o, const AudioObjectPropertyAddress *
         switch (s) {
         case kAudioObjectPropertyBaseClass: REPLY(AudioClassID, kAudioLevelControlClassID);
         case kAudioObjectPropertyClass: REPLY(AudioClassID, kAudioVolumeControlClassID);
-        case kAudioObjectPropertyOwner: REPLY(AudioObjectID, kDevice);
+        case kAudioObjectPropertyOwner: REPLY(AudioObjectID, kOutDevice);
         case kAudioObjectPropertyOwnedObjects: *outDataSize = 0; return 0;
         case kAudioControlPropertyScope: REPLY(AudioObjectPropertyScope, kAudioObjectPropertyScopeOutput);
         case kAudioControlPropertyElement: REPLY(AudioObjectPropertyElement, kMainElement);
@@ -518,52 +535,59 @@ __attribute__((constructor)) static void watchAudioServer(void) {_dyld_register_
 // ---- IO ----------------------------------------------------------------------------------------------------------------------------
 static OSStatus StartIO(AudioServerPlugInDriverRef d, AudioObjectID o, UInt32 client) {
     (void)d; (void)client;
-    if (o != kDevice) return kAudioHardwareBadObjectError;
+    if (o != kOutDevice && o != kInDevice) return kAudioHardwareBadObjectError;
     pthread_mutex_lock(&gLock);
     OSStatus r = 0;
-    if (gIoUsers == 0) {
-        if (connectService()) r = kAudioHardwareNotRunningError;
-        else if (!gControl) r = kAudioHardwareNotRunningError;
+    UInt32 *users = (o == kOutDevice) ? &gOutIoUsers : &gInIoUsers;
+    if (*users == 0) {
+        if (connectService() || !gControl) r = kAudioHardwareNotRunningError;
         else {
-            if (call(Evb10AudioStartOutput) != KERN_SUCCESS) r = kAudioHardwareNotRunningError;
+            const uint32_t sel = (o == kOutDevice) ? Evb10AudioStartOutput : Evb10AudioStartInput;
+            if (call(sel) != KERN_SUCCESS) r = kAudioHardwareNotRunningError;
             else {
-                call(Evb10AudioStartInput);
                 const uint64_t host = mach_absolute_time(), anchor = gControl->anchor_host;
-                gZeroOrigin = host > anchor ? (uint64_t)((Float64)(host - anchor) / gHostTicksPerFrame) : 0;
-                gZeroSeed++;
+                const uint64_t orig = host > anchor ? (uint64_t)((Float64)(host - anchor) / gHostTicksPerFrame) : 0;
+                if (o == kOutDevice) { gOutZeroOrigin = orig; gOutZeroSeed++; }
+                else { gInZeroOrigin = orig; gInZeroSeed++; }
             }
         }
     }
-    if (!r) gIoUsers++;
+    if (!r) (*users)++;
     pthread_mutex_unlock(&gLock);
     return r;
 }
 static OSStatus StopIO(AudioServerPlugInDriverRef d, AudioObjectID o, UInt32 client) {
     (void)d; (void)client;
-    if (o != kDevice) return kAudioHardwareBadObjectError;
+    if (o != kOutDevice && o != kInDevice) return kAudioHardwareBadObjectError;
     pthread_mutex_lock(&gLock);
-    if (gIoUsers && --gIoUsers == 0) {call(Evb10AudioStopOutput); call(Evb10AudioStopInput);}
+    UInt32 *users = (o == kOutDevice) ? &gOutIoUsers : &gInIoUsers;
+    if (*users && --(*users) == 0) {
+        call((o == kOutDevice) ? Evb10AudioStopOutput : Evb10AudioStopInput);
+    }
     pthread_mutex_unlock(&gLock);
     return 0;
 }
 static OSStatus GetZeroTimeStamp(AudioServerPlugInDriverRef d, AudioObjectID o, UInt32 client, Float64 *sampleTime, UInt64 *hostTime, UInt64 *seed) {
-    (void)d; (void)o; (void)client;
-    if (!gControl) return kAudioHardwareNotRunningError;
+    (void)d; (void)client;
+    if (!gControl || (o != kOutDevice && o != kInDevice)) return kAudioHardwareNotRunningError;
     uint32_t seq;
     uint64_t anchor;
     do {seq = gControl->out_seq; anchor = gControl->anchor_host;} while ((seq & 1) || seq != gControl->out_seq);
+    const uint64_t zOrig = (o == kOutDevice) ? gOutZeroOrigin : gInZeroOrigin;
+    const uint64_t zSeed = (o == kOutDevice) ? gOutZeroSeed : gInZeroSeed;
     const uint64_t now = mach_absolute_time();
     const Float64 period = gHostTicksPerFrame * kZeroPeriod;
-    const uint64_t origin = anchor + (uint64_t)((Float64)gZeroOrigin * gHostTicksPerFrame);
+    const uint64_t origin = anchor + (uint64_t)((Float64)zOrig * gHostTicksPerFrame);
     const uint64_t wraps = now > origin ? (uint64_t)((Float64)(now - origin) / period) : 0;
-    *sampleTime = (Float64)(gZeroOrigin + wraps * kZeroPeriod);
+    *sampleTime = (Float64)(zOrig + wraps * kZeroPeriod);
     *hostTime = origin + (uint64_t)((Float64)wraps * period);
-    *seed = 1 + seq / 2 + gZeroSeed;
+    *seed = 1 + seq / 2 + zSeed;
     return 0;
 }
 static OSStatus WillDoIOOperation(AudioServerPlugInDriverRef d, AudioObjectID o, UInt32 client, UInt32 op, Boolean *will, Boolean *inPlace) {
-    (void)d; (void)o; (void)client;
-    *will = op == kAudioServerPlugInIOOperationWriteMix || op == kAudioServerPlugInIOOperationReadInput;
+    (void)d; (void)client;
+    *will = (o == kOutDevice && op == kAudioServerPlugInIOOperationWriteMix) ||
+            (o == kInDevice && op == kAudioServerPlugInIOOperationReadInput);
     *inPlace = true;
     return 0;
 }

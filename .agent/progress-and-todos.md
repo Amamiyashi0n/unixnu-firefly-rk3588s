@@ -1,4 +1,4 @@
-# Progress & Next Steps (as of 2026-12-04, Probe 195)
+# Progress & Next Steps (as of 2026-12-04, Probe 198)
 
 ## Verified Milestones
 
@@ -119,13 +119,18 @@
   - **Native CoreAudio HAL, ES8388/I2S0 Audio & TSADC/PWM11/HYM8563 Sensors (`Rk3588Audio`, `FireflyAudio.driver`, `Rk3588Sensors`):** Auto-probes onboard `ES8388` (`I2C3 @ 0x11`, `GPIO1_PA4` HP amp, `GPIO1_PA6` jack detect) + `I2S0_8CH` (`12.288 MHz` MCLK from `GPLL`, 16 KiB-aligned shared rings) and unpacks `FireflyAudio.driver` into `/Library/Audio/Plug-Ins/HAL/` (`48 kHz` Default Input/Output in `system_profiler SPAudioDataType`, `firefly-audio-bench` `ALL_FIREFLY_COREAUDIO_CHECKS_PASSED` with `101,376` frames & `0` underruns/overruns, optional `HDMI0` `I2S5_8CH` via `firefly-hdmi-audio=1`). `Rk3588Sensors` polls all 7 `TSADC` thermal zones (`sysctl debug.firefly_sensors`), drives the `20 kHz` `PWM11` cooling fan curve (`GPIO3_PD5`, `60..255` duty), and seeds XNU wall-clock calendar at boot (`clock_set_calendar_microtime`) from the battery-backed `HYM8563` RTC (`I2C2 @ 0x51`).
   - **Hardware-verified on Probe 197 (SHA-256 `5aa09e789a4404368182822478bb8e2c6e965a9502eccaf71fae59e1fb385b13`):** Cold boot in **`72.2 s`**, XNU calendar clock seeded at `T+46.8 s` (`2026-12-02T08:41:18Z`), `firefly-audio-bench` `ALL_FIREFLY_COREAUDIO_CHECKS_PASSED` (`198` callbacks, `101,376` frames, `0` underruns/overruns), and unlocked UID 501 Aqua desktop `mali-vk-bench` `ALL_MALI_VULKAN_ACCELERATION_CHECKS_PASSED` (`228.6 us` compute, **`2,612.2 FPS`** 1080p graphics, **`101.2 FPS`** linear & sRGB 420v zero-copy video, `0` GPU stalls).
 
+- **Dual-Device CoreAudio HAL & Native RK3588S 3-Cluster CPU + DSU DVFS (2026-12-04, Probe 198):**
+  - Split `FireflyAudio.driver` (`UniXNU-firefly/package/Rk3588Audio/FireflyAudioPlugIn.c`) into dedicated `Firefly RK3588S Audio` (`kOutDevice=2`, 2-ch stereo Default Output + volume) and `Firefly RK3588S Microphone` (`kInDevice=6`, 1-ch mono Default Input), decoupling output playback from microphone TCC, and added `Core Audio Drive` to `NativeSandboxGrantProcess`.
+  - Integrated `UniXNU-firefly/package/Rk3588Dvfs/` (`SCMI 0x82000010` + `SPI2 RK806 DCDC_REG2` + `I2C0 RK8602@0x42 / RK8603@0x43` + `rk3588_cpu_idle_mach` + `TSADC` thermal guard + `sysctl debug.firefly_dvfs`) with `rk3588-dvfs=6 rk3588-gpu=0`.
+  - **Hardware-verified on Probe 198 (SHA-256 `ee036d13e5f8fdd1e89a6d5c0ba53d76bda873f16ea5b798363190bb6c5e6851`, `inventory/sequoia-probe-198-dvfs-dual-audio-20261204.log`):** Cold boot in **`59.0–71.9 s`**, CPU clusters scaling dynamically across `408..2,400 MHz @ 675..1,000 mV` (`CPUB01/B23`) and `408..1,800 MHz` (`CPUL+DSU`, `89%–97%` idle residency at `408 MHz`, core dynamic power dropping from `3,042 mW` to **`802 mW`** at **`43.4 C`**), unlocked `UID 501` Aqua desktop `system_profiler SPAudioDataType` listing both devices, consecutive 2-cycle `firefly-audio-bench` `ALL_FIREFLY_COREAUDIO_CHECKS_PASSED` (`298` callbacks, `152,576` frames, `captured_frames=0`, `0` underruns) + `afplay` `RC=0` (`tx=198,342`, `0` underruns), and concurrent `mali-vk-bench` `ALL_MALI_VULKAN_ACCELERATION_CHECKS_PASSED` (`225.3 us` compute, **`2,606.9 FPS`** 1080p graphics, **`100.8 / 99.0 FPS`** linear/sRGB `420v` zero-copy video, `0` GPU stalls).
+
 ## Prioritized Next Steps
 
 1. **Interactive Cocoa / Metal / Vulkan Application Benchmarking**
    - Benchmark interactive macOS apps (`Terminal`, `System Settings`, `Safari`, `QuickTime Player`, third-party Vulkan/Metal workloads) on the unlocked UID 501 Aqua desktop and tune background Spotlight/Shortcuts daemon policies (`BackgroundShortcutRunner`) on `4064 MiB` RAM.
 2. **USB 2.0 High-Speed (EHCI) & XHCI / USB 3.0 Host Expansion**
    - Extend USB host support beyond OHCI0/1 Full/Low-Speed HID + USB 2.0 Hub to EHCI/XHCI for High-Speed/SuperSpeed USB storage, audio DACs, and cameras.
-3. **Audio & Wireless Peripherals**
-   - Bring up HDMI0 I2S audio / onboard ES8388 codec (`Evb10Audio`) and evaluate PCIe/SDIO/USB Wi-Fi + Bluetooth on macOS Sequoia.
+3. **HDMI0 Packet Audio Mode & Wireless Peripherals**
+   - Validate HDMI0 packet-mode digital audio sink negotiation (`firefly-hdmi-audio=1` over `I2S5_8CH` + `DW-HDMI-QP`) and evaluate USB/SDIO Wi-Fi + Bluetooth on macOS Sequoia.
 4. **Unified Build Profile Consolidation**
    - Fold the standalone `build/sequoia-xnu/` + `build/sequoia-metal/` macOS 15.8.3 build scripts into `UniXNU-firefly` declarative build targets (`board.toml` / `porting.toml`).

@@ -11,7 +11,7 @@
  		uint8_t *data = kalloc_data(size ? size : 1, Z_WAITOK);
  		int error = data ? firefly_gpu_inflate(addon + at, packed, data, size) : ENOMEM;
  		if (!error) {
-@@ -9101,3 +9102,15 @@
+@@ -9101,3 +9102,27 @@
  }
  SYSCTL_PROC(_debug, OID_AUTO, firefly_stacks, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
      0, 0, sysctl_firefly_stacks, "A", "Firefly GUI process thread states & PC/LR dump");
@@ -27,3 +27,15 @@
 +}
 +SYSCTL_PROC(_debug, OID_AUTO, firefly_sensors, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
 +    0, 0, sysctl_firefly_sensors, "A", "Firefly RK3588S TSADC temperatures, PWM11 fan & HYM8563 RTC");
++
++extern size_t firefly_dvfs_format(char *buf, size_t cap);
++static int
++sysctl_firefly_dvfs SYSCTL_HANDLER_ARGS
++{
++    #pragma unused(oidp, arg1, arg2)
++    char dbuf[512] = {};
++    size_t len = firefly_dvfs_format(dbuf, sizeof(dbuf));
++    return SYSCTL_OUT(req, dbuf, len + 1);
++}
++SYSCTL_PROC(_debug, OID_AUTO, firefly_dvfs, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
++    0, 0, sysctl_firefly_dvfs, "A", "Firefly RK3588S 3-cluster CPU & DSU DVFS telemetry");

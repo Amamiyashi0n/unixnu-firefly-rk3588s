@@ -40,10 +40,9 @@ static void ensureSystemBootstrap(char **argv) {
           pid_t donor = 0;
           for (size_t i = 0; i < count; ++i) {
             const char *nm = procs[i].kp_proc.p_comm;
-            if (strcmp(nm, "loginwindow") == 0 || strcmp(nm, "coreaudiod") == 0) {
-              donor = procs[i].kp_proc.p_pid;
-              if (strcmp(nm, "loginwindow") == 0) break;
-            }
+            if (strcmp(nm, "Finder") == 0) { donor = procs[i].kp_proc.p_pid; break; }
+            if (strcmp(nm, "loginwindow") == 0) donor = procs[i].kp_proc.p_pid;
+            else if (!donor && strcmp(nm, "coreaudiod") == 0) donor = procs[i].kp_proc.p_pid;
           }
           if (donor > 0) {
             mach_port_t donorTask = MACH_PORT_NULL, donorBs = MACH_PORT_NULL;
@@ -199,17 +198,18 @@ int main(int argc, char **argv) {
     IOServiceClose(conn);
     return 8;
   }
-  st = AudioDeviceStart(fireflyDev, ioProcID);
-  if (st != noErr) {
-    fprintf(stderr, "FAIL: AudioDeviceStart status=%d\n", (int)st);
-    AudioDeviceDestroyIOProcID(fireflyDev, ioProcID);
-    IOServiceClose(conn);
-    return 9;
+  for (unsigned cycle = 1; cycle <= 2; ++cycle) {
+    st = AudioDeviceStart(fireflyDev, ioProcID);
+    if (st != noErr) {
+      fprintf(stderr, "FAIL: AudioDeviceStart(cycle=%u) status=%d\n", cycle, (int)st);
+      AudioDeviceDestroyIOProcID(fireflyDev, ioProcID);
+      IOServiceClose(conn);
+      return 9;
+    }
+    usleep(650000);
+    (void)AudioDeviceStop(fireflyDev, ioProcID);
+    if (cycle == 1) usleep(150000);
   }
-
-  usleep(1200000);
-
-  (void)AudioDeviceStop(fireflyDev, ioProcID);
   (void)AudioDeviceDestroyIOProcID(fireflyDev, ioProcID);
 
   // Snapshot all shared-memory counters BEFORE IOServiceClose(conn) unmaps ctlAddr!

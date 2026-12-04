@@ -11,4 +11,5 @@ evb10-userland-mounts.patch
 # Mirror of the console on the frame buffer (vc_mirror=1) and -v text mode
 evb10-vc-mirror.patch
 rk3588-slow-cores.patch
+rk3588-cpu-idle.patch
 sequoia-audio-hal-sensors-sysctl.patch

@@ -51,7 +51,9 @@ Output: `uefi-firefly/out/launcher-sequoia-hdmi/uefi-launcher.img` (5,251,560 by
 ## 5. Built-in Diagnostics
 
 - `/usr/local/bin/firefly-audio-bench` — standalone end-to-end CoreAudio HAL + I2S0 48 kHz benchmark.
+- `sysctl debug.firefly_dvfs` — live 3-cluster CPU (`cpub01`, `cpub23`, `cpul`) & `DSU` frequencies/voltages, throttle steps, and modeled dynamic power savings.
 - `sysctl debug.firefly_sensors` — 7-channel TSADC temperatures, PWM11 fan duty & HYM8563 UTC RTC.
+- **CoreAudio Console Session Note:** Once `UID 501` logs into Aqua (`/dev/console` owned by `501`), macOS `coreaudiod` enforces active-console UID ownership on `AudioDeviceStart`; run desktop audio checks inside the `gui/501` session (e.g. `LaunchAgents` or `Terminal.app`) rather than as `UID 0` under `firefly-adbd`.
 - `/usr/local/bin/mali-vk-bench` — end-to-end native PanVK Vulkan 1.4.354 compute + 1080p graphics + Metal-over-Vulkan `'420v'` zero-copy video verification suite.
 - `/sbin/dmesg` — inspect `mali:` CSF slot/pool/mapping telemetry (`csg-sr`, `wc-recycle`, `vk(...)`, `vk-ycbcr(...)`) and `FireflyVop:` flip counters.
 - `sysctl -b debug.firefly_fb > /tmp/fb.raw` — dump raw 1920x1080 BGRA GOP framebuffer.
