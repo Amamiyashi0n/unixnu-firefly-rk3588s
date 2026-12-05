@@ -4,7 +4,7 @@
 Board integration repository for **Firefly ROC-RK3588S-PC V12** targeting **macOS Sequoia 15.8.3 (24H241)**.
 
 ## Important Context
-- **Hands-Free Recovery Rule (Minimize Manual Resets):** Never run raw `/dev/mem` MMIO/clock probes in Safe Linux without opening `/dev/watchdog` (`dw_wdt`) first, and always use lazy on-demand `ioctl` bring-up for new peripheral drivers in macOS so UEFI's 30 s hardware `dw_wdt` + instant PSCI `/sbin/reboot -n -q` keep 100% of flash/test/recovery cycles hands-free without manual physical board resets.
+- **Hands-Free Recovery Rule (尽量不要进行手动重启操作 / Zero Manual Physical Resets):** Permanently enforce 100% hands-free iteration across all future work: skip `status="disabled"` / TrustZone-firewalled IP blocks, never probe raw `/dev/mem` in Safe Linux without opening `/dev/watchdog` (`dw_wdt`), map all new `< 4 GiB` DMA carveouts & MMIO windows on `kernel_map` via `IOMemoryDescriptor` (`0` bytes in `g_io_map`), and use lazy on-demand `ioctl` peripheral bring-up inside macOS under UEFI's 30 s `dw_wdt` + `< 0.35 s` ARM PSCI `/sbin/reboot -n -q`.
 - `board.toml` retains the historical `ipados-17.7.11-21H461` profile for vendored driver builds (`Rk3588Emmc`, `Mali`).
 - The active macOS Sequoia 15.8.3 kernel build (`xnu-11417.140.69`, 16 KiB ARM64e + Palette/PRF Soft-PAuth) lives in `../build/sequoia-xnu/`, and the userspace Metal-over-Vulkan / PanVK stack lives in `../build/sequoia-metal/` (with patches archived under `package/Mali/patches/` and `patches/xnu/`).
 - `scripts/inject-sequoia-root-adt.py` verifies the 229-byte `xsys` IM4P against the sealed OS snapshot name and injects `/chosen/root-snapshot-name` plus the 208-byte credential into `/chosen/secure-boot-hashes/system-volume-auth-blob`.

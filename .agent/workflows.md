@@ -1,11 +1,13 @@
 # Operational Workflows & Safety Rules
 
-## 0. Mandatory Hands-Free Recovery Rule (Minimize/Eliminate Manual Physical Resets)
+## 0. Mandatory Hands-Free Recovery Rule (尽量不要进行手动重启操作 / Zero Manual Physical Resets)
 
-- **Hard Engineering Constraint:** Avoid requiring manual physical board `RESET` / power-cycle operations whenever software or hardware-watchdog automation can keep the loop 100% hands-free:
-  1. **Never probe raw MMIO / clocks in Safe Linux without arming `/dev/watchdog` (`dw_wdt`) first:** Safe Linux (`Image-5.10.198` via `booti`) leaves `dw_wdt` idle unless `/dev/watchdog` is opened; any risky register probe in Safe Linux MUST open `/dev/watchdog` beforehand so an APB/AXI bus hang auto-resets into U-Boot within ~30 s instead of halting the SoC.
-  2. **Prefer lazy `ioctl` hardware bring-up inside macOS Sequoia:** Defer new accelerator/peripheral MMIO bring-up to on-demand userland `ioctl` calls inside macOS (rather than early boot threads before `firefly-adbd`), where UEFI's armed 30 s `dw_wdt` + `wdt-kick=1800` and instant ARM PSCI `SYSTEM_RESET` (`/sbin/reboot -n -q`, `< 0.35 s`) guarantee automatic recovery and remote re-flashing without physical intervention.
-  3. **Always verify Safe Linux flashing with an armed U-Boot edge catcher:** Trigger reboots via `/sbin/reboot -n -q` while holding `/dev/ttyUSB0` (`1.5 Mbps`) pre-opened so U-Boot `=>` is caught deterministically on the first boot cycle; if host `adb` bulk transfers ever stall on `usb:1-4`, issue `ioctl(fd, USBDEVFS_RESET, 0)` + `adb kill-server && adb start-server` on the Linux host (~2.5 s) rather than rebooting the board.
+- **Hard Engineering Mandate (`尽量不要进行手动重启操作` — applies permanently to all future milestones):** Never require manual physical board `RESET` button presses or power cycles; keep 100% of build, flash, boot, bring-up, and USB recovery loops automated in software + hardware watchdog:
+  1. **Never access `status = "disabled"` or TrustZone/EL3-firewalled IP blocks:** Audit `inventory/firefly-live.dts` first and skip disabled/firewalled controllers (`crypto@fe370000`, `dfi@fe060000`, `decompress@fea80000`, `vepu@fdb50000`) that trigger synchronous EL3/SError bus halts.
+  2. **Never probe raw MMIO / clocks in Safe Linux without arming `/dev/watchdog` (`dw_wdt`) first:** Safe Linux (`Image-5.10.198` via `booti`) leaves `dw_wdt` idle unless `/dev/watchdog` is opened; any low-level register probe in Safe Linux MUST open `/dev/watchdog` beforehand so an APB/AXI bus hang auto-resets into U-Boot within ~30 s.
+  3. **Enforce lazy `ioctl` peripheral bring-up & `kernel_map` (`0`-byte `g_io_map`) mappings in macOS Sequoia:** Defer new accelerator/peripheral MMIO bring-up to on-demand userland `ioctl` calls after `firefly-adbd` is online (protected by UEFI's 30 s `dw_wdt` + `wdt-kick=1800` and `< 0.35 s` ARM PSCI `/sbin/reboot -n -q`), and map all new `< 4 GiB` DMA carveouts and MMIO ranges via `IOMemoryDescriptor::withPhysicalAddress` -> `createMappingInTask(kernel_task, 0, kIOMapAnywhere | cacheMode)` so `g_io_map` (`io_submap`) never overflows during early XNU boot.
+  4. **Deterministic PSCI -> U-Boot -> Safe Linux flashing:** Pre-open `/dev/ttyUSB0` (`1.5 Mbps`) before firing `/sbin/reboot -n -q` so U-Boot `=>` is caught on the first boot cycle, and wait `2.0 s` after Safe Linux `uname -s` comes online before running `adb push` so `adbd` bulk endpoints settle cleanly.
+  5. **Host-side USB/ADB self-healing & 9-byte keyboard-only HID:** If host `adb` bulk transfers ever stall on `usb:1-4`, issue `ioctl(fd, USBDEVFS_RESET, 0)` (`0x5514`) or `ioctl(fd, USBDEVFS_SETCONFIGURATION, 0)` (`0x80045505` for instant board-side `DWC3` re-enumeration) + `adb kill-server && sleep 2.5 && adb start-server` on the host instead of rebooting the board, and write only 9-byte keyboard reports (`type_unixnu_oct.sh`) to `/dev/firefly_hid`.
 
 ## 1. Safety Rules (Critical)
 
@@ -59,6 +61,7 @@ Output: `uefi-firefly/out/launcher-sequoia-hdmi/uefi-launcher.img` (5,251,560 by
 
 ## 5. Built-in Diagnostics
 
+- `/usr/local/bin/firefly-dma-bench [iters]` & `sysctl debug.firefly_dma` — standalone Dual `ARM PL330` (`0xfea10000`/`0xfea30000`, 16-ch `MEMCPY` / `DMASTZ` / 8-seg Scatter-Gather), 64-slot `hwspinlock@fe5a0000`, and 5-island 25-ring silicon `PVTM` verification (`ALL_FIREFLY_PL330_DMA_HWLOCK_PVTM_CHECKS_PASSED`).
 - `/usr/local/bin/firefly-jpegd-bench [iters]` & `sysctl debug.firefly_jpegd` — standalone RK3588S `VDPU720` (`0xfdb90000`) hardware JPEG decode + 4-core `VEPU121 -> VDPU720` Silicon-to-Silicon round-trip & Apple `ImageIO` verification (`ALL_FIREFLY_JPEGD_VDPU720_CHECKS_PASSED`).
 - `/usr/local/bin/firefly-vpu-bench [iters]` & `sysctl debug.firefly_vpu` — standalone 1-core & 4-core parallel RK3588S `VEPU121` (`0xfdba0000..0xfdbac000`) hardware JPEG encode + Apple `ImageIO`/`CoreGraphics` decode & PSNR verification (`ALL_FIREFLY_VEPU121_QUAD_CHECKS_PASSED`).
 - `/usr/local/bin/firefly-rga-bench [iters]` & `sysctl debug.firefly_rga` — standalone 1-core & 2-core parallel RK3588S RGA3 (`0xfdb60000`/`0xfdb70000`) 2D hardware blit/CSC verification (`ALL_FIREFLY_RGA3_DUALCORE_CHECKS_PASSED`).

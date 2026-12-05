@@ -128,3 +128,15 @@
 +}
 +SYSCTL_PROC(_debug, OID_AUTO, firefly_jpegd, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
 +    0, 0, sysctl_firefly_jpegd, "A", "Firefly RK3588S VDPU720 Hardware JPEG Decoder telemetry");
++
++extern size_t firefly_dma_format(char *buf, size_t cap);
++static int
++sysctl_firefly_dma SYSCTL_HANDLER_ARGS
++{
++    #pragma unused(oidp, arg1, arg2)
++    char dbuf[768] = {};
++    size_t len = firefly_dma_format(dbuf, sizeof(dbuf));
++    return SYSCTL_OUT(req, dbuf, len + 1);
++}
++SYSCTL_PROC(_debug, OID_AUTO, firefly_dma, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
++    0, 0, sysctl_firefly_dma, "A", "Firefly RK3588S Dual PL330 DMA, HWSpinlock & PVTM telemetry");
