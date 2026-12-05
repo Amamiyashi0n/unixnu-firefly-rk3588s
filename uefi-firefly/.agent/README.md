@@ -3,6 +3,9 @@
 ## Scope
 Firefly ROC-RK3588S-PC V12 UEFI firmware wrapper on top of `edk2-rk3588` (read-only upstream) for booting UniXNU and macOS Sequoia 15.8.3 (24H241) via U-Boot `extlinux` ARM64 Image launcher (no SPI NOR).
 
+## Standing Rule: Zero Manual Physical Resets (尽量不要进行手动重启操作)
+- **核心约束（尽量不要进行手动重启操作 — 后续所有阶段必须严格遵循）：** 保持 `BootWdt` 硬件看门狗（`dw_wdt @ 0xfeaf0000`）始终在 UEFI 启动期挂起就绪，配合 macOS 内核 ARM PSCI `SYSTEM_RESET`（`/sbin/reboot -n -q`，`< 0.35 s`）与宿主机 `USBDEVFS_SETCONFIGURATION=0` / `USBDEVFS_RESET` 自愈机制，确保全部固件/内核迭代与测试流程 100% 免人工物理按键重启。
+
 ## Key Local Components
 - `UniXNUFirefly/UniXNUFirefly.dsc`, `.Modules.fdf.inc`: Platform configuration, `PcdDisplayConnectors` (`VOP_OUTPUT_IF_HDMI0` only), `DISPLAY_MODE_1920_1080_60`, `PcdHdmiSignalingMode = 1` (DVI).
 - `UniXNUFirefly/Library/RockchipPlatformLib/RockchipPlatformLib.c`: Enables `GPIO4_PB2` (`HDMI0_TX_ON_H`) in early init and `HdmiTxIomux(0)`.

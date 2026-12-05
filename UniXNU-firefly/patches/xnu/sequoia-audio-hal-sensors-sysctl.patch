@@ -140,3 +140,15 @@
 +}
 +SYSCTL_PROC(_debug, OID_AUTO, firefly_dma, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
 +    0, 0, sysctl_firefly_dma, "A", "Firefly RK3588S Dual PL330 DMA, HWSpinlock & PVTM telemetry");
++
++extern size_t firefly_rga2_format(char *buf, size_t cap);
++static int
++sysctl_firefly_rga2 SYSCTL_HANDLER_ARGS
++{
++    #pragma unused(oidp, arg1, arg2)
++    char g2buf[768] = {};
++    size_t len = firefly_rga2_format(g2buf, sizeof(g2buf));
++    return SYSCTL_OUT(req, g2buf, len + 1);
++}
++SYSCTL_PROC(_debug, OID_AUTO, firefly_rga2, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
++    0, 0, sysctl_firefly_rga2, "A", "Firefly RK3588S RGA2 Compositor/Rotator/CSC & 24MHz RKTIMER telemetry");

@@ -20,12 +20,14 @@ Bare-metal **macOS Sequoia 15.8.3 (24H241)** porting workspace for the **Firefly
 
 - **Dual ARM PL330 16-Channel System DMA, 64-Slot HWSpinlock & 5-Island 25-Ring Silicon PVTM (`Rk3588Dma`):** Drives both RK3588S `ARM PrimeCell PL330` (`r1p1`, `0x00241330`) system DMA engines (`dmac0 @ 0xfea10000` + `dmac1 @ 0xfea30000`, 16 microcoded hardware DMA channels, 8-segment Scatter-Gather, **`1,685.8 MiB/s`** 16-ch `MEMCPY` & **`1,910.4 MiB/s`** 16-ch `DMASTZ` zero-fill with `0` mismatches), 64-slot `hwspinlock @ 0xfe5a0000` (**`2.37M ops/s`**), and all 25 silicon ring oscillators across `bigcore0`/`bigcore1`/`litcore`/`npu`/`gpu` `PVTM` islands (`pvtm_mask=0x1f`, `/dev/rkdma`, `sysctl debug.firefly_dma`, `/usr/local/bin/firefly-dma-bench`).
 
+- **RGA2 2D Compositor/Rotator/CSC, 24 MHz 64-Bit RKTIMER & 3-Core Heterogeneous RGA Cluster (`Rk3588Rga2`):** Drives RK3588S `rga2 @ 0xfdb80000` (`ver=0x03263318` `3.2`, `594 MHz`, 1,024-task Master Command Queue: **`1,089.8 MPix/s`** fill, **`1,081.3 MPix/s` / `8.65 GB/s`** blit, **`1,080.7 MPix/s` / `12.97 GB/s`** Porter-Duff `SRC_OVER` blend, **`1,081.7 MPix/s` / `5.95 GB/s`** `NV12 -> BGRA8888` CSC, `0/90/180/270` orthogonal rotation), crystal-locked `24 MHz` 64-bit `rktimer @ 0xfeae0000` (`41.67 ns/tick`), **`53.80 dB`** pure silicon `VEPU121 -> VDPU720 -> RGA2` pipeline, and **`2,042.8 MPix/s` (`16.34 GB/s`)** simultaneous 3-core `2x RGA3 + 1x RGA2` cluster (`/dev/rkrga2`, `sysctl debug.firefly_rga2`, `/usr/local/bin/firefly-rga2-bench`).
+
 ## Repository Layout
 
 | Directory | Description |
 | --- | --- |
 | `uefi-firefly/` | Firefly `edk2-rk3588` platform, ARM64 Image launcher, DarwinBoot Sequoia/entropy/PAuth patches, and local `Vop2Dxe` override |
-| `UniXNU-firefly/` | Firefly board definitions, `firefly.dts`, Sequoia kernel driver packages (`Rk3588Display`, `Rk3588VopDirect`, `Rk3588Hid`, `Rk3588Emmc`, `Rk3588UsbAdb`, `Rk3588Gmac1`, `Rk3588Audio`, `Rk3588Sensors`, `Rk3588Dvfs`, `Rk3588Trng`, `Rk3588UsbHost`, `Rk3588Npu`, `Rk3588Rga`, `Rk3588Vpu`, `Rk3588Jpegd`, `Rk3588Dma`, `Mali`), and Sequoia root ADT injector |
+| `UniXNU-firefly/` | Firefly board definitions, `firefly.dts`, Sequoia kernel driver packages (`Rk3588Display`, `Rk3588VopDirect`, `Rk3588Hid`, `Rk3588Emmc`, `Rk3588UsbAdb`, `Rk3588Gmac1`, `Rk3588Audio`, `Rk3588Sensors`, `Rk3588Dvfs`, `Rk3588Trng`, `Rk3588UsbHost`, `Rk3588Npu`, `Rk3588Rga`, `Rk3588Vpu`, `Rk3588Jpegd`, `Rk3588Dma`, `Rk3588Rga2`, `Mali`), and Sequoia root ADT injector |
 | `tools/` | UART2 (1.5 Mbps) board-control/staging scripts and QARMA5/PRF software PAuth implementation (`tools/pauth/`) |
 | `patches/` | Host toolchain compatibility patches |
 | `.agent/` | Agent handover docs covering architecture, operational workflows, safety rules, and progress/TODOs |

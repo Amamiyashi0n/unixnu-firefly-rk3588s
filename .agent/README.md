@@ -8,7 +8,7 @@ This `.agent/` directory documents the current architecture, workflows, verified
   1. **严禁触碰禁用或安全防火墙隔离模块：** 绝不读写设备树中 `status = "disabled"` 或受 EL3/TrustZone 防火墙保护的寄存器块（如 `crypto@fe370000`、`dfi@fe060000`、`decompress@fea80000`、`vepu@fdb50000`）。
   2. **macOS 惰性按需硬件初始化（Lazy `ioctl` Bring-up）与 `kernel_map` 映射：** 新增裸机外设/加速器驱动在启动阶段仅注册字符设备与缓冲区，将首次 MMIO/时钟/复位操作推迟到 `firefly-adbd` 在线后的用户态 `ioctl` 调用中（处于 UEFI 30 秒硬件 `dw_wdt` 保护与 `< 0.35 s` ARM PSCI `/sbin/reboot -n -q` 可控环境）；所有新增 `< 4 GiB` DMA 保留区与 MMIO 窗口统一通过 `IOMemoryDescriptor::withPhysicalAddress` + `createMappingInTask(kernel_task, 0, kIOMapAnywhere | cacheMode)` 映射至 `kernel_map`（占用 `0` 字节 `g_io_map`，杜绝早期启动 `kmem_alloc` 崩溃）。
   3. **Safe Linux 看门狗与推包稳态保护：** Safe Linux 下任何底层寄存器探测前必须先打开 `/dev/watchdog`（`dw_wdt`）；`uname -s` 在线后等待 `2.0 s` 再执行 `adb push` 并保持 `mmcblk0p7` 未挂载（`SAFE_UNMOUNTED`）。
-  4. **宿主机 USB/ADB 自愈与纯键盘 HID 注入：** 若宿主机 `usb:1-4` 端点偶发阻塞，直接执行 `USBDEVFS_RESET`（`0x5514`）或 `USBDEVFS_SETCONFIGURATION=0/1`（`0x80045505` 触发板端 `DWC3` 重枚举）配合 `adb kill-server && sleep 2.5 && adb start-server` 自愈，无需重启开发板；向 `/dev/firefly_hid` 仅注入 9 字节键盘报文（严禁写入 5 字节鼠标报文）。
+  4. **宿主机 USB/ADB 单步自愈与纯键盘 HID 注入：** 若宿主机 `usb:1-4` 端点偶发阻塞，先 `adb kill-server`，仅执行单步 `ioctl(fd, USBDEVFS_SETCONFIGURATION, 0)`（`0x80045505` 触发板端 `DWC3` 软重连，严禁紧接着写 `1` 产生重枚举竞争），随后 `sleep 3.0 && adb start-server && sleep 2.0` 即可在 5 秒内无感恢复在线；Safe Linux 在线后等待 `2.5 s` 再 `adb push`；向 `/dev/firefly_hid` 仅注入 9 字节键盘报文（严禁写入 5 字节鼠标报文）。
 
 ## Document Map
 
@@ -17,7 +17,7 @@ This `.agent/` directory documents the current architecture, workflows, verified
 | `.agent/README.md` | High-level workspace map and current hardware-verified milestone |
 | `.agent/architecture.md` | Boot chain, UEFI/VOP2 display bring-up, Soft-PAuth, XNU fileset, storage, and Mali-G610 Vulkan 1.4 / Metal stack |
 | `.agent/workflows.md` | **Hands-Free Recovery Policy (no manual physical resets: mandatory `dw_wdt` + PSCI `/sbin/reboot -n -q` + lazy `ioctl` init)**, non-sparse Safe Linux flashing (`mmcblk0p7` unmounted), and desktop diagnostics |
-| `.agent/progress-and-todos.md` | Verified milestones through 2026-12-05 (Probe 204) and prioritized next steps |
+| `.agent/progress-and-todos.md` | Verified milestones through 2026-12-05 (Probe 205) and prioritized next steps |
 | `uefi-firefly/.agent/README.md` | UEFI platform repo rules, DarwinBoot patches, and HDMI0/VOP2 fix details |
 | `UniXNU-firefly/.agent/README.md` | Board repo boundaries, Sequoia ADT/eMMC integration, and kernel driver status |
 
@@ -26,15 +26,15 @@ This `.agent/` directory documents the current architecture, workflows, verified
 | Path | Role | VCS |
 | --- | --- | --- |
 | `uefi-firefly/` | Firefly edk2-rk3588 platform, ARM64 Image launcher, DarwinBoot patches, and local `Vop2Dxe` override | Git |
-| `UniXNU-firefly/` | Firefly board definitions, `firefly.dts`, Sequoia kext packages (`Rk3588Display`, `Rk3588VopDirect`, `Rk3588Hid`, `Rk3588Emmc`, `Rk3588UsbAdb`, `Rk3588Gmac1`, `Rk3588Audio`, `Rk3588Sensors`, `Rk3588Dvfs`, `Rk3588Trng`, `Rk3588UsbHost`, `Rk3588Npu`, `Rk3588Rga`, `Rk3588Vpu`, `Rk3588Jpegd`, `Rk3588Dma`, `Mali`), and `inject-sequoia-root-adt.py` | Git |
-| `build/sequoia-xnu/` | Independent `xnu-11417.140.69` 16 KiB ARM64e build tree, fileset prelink, and probe packager (`sequoia-probe-204.img`) | Untracked build workspace |
+| `UniXNU-firefly/` | Firefly board definitions, `firefly.dts`, Sequoia kext packages (`Rk3588Display`, `Rk3588VopDirect`, `Rk3588Hid`, `Rk3588Emmc`, `Rk3588UsbAdb`, `Rk3588Gmac1`, `Rk3588Audio`, `Rk3588Sensors`, `Rk3588Dvfs`, `Rk3588Trng`, `Rk3588UsbHost`, `Rk3588Npu`, `Rk3588Rga`, `Rk3588Vpu`, `Rk3588Jpegd`, `Rk3588Dma`, `Rk3588Rga2`, `Mali`), and `inject-sequoia-root-adt.py` | Git |
+| `build/sequoia-xnu/` | Independent `xnu-11417.140.69` 16 KiB ARM64e build tree, fileset prelink, and probe packager (`sequoia-probe-205.img`) | Untracked build workspace |
 | `build/sequoia-metal/` | Userspace Metal-over-Vulkan stack: Mesa PanVK (`1.4.354`) + `metal2vulkan` + `NativeMaliMetal.gpuaddon` | Untracked build workspace |
 | `tools/` | UART2 (1.5 Mbps) staging/boot scripts and QARMA5/PRF software PAuth implementation (`tools/pauth/`) | Tracked (`tools/`) |
 | `inputs/` | Manifest-verified Apple Sequoia 15.8.3 (24H241) and 15.6.1 reference inputs (never commit) | Untracked |
 | `refs/` | Read-only upstream/reference checkouts (`edk2-rk3588`, `xnu-macos15`, `UniXNU*`, `Mali*`) | Untracked nested checkouts |
 | `inventory/` | Hardware inventory (`board-inventory.md`), live DTB/DTS, and verified probe telemetry logs | Untracked logs |
 
-## Current Milestone (2026-12-05, Probe 204 — Dual ARM PL330 16-Channel System DMA, 64-Slot HWSpinlock & 5-Island PVTM)
+## Current Milestone (2026-12-05, Probe 205 — RGA2 2D Compositor/Rotator/CSC, 24 MHz 64-Bit RKTIMER, 3-Stage Silicon Pipeline & 3-Core RGA Cluster)
 
 - **EL0 `LDRAA`/`LDRAB` + `DIT` Soft-PAuth Fast Path, Cortex-A76 Scheduling & Clean SMP Bring-up (`tools/pauth/xnu-soft-vectors.S`, `armcpu-smp-step-guard.patch`):** 2,048-opcode `UDF #0xe800..0xefff` palette, 9-instruction keyed PRF (`FIREFLY_XNU_SOFT_FAST`), 64B EL1 assembly fast paths (94.7% of kernel PAC sites), and `ptov_table`-safe EL0 `AT S1E0R` + `_pmap_valid_address` / `_phystokv` assembly fast paths for `retaa`/`retab`, `braa`/`blraa`, `pacia`/`autda`/`xpaci`, `ldraa`/`ldrab` (`112 B` caller-saved sub-frame safe across RK3588S's `0xf0000000..0xffffffff` MMIO hole), and ARMv8.4 `DIT`/`UAO`/`TCO`/`SSBS`/`SB`. Boots autonomously to macOS 15.8.3 ADB online in **`74.1 s`** (`0` `armcpu: smp bring-up failed` warnings, 4x Cortex-A76 at `2,139–2,154 MHz` + A55 active), eliminates `WallpaperVideoExtension`'s `>60 s` XPC timeout livelock (`0.3%` steady CPU), and delivers **`218 ms`** interactive shell latency on the unlocked Aqua desktop.
 - **Full Mali-G610 800 MHz Hardware Vulkan 1.4.354 (`PanVK`) & Zero-Copy `'420v'` Video (`Mali.cpp`, `NativeMaliMetalPlugin.mm`, `metal2vulkan`):** Per-`Group` CSF hardware `CSG_STATE_SUSPEND (2)` / `CSG_STATE_RESUME (3)` (`0x04400000 + idx * 0x40000` in MCU `AS0`, `csg-sr` `0` failures, `suspended = false` reset across `gpuHardRecover` `softReset()`), distinct CSG slot priorities (`WindowServer` `8..15`, clients `0..7`), `mali-pool=320` (`160 x 2 MiB`), `>=2`-chunk tiler heaps (`20 MiB` `WindowServer`, `8 MiB` active GPU/video, `4 MiB` light UI, `0` `CS_TILER_OOM`), `0 ms` `sandbox_check` preflight skip for tightly-sandboxed background helpers (`0` `Sandbox: ... m2v` denials vs `4,572 ms` stall), `64 MiB` 4K `CVPixelBufferPool` media import cache, and 1-queue-per-client PanVK init (`1,078x` fewer boot submits).

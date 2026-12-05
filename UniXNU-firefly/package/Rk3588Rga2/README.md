@@ -1,0 +1,6 @@
+# Rk3588Rga2 — Native RGA2 2D Compositor/Rotator/CSC & 24 MHz 64-Bit RKTIMER
+
+- **Hardware Blocks:** `rga2 @ 0xfdb80000` (`rockchip,rga2_core0`, `594 MHz`, Master Command-Queue up to 1,024 chained tasks: solid fill, 0/90/180/270 rotation, premultiplied Porter-Duff `SRC_OVER` alpha blend, full-range BT.601 / BT.709 `NV12 -> BGRA8888` CSC) and `rktimer @ 0xfeae0000` (`24 MHz` crystal-locked 64-bit free-running counter).
+- **Memory & Safety:** Maps dedicated `< 4 GiB` write-combining carveout `0x30b00000..0x30bfffff` (1 MiB) and MMIO windows on `kernel_map` via `IOMemoryDescriptor::withPhysicalAddress` (0 bytes consumed from `g_io_map`) with 100% lazy on-demand `ioctl` bring-up.
+- **Interfaces:** `/dev/rkrga2`, `sysctl debug.firefly_rga2`, and TrustCache-signed `/usr/local/bin/firefly-rga2-bench`.
+- **Verified Silicon Performance (macOS Sequoia 15.8.3 Probe 205):** `ver=0x03263318` (`3.2`), `rktimer=23,964,705 Hz`, `0`-mismatch `FILL`/`ROT_0..270`/Porter-Duff `SRC_OVER`, `53.80 dB` 3-stage `VEPU121 -> VDPU720 -> RGA2` pipeline, `1,089.8 MPix/s` fill / `1,081.3 MPix/s` (`8.65 GB/s`) blit / `1,080.7 MPix/s` (`12.97 GB/s`) `SRC_OVER` / `1,081.7 MPix/s` (`5.95 GB/s`) `NV12 -> BGRA` across 512 chained Master-Mode tasks, and `2,042.8 MPix/s` (`16.34 GB/s`) simultaneous 3-core `2x RGA3 + 1x RGA2` cluster.
