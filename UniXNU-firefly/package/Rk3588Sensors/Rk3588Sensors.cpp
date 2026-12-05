@@ -22,6 +22,7 @@ constexpr uint64_t kCruPhys    = 0xfd7c0000ULL;
 constexpr uint64_t kBusIocPhys = 0xfd5f8000ULL;
 constexpr uint64_t kTsadcPhys  = 0xfec00000ULL;
 constexpr uint64_t kSaradcPhys = 0xfec10000ULL;
+constexpr uint64_t kOtpPhys    = 0xfecc0000ULL; // Non-secure OTPC (chip code, rev & 6-domain leakage)
 constexpr uint64_t kGpio1Phys  = 0xfec20000ULL; // GPIO1_PD5 (:power LED, pin 29)
 constexpr uint64_t kGpio3Phys  = 0xfec40000ULL; // GPIO3_PC0 (:user LED, pin 16)
 constexpr uint64_t kPwm11Phys  = 0xfebe0030ULL; // PWM2 bank (0xfebe0000) ch 3 = PWM11
@@ -55,7 +56,7 @@ constexpr uint32_t kSarDataBase = 0x120;
 
 volatile uint32_t *gCru = nullptr, *gIoc = nullptr, *gTsadc = nullptr, *gSaradc = nullptr;
 volatile uint32_t *gPwm11 = nullptr, *gI2c2 = nullptr;
-volatile uint32_t *gGpio1 = nullptr, *gGpio3 = nullptr;
+volatile uint32_t *gGpio1 = nullptr, *gGpio3 = nullptr, *gOtp = nullptr;
 
 inline void dsb() { __asm__ volatile("dsb sy" ::: "memory"); }
 inline uint32_t rd(volatile uint32_t *b, uint32_t off) { return b[off / 4]; }
@@ -82,6 +83,11 @@ volatile uint32_t gNpuRailMv = 0;
 volatile uint32_t gNpuRailEn = 0;
 volatile uint32_t gNpuDieId = 0;
 volatile uint32_t gLedHeartbeat = 0;
+volatile bool gOtpReady = false;
+volatile uint32_t gOtpChipCode = 0;
+volatile char gOtpSpecChar = 'S';
+volatile uint32_t gOtpCpuVer = 0;
+volatile uint32_t gOtpLeakage[6] = {}; // b0, b1, lit, gpu, npu, log (mA)
 char gRtcIso[32] = "unavailable";
 IOLock *gSensorLock = nullptr;
 IOLock *gI2c2Lock = nullptr;
@@ -93,7 +99,7 @@ uint64_t nowUs() {
 }
 
 bool ensureCoreMapped() {
-  if (!gCru) gCru = reinterpret_cast<volatile uint32_t *>(ml_io_map(kCruPhys, 0x1000));
+  if (!gCru) gCru = reinterpret_cast<volatile uint32_t *>(ml_io_map(kCruPhys, 0x4000));
   if (!gIoc) gIoc = reinterpret_cast<volatile uint32_t *>(ml_io_map(kBusIocPhys, 0x1000));
   return gCru != nullptr && gIoc != nullptr;
 }
@@ -190,6 +196,52 @@ void sampleSaradc() {
     }
   }
   wr(gSaradc, kSarConvCon, 0xffff0000u);
+}
+
+bool initAndReadOtp() {
+  // Ungate PCLK_OTPC_NS/CLK_OTPC_NS/ARB/AUTO_RD_G/PHY_G in CLKGATE_CON18 (0x0848 bits 9..13)
+  wr(gCru, 0x0800u + 18u * 4u, 0x3e000000u);
+  // Deassert SRST_P_OTPC_NS/SRST_OTPC_NS/SRST_OTPC_ARB in SOFTRST_CON18 (0x0a48 bits 9..11)
+  wr(gCru, 0x0a00u + 18u * 4u, 0x0e000000u);
+  IODelay(20);
+  if (!gOtp) gOtp = reinterpret_cast<volatile uint32_t *>(ml_io_map(kOtpPhys, 0x1000));
+  if (!gOtp) return false;
+
+  uint8_t bytes[48] = {};
+  for (unsigned w = 0; w < 12; ++w) {
+    const uint32_t addr = 0x300u + w; // read_offset 0xc00 / 4 = 0x300
+    wr(gOtp, 0x84u, 0x2u);
+    wr(gOtp, 0x04u, (addr << 16) | (1u << 8));
+    wr(gOtp, 0x08u, 1u);
+    const uint64_t dl = nowUs() + 10000;
+    bool ok = false;
+    while (nowUs() < dl) {
+      if (rd(gOtp, 0x84u) & 0x2u) {
+        wr(gOtp, 0x84u, 0x2u);
+        ok = true;
+        break;
+      }
+      IODelay(2);
+    }
+    if (!ok) return false;
+    const uint32_t val = rd(gOtp, 0x20u);
+    bytes[w * 4 + 0] = static_cast<uint8_t>(val & 0xffu);
+    bytes[w * 4 + 1] = static_cast<uint8_t>((val >> 8) & 0xffu);
+    bytes[w * 4 + 2] = static_cast<uint8_t>((val >> 16) & 0xffu);
+    bytes[w * 4 + 3] = static_cast<uint8_t>((val >> 24) & 0xffu);
+  }
+  gOtpChipCode = (static_cast<uint32_t>(bytes[2]) << 8) | static_cast<uint32_t>(bytes[3]);
+  const uint32_t spec = bytes[6] & 0x1fu;
+  gOtpSpecChar = (spec >= 1u && spec <= 26u) ? static_cast<char>('A' + spec - 1u) : '0';
+  gOtpCpuVer = bytes[0x1c];
+  gOtpLeakage[0] = bytes[0x17]; // cpub0
+  gOtpLeakage[1] = bytes[0x18]; // cpub1
+  gOtpLeakage[2] = bytes[0x19]; // cpul
+  gOtpLeakage[3] = bytes[0x1b]; // gpu
+  gOtpLeakage[4] = bytes[0x28]; // npu
+  gOtpLeakage[5] = bytes[0x1a]; // log
+  gOtpReady = (gOtpChipCode != 0);
+  return gOtpReady;
 }
 
 void initStatusLeds() {
@@ -441,6 +493,8 @@ void sensorsWorkerMain(void *, wait_result_t) {
   const bool tsOk  = initTsadc();
   const bool sarOk = initSaradc();
   const bool pwmOk = initPwm11Fan();
+  const bool otpOk = initAndReadOtp();
+  (void)otpOk;
   initStatusLeds();
 
   if (tsOk) sampleTemperatures();
@@ -498,7 +552,7 @@ extern "C" size_t firefly_sensors_format(char *buf, size_t cap) {
   int n = snprintf(
       buf, cap,
       "tsadc_ready=%d soc_mc=%d cpu_big0_mc=%d cpu_big1_mc=%d cpu_little_mc=%d center_mc=%d gpu_mc=%d npu_mc=%d max_mc=%d "
-      "fan_pwm=%u/255 rtc=%s npu_rail_mv=%u npu_rail_en=%u saradc_ready=%d saradc_mv=[%u,%u,%u,%u,%u,%u,%u,%u] recovery_btn=%u leds=pwr:1,hb:%u",
+      "fan_pwm=%u/255 rtc=%s npu_rail_mv=%u npu_rail_en=%u saradc_ready=%d saradc_mv=[%u,%u,%u,%u,%u,%u,%u,%u] recovery_btn=%u leds=pwr:1,hb:%u otp_ready=%d chip=0x%04x%c rev=0x%02x lkg_ma=[%u,%u,%u,%u,%u,%u]",
       gTsadcReady ? 1 : 0,
       gTempMilli[0], gTempMilli[1], gTempMilli[2], gTempMilli[3],
       gTempMilli[4], gTempMilli[5], gTempMilli[6], gTempMaxMilli,
@@ -506,7 +560,7 @@ extern "C" size_t firefly_sensors_format(char *buf, size_t cap) {
       gSaradcReady ? 1 : 0,
       gSaradcMv[0], gSaradcMv[1], gSaradcMv[2], gSaradcMv[3],
       gSaradcMv[4], gSaradcMv[5], gSaradcMv[6], gSaradcMv[7],
-      recBtn, gLedHeartbeat);
+      recBtn, gLedHeartbeat, gOtpReady ? 1 : 0, gOtpChipCode, gOtpSpecChar, gOtpCpuVer, gOtpLeakage[0], gOtpLeakage[1], gOtpLeakage[2], gOtpLeakage[3], gOtpLeakage[4], gOtpLeakage[5]);
   if (n < 0) return 0;
   return static_cast<size_t>(n) < cap ? static_cast<size_t>(n) : (cap - 1);
 }
