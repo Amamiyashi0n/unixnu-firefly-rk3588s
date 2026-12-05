@@ -36,7 +36,7 @@ Output: `uefi-firefly/out/launcher-sequoia-hdmi/uefi-launcher.img` (5,251,560 by
    ```
 3. Once Safe Linux ADB is online (`~9.5 s`), verify `mount | grep mmcblk0p7` is empty, `adb push` the `150 MiB` probe image to `/tmp/probe.img`, install with `rm -f /boot/sequoia-probe.img && sync && cp --sparse=never /tmp/probe.img /boot/sequoia-probe.img && sync && rm -f /tmp/probe.img`, verify `sha256sum`, and run `adb shell /sbin/reboot`.
 
-## 4. Autonomous macOS Sequoia Boot, Instant PSCI Reboot & Desktop Verification (Probe 199)
+## 4. Autonomous macOS Sequoia Boot, Instant PSCI Reboot & Desktop Verification (Probe 200)
 
 - **Instant PSCI Hardware Reboot (`< 0.35 s`):** From macOS (`adb shell` or UART2), run `/sbin/reboot -n -q` to invoke `IOPlatformExpert::haltRestart` -> ARM PSCI `SYSTEM_RESET` (`0x84000009`) immediately into U-Boot without waiting 95 s for the PMU watchdog.
 
@@ -52,6 +52,7 @@ Output: `uefi-firefly/out/launcher-sequoia-hdmi/uefi-launcher.img` (5,251,560 by
 
 ## 5. Built-in Diagnostics
 
+- `/usr/local/bin/firefly-npu-bench [iters]` & `sysctl debug.firefly_npu` — standalone 1-core & 3-core parallel RK3588S RKNPU (`0xfdab0000..0xfdad0000`) INT8 hardware MatMul verification (`ALL_FIREFLY_RKNPU_3CORE_CHECKS_PASSED`).
 - `sysctl debug.firefly_trng` & `dd if=/dev/hwrandom bs=256 count=16` — live hardware TRNGv1 (`0xfe378000`) FIPS 140-2 self-test & entropy stream diagnostics, plus `/usr/bin/pmset -g assertions` to verify `Firefly RK3588S Always-On` (`0x43=CPU,DSPLY`).
 - `sysctl debug.firefly_usb` & `/dev/usb_disk0` — live USB 3.0 `xHCI 1.10` (`0xfcd00000`, `noop_dma_ok=2`), Companion-Safe `EHCI0`, and `BOT` SCSI Mass Storage telemetry.
 - `/usr/local/bin/firefly-audio-bench` — standalone end-to-end CoreAudio HAL + I2S0 48 kHz benchmark.

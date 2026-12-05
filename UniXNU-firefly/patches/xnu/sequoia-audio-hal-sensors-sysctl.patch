@@ -11,7 +11,22 @@
  		uint8_t *data = kalloc_data(size ? size : 1, Z_WAITOK);
  		int error = data ? firefly_gpu_inflate(addon + at, packed, data, size) : ENOMEM;
  		if (!error) {
-@@ -9101,3 +9102,51 @@
+@@ -7790,8 +7791,10 @@
+ 			extern void firefly_usb_adb_register_dev(void);
+ 			extern const unsigned char *firefly_adbd_get_blob(unsigned int *out_size);
+ 			extern void firefly_hid_register_dev(void);
++			extern void firefly_npu_register_dev(void);
+ 			firefly_usb_adb_register_dev();
+ 			firefly_hid_register_dev();
++			firefly_npu_register_dev();
+@@ -7816,6 +7819,7 @@
+ 			static const char rc_body[] =
+ 			    "#!/bin/sh\n"
+ 			    "rm -f /Library/LaunchDaemons/com.firefly.console.plist 2>/dev/null\n"
+ 			    "( while true; do /private/etc/firefly-adbd </dev/null >/dev/null 2>&1; sleep 1; done ) </dev/null >/dev/null 2>&1 &\n"
++			    "( sleep 15; mkdir -p /usr/local/bin 2>/dev/null; ln -sf /Library/GPUBundles/NativeMaliMetal.bundle/Contents/MacOS/firefly-npu-bench /usr/local/bin/firefly-npu-bench 2>/dev/null; /usr/bin/pmset -a sleep 0 displaysleep 0 disksleep 0 standby 0 autopoweroff 0 powernap 0 >/dev/null 2>&1; while true; do /usr/bin/caffeinate -dims /bin/sleep 3600 </dev/null >/dev/null 2>&1; sleep 2; done ) </dev/null >/dev/null 2>&1 &\n"
+ 			    "( sleep 30; /bin/sh /private/var/ngpu/desktop/setup.sh >/private/var/tmp/firefly-setup.log 2>&1 ) </dev/null >/dev/null 2>&1 &\n"
+@@ -9101,3 +9105,63 @@
  }
  SYSCTL_PROC(_debug, OID_AUTO, firefly_stacks, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
      0, 0, sysctl_firefly_stacks, "A", "Firefly GUI process thread states & PC/LR dump");
@@ -21,12 +36,12 @@
 +sysctl_firefly_sensors SYSCTL_HANDLER_ARGS
 +{
 +    #pragma unused(oidp, arg1, arg2)
-+    char sbuf[512] = {};
++    char sbuf[1024] = {};
 +    size_t len = firefly_sensors_format(sbuf, sizeof(sbuf));
 +    return SYSCTL_OUT(req, sbuf, len + 1);
 +}
 +SYSCTL_PROC(_debug, OID_AUTO, firefly_sensors, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
-+    0, 0, sysctl_firefly_sensors, "A", "Firefly RK3588S TSADC temperatures, PWM11 fan & HYM8563 RTC");
++    0, 0, sysctl_firefly_sensors, "A", "Firefly RK3588S TSADC, SARADCv2, PWM11 fan, LEDs & HYM8563 RTC");
 +
 +extern size_t firefly_dvfs_format(char *buf, size_t cap);
 +static int
@@ -63,3 +78,15 @@
 +}
 +SYSCTL_PROC(_debug, OID_AUTO, firefly_usb, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
 +    0, 0, sysctl_firefly_usb, "A", "Firefly RK3588S USB 3.0 xHCI & EHCI0 Host telemetry");
++
++extern size_t firefly_npu_format(char *buf, size_t cap);
++static int
++sysctl_firefly_npu SYSCTL_HANDLER_ARGS
++{
++    #pragma unused(oidp, arg1, arg2)
++    char nbuf[768] = {};
++    size_t len = firefly_npu_format(nbuf, sizeof(nbuf));
++    return SYSCTL_OUT(req, nbuf, len + 1);
++}
++SYSCTL_PROC(_debug, OID_AUTO, firefly_npu, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
++    0, 0, sysctl_firefly_npu, "A", "Firefly RK3588S 3-Core 6 TOPS RKNPU telemetry");

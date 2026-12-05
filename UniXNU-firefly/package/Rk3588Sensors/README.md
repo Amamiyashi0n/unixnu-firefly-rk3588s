@@ -1,9 +1,12 @@
-# Rk3588Sensors (RK3588S 7-Channel TSADC, PWM11 Cooling Fan & HYM8563 RTC)
+# Rk3588Sensors (TSADC, SARADCv2, PWM11 Fan, I2C2 HYM8563 RTC & RK8602 NPU Rail, Status LEDs)
 
-Native macOS Sequoia 15.8.3 (`24H241`) kernel sensor, thermal cooling, and real-time clock driver for **Firefly ROC-RK3588S-PC V12**.
+Native macOS Sequoia 15.8.3 (`24H241`) board environmental, analog-to-digital, PMIC rail, RTC, and status LED driver for **Firefly ROC-RK3588S-PC V12**:
 
-## Features
-- **`TSADC` (`0xfec00000`)**: Polls all 7 on-die thermal channels (`soc`, `cpu_big0`, `cpu_big1`, `cpu_little`, `center`, `gpu`, `npu`) in millidegrees Celsius.
-- **`PWM11` (`0xfebe0030`, `GPIO3_PD5` `pwm11m3`)**: Drives the 20 kHz cooling fan across a 7-step acoustic/thermal curve (`60..255`).
-- **`HYM8563` (`0x51` on `I2C2` `0xfeaa0000`)**: Reads battery-backed UTC calendar time.
-- **`sysctl debug.firefly_sensors`**: Exposes live die temperatures, fan PWM duty, and hardware RTC timestamp to userspace.
+- **7-Channel TSADC (`0xfec00000`)**: Polls SoC, Big0, Big1, Little, Center, GPU, and NPU die temperatures every 5 s.
+- **8-Channel 12-Bit SARADCv2 (`0xfec10000`, `1,800 mV` Vref)**: Samples all 8 analog channels (`CH0` Firefly V12 hardware board-ID divider, `CH1` `adc-keys` Recovery button, `CH2..7` analog inputs).
+- **20 kHz PWM11 Cooling Fan (`0xfebe0030`, `GPIO3_PD5`)**: Smooth thermal fan curve (`60..255` duty).
+- **Serialized `I2C2` (`0xfeaa0000`) Bus Manager**:
+  - **HYM8563 (`0x51`)**: Hardware RTC readout + automatic XNU `clock_set_calendar_microtime()` seeding at boot.
+  - **RK8602 (`0x42`, `vdd_npu_s0`)**: Live NPU voltage rail telemetry and on-demand `825 mV` enablement (`firefly_sensors_ensure_npu_rail()`).
+- **Board Status LEDs**: Steady `:power` LED (`GPIO1_PD5`) + 5 s `:user` heartbeat LED (`GPIO3_PC0`) via single-bit `HIWORD_UPDATE` writes.
+- **Telemetry**: Exported via `sysctl debug.firefly_sensors`.

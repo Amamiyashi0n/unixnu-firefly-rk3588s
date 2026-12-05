@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Rk3588Sensors: Native RK3588S 7-channel TSADC thermal sensor, PWM11 cooling fan & HYM8563 I2C2 RTC driver
+// Rk3588Sensors: Native RK3588S 7-ch TSADC, PWM11 fan, HYM8563 RTC, RK8602 NPU rail, 8-ch SARADCv2 & Status LEDs
 
 #include <IOKit/IOLib.h>
+#include <IOKit/IOLocks.h>
 #include <kern/clock.h>
 #include <machine/machine_routines.h>
 #include <pexpert/pexpert.h>
@@ -20,11 +21,17 @@ namespace {
 constexpr uint64_t kCruPhys    = 0xfd7c0000ULL;
 constexpr uint64_t kBusIocPhys = 0xfd5f8000ULL;
 constexpr uint64_t kTsadcPhys  = 0xfec00000ULL;
+constexpr uint64_t kSaradcPhys = 0xfec10000ULL;
+constexpr uint64_t kGpio1Phys  = 0xfec20000ULL; // GPIO1_PD5 (:power LED, pin 29)
+constexpr uint64_t kGpio3Phys  = 0xfec40000ULL; // GPIO3_PC0 (:user LED, pin 16)
 constexpr uint64_t kPwm11Phys  = 0xfebe0030ULL; // PWM2 bank (0xfebe0000) ch 3 = PWM11
-constexpr uint64_t kI2c2Phys   = 0xfeaa0000ULL; // HYM8563 RTC @ 0x51
+constexpr uint64_t kI2c2Phys   = 0xfeaa0000ULL; // HYM8563 RTC @ 0x51 + RK8602 vdd_npu_s0 @ 0x42
 
 // CRU TSADC: CLKSEL_CON(41) (0x3a4), CLKGATE_CON(12) (0x830), SOFTRST_CON(12) (0xa30)
+constexpr uint32_t kCruSel40  = 0x300 + 40 * 4; // SARADC divider
 constexpr uint32_t kCruSel41  = 0x300 + 41 * 4;
+constexpr uint32_t kCruGate11 = 0x800 + 11 * 4; // bits 14..15 = PCLK_SARADC, CLK_SARADC
+constexpr uint32_t kCruRst11  = 0xa00 + 11 * 4; // bit 14 = SRST_P_SARADC (reset 0xbe = 190)
 constexpr uint32_t kCruGate12 = 0x800 + 12 * 4;
 constexpr uint32_t kCruRst12  = 0xa00 + 12 * 4;
 
@@ -38,8 +45,17 @@ constexpr uint32_t kTsAutoCon = 0x04, kTsAutoSrcCon = 0x0c;
 constexpr uint32_t kTsData0 = 0x2c, kTsHtDebounce = 0x14c, kTsShutDebounce = 0x150;
 constexpr uint32_t kTsAutoPeriod = 0x154, kTsAutoPeriodHt = 0x158;
 
-volatile uint32_t *gCru = nullptr, *gIoc = nullptr, *gTsadc = nullptr;
+// SARADCv2 registers (rockchip,rk3588-saradc @ 0xfec10000)
+constexpr uint32_t kSarConvCon  = 0x000;
+constexpr uint32_t kSarTPdSoc   = 0x004;
+constexpr uint32_t kSarTDasSoc  = 0x00c;
+constexpr uint32_t kSarEndIntEn = 0x104;
+constexpr uint32_t kSarEndIntSt = 0x110;
+constexpr uint32_t kSarDataBase = 0x120;
+
+volatile uint32_t *gCru = nullptr, *gIoc = nullptr, *gTsadc = nullptr, *gSaradc = nullptr;
 volatile uint32_t *gPwm11 = nullptr, *gI2c2 = nullptr;
+volatile uint32_t *gGpio1 = nullptr, *gGpio3 = nullptr;
 
 inline void dsb() { __asm__ volatile("dsb sy" ::: "memory"); }
 inline uint32_t rd(volatile uint32_t *b, uint32_t off) { return b[off / 4]; }
@@ -57,10 +73,30 @@ volatile int gTempMilli[7] = {};
 volatile int gTempMaxMilli = 0;
 volatile uint32_t gFanDuty = 0;  // 0..255
 volatile bool gTsadcReady = false;
+volatile bool gSaradcReady = false;
+volatile uint32_t gSaradcMv[8] = {};
+volatile uint32_t gSaradcRaw[8] = {};
 volatile bool gPwmReady = false;
 volatile bool gRtcValid = false;
+volatile uint32_t gNpuRailMv = 0;
+volatile uint32_t gNpuRailEn = 0;
+volatile uint32_t gNpuDieId = 0;
+volatile uint32_t gLedHeartbeat = 0;
 char gRtcIso[32] = "unavailable";
 IOLock *gSensorLock = nullptr;
+IOLock *gI2c2Lock = nullptr;
+
+uint64_t nowUs() {
+  uint64_t ns = 0;
+  absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+  return ns / 1000;
+}
+
+bool ensureCoreMapped() {
+  if (!gCru) gCru = reinterpret_cast<volatile uint32_t *>(ml_io_map(kCruPhys, 0x1000));
+  if (!gIoc) gIoc = reinterpret_cast<volatile uint32_t *>(ml_io_map(kBusIocPhys, 0x1000));
+  return gCru != nullptr && gIoc != nullptr;
+}
 
 bool initTsadc() {
   const uint32_t gate = rd(gCru, kCruGate12), rst = rd(gCru, kCruRst12);
@@ -112,13 +148,77 @@ void sampleTemperatures() {
   if (hottest > -100000) gTempMaxMilli = hottest;
 }
 
+bool initSaradc() {
+  // Ungate PCLK_SARADC (gate11 bit 14) & CLK_SARADC (gate11 bit 15); deassert SRST_P_SARADC (rst11 bit 14)
+  if (rd(gCru, kCruGate11) & (3u << 14)) {
+    wr(gCru, kCruSel40, (0xffu << 16) | 23u); // 24 MHz / 24 = 1 MHz
+    wr(gCru, kCruGate11, 3u << (14 + 16));
+    IODelay(20);
+  }
+  if (rd(gCru, kCruRst11) & (1u << 14)) {
+    wr(gCru, kCruRst11, 1u << (14 + 16));
+    IODelay(20);
+  }
+  gSaradc = reinterpret_cast<volatile uint32_t *>(ml_io_map(kSaradcPhys, 0x1000));
+  if (!gSaradc) return false;
+  wr(gSaradc, kSarTPdSoc, 0x20u);
+  wr(gSaradc, kSarTDasSoc, 0x0cu);
+  wr(gSaradc, kSarEndIntEn, 0x00010001u);
+  gSaradcReady = true;
+  return true;
+}
+
+void sampleSaradc() {
+  if (!gSaradcReady || !gSaradc) return;
+  for (unsigned ch = 0; ch < 8; ++ch) {
+    wr(gSaradc, kSarEndIntSt, 1u);
+    wr(gSaradc, kSarConvCon, 0xffff0000u | (1u << 5) | (1u << 4) | ch);
+    const uint64_t dl = nowUs() + 2500;
+    bool ok = false;
+    while (nowUs() < dl) {
+      if (rd(gSaradc, kSarEndIntSt) & 1u) {
+        ok = true;
+        break;
+      }
+      IODelay(2);
+    }
+    if (ok) {
+      const uint32_t raw = rd(gSaradc, kSarDataBase + ch * 4) & 0xfffu;
+      wr(gSaradc, kSarEndIntSt, 1u);
+      gSaradcRaw[ch] = raw;
+      gSaradcMv[ch] = (raw * 1800u) / 4096u;
+    }
+  }
+  wr(gSaradc, kSarConvCon, 0xffff0000u);
+}
+
+void initStatusLeds() {
+  if (!gGpio1) gGpio1 = reinterpret_cast<volatile uint32_t *>(ml_io_map(kGpio1Phys, 0x100));
+  if (!gGpio3) gGpio3 = reinterpret_cast<volatile uint32_t *>(ml_io_map(kGpio3Phys, 0x100));
+  if (gGpio1) {
+    // GPIO1_PD5 = pin 29 -> _H bit 13 (:power LED steady ON)
+    wr(gGpio1, 0x0c, (1u << (13 + 16)) | (1u << 13));
+    wr(gGpio1, 0x04, (1u << (13 + 16)) | (1u << 13));
+  }
+  if (gGpio3) {
+    // GPIO3_PC0 = pin 16 -> _H bit 0 (:user LED heartbeat)
+    gLedHeartbeat = 1u;
+    wr(gGpio3, 0x0c, (1u << (0 + 16)) | 1u);
+    wr(gGpio3, 0x04, (1u << (0 + 16)) | 1u);
+  }
+}
+
+void toggleHeartbeatLed() {
+  if (!gGpio3) return;
+  gLedHeartbeat ^= 1u;
+  wr(gGpio3, 0x04, (1u << (0 + 16)) | (gLedHeartbeat & 1u));
+}
+
 bool initPwm11Fan() {
-  // Ungate PCLK_PWM2 (bit 6) & CLK_PWM2 (bit 7), select 24 MHz osc (CLKSEL_CON(59) [15:14] = 2)
   wr(gCru, kCruGate15, (3u << (6 + 16)));
   wr(gCru, kCruRst15,  (3u << (6 + 16)));
   wr(gCru, kCruSel59,  (3u << (14 + 16)) | (2u << 14));
   IODelay(20);
-  // Route GPIO3_PD5 to PWM11_M3 (func 11 = 0xb) in BUS_IOC GPIO3D_H (0x7c, nibble 1)
   const uint32_t before = rd(gIoc, 0x7c);
   if ((before & 0x00f0u) != 0x00b0u) {
     wr(gIoc, 0x7c, (0x00f0u << 16) | 0x00b0u);
@@ -133,20 +233,18 @@ void setFanDuty(uint32_t duty255) {
   if (!gPwmReady || !gPwm11) return;
   if (duty255 > 255) duty255 = 255;
   if (duty255 == gFanDuty && (rd(gPwm11, 0x0c) & 1u)) return;
-  // 24 MHz * 50,000 ns = 1200 ticks (20 kHz ultrasonic PWM)
   const uint32_t period = 1200;
   const uint32_t dutyTicks = (duty255 * period) / 255;
   const uint32_t oldCtrl = rd(gPwm11, 0x0c);
-  const uint32_t polarityBits = (oldCtrl & 1u) ? (oldCtrl & 0x18u) : 0x08u; // preserve firmware polarity or active-high
+  const uint32_t polarityBits = (oldCtrl & 1u) ? (oldCtrl & 0x18u) : 0x08u;
   wr(gPwm11, 0x0c, oldCtrl & ~1u);
   wr(gPwm11, 0x04, period);
   wr(gPwm11, 0x08, dutyTicks);
-  wr(gPwm11, 0x0c, polarityBits | 0x03u); // continuous + enable
+  wr(gPwm11, 0x0c, polarityBits | 0x03u);
   gFanDuty = duty255;
 }
 
 uint32_t targetFanDutyForTemp(int maxMilli) {
-  // Smooth quiet curve matching rk3588s-roc-pc.dts cooling-levels <60 100 140 160 185 220 255>
   if (maxMilli < 45000) return 60;
   if (maxMilli < 52000) return 100;
   if (maxMilli < 58000) return 140;
@@ -156,21 +254,14 @@ uint32_t targetFanDutyForTemp(int maxMilli) {
   return 255;
 }
 
-// Polled read of HYM8563 RTC @ 0x51 on I2C2 (0xfeaa0000)
-uint64_t nowUs() {
-  uint64_t ns = 0;
-  absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
-  return ns / 1000;
-}
-
-bool initI2c2() {
-  // PCLK_I2C2 = gate10 bit 9, CLK_I2C2 = gate11 bit 1
+bool ensureI2c2Locked() {
+  if (!ensureCoreMapped()) return false;
   if ((rd(gCru, 0x828) >> 9) & 1u) wr(gCru, 0x828, 1u << (9 + 16));
   if ((rd(gCru, 0x82c) >> 1) & 1u) wr(gCru, 0x82c, 1u << (1 + 16));
   if ((rd(gCru, 0xa28) >> 9) & 1u) wr(gCru, 0xa28, 1u << (9 + 16));
   if ((rd(gCru, 0xa2c) >> 1) & 1u) wr(gCru, 0xa2c, 1u << (1 + 16));
   IODelay(10);
-  gI2c2 = reinterpret_cast<volatile uint32_t *>(ml_io_map(kI2c2Phys, 0x1000));
+  if (!gI2c2) gI2c2 = reinterpret_cast<volatile uint32_t *>(ml_io_map(kI2c2Phys, 0x1000));
   return gI2c2 != nullptr;
 }
 
@@ -185,43 +276,119 @@ int i2c2Wait(uint32_t bit, uint32_t nak = 0) {
   }
 }
 
-unsigned decodeBcd(uint8_t v) { return (v & 0x0fu) + ((v >> 4) * 10u); }
+void i2c2StopLocked(uint32_t cfg) {
+  wr(gI2c2, 0x1c, 0x7fu);
+  wr(gI2c2, 0x18, 1u << 5);
+  wr(gI2c2, 0x00, 1u | (1u << 4) | cfg);
+  (void)i2c2Wait(1u << 5);
+  wr(gI2c2, 0x00, 0);
+}
 
-bool readHym8563() {
-  if (!gI2c2) return false;
-  // Set ~100 kHz safe divider on 200 MHz / 100 MHz I2C2 clock
+bool i2c2ReadRegsLocked(uint8_t chip, uint8_t reg, uint8_t *out, unsigned count) {
+  if (!gI2c2 || count == 0 || count > 8) return false;
   wr(gI2c2, 0x18, 0);
   wr(gI2c2, 0x1c, 0x7fu);
   wr(gI2c2, 0x00, 0);
   wr(gI2c2, 0x04, (124u << 16) | 124u);
   const uint32_t cfg = (1u << 12) | (2u << 8) | (1u << 6);
 
-  // Start TRX from chip 0x51 register 0x02 (7 bytes: sec..year)
   wr(gI2c2, 0x1c, 0x7fu);
   wr(gI2c2, 0x18, 1u << 4);
   wr(gI2c2, 0x00, 1u | (1u << 1) | (1u << 3) | cfg);
   if (i2c2Wait(1u << 4)) { wr(gI2c2, 0x00, 0); return false; }
   wr(gI2c2, 0x00, rd(gI2c2, 0x00) & ~(1u << 3));
 
-  wr(gI2c2, 0x08, (1u << 24) | (0x51u << 1) | 1u);
-  wr(gI2c2, 0x0c, (1u << 24) | 0x02u);
+  wr(gI2c2, 0x08, (1u << 24) | (static_cast<uint32_t>(chip) << 1) | 1u);
+  wr(gI2c2, 0x0c, (1u << 24) | static_cast<uint32_t>(reg));
   wr(gI2c2, 0x00, (rd(gI2c2, 0x00) & ~(3u << 1)) | (1u << 1) | (1u << 5));
   wr(gI2c2, 0x1c, 0x7fu);
   wr(gI2c2, 0x18, (1u << 3) | (1u << 6));
-  wr(gI2c2, 0x14, 7u);
+  wr(gI2c2, 0x14, count);
   const int r = i2c2Wait(1u << 3, 1u << 6);
-  uint32_t w0 = rd(gI2c2, 0x200), w1 = rd(gI2c2, 0x204);
-  // Stop bit
-  wr(gI2c2, 0x1c, 0x7fu);
-  wr(gI2c2, 0x18, 1u << 5);
-  wr(gI2c2, 0x00, (rd(gI2c2, 0x00) & ~(1u << 3)) | (1u << 4));
-  (void)i2c2Wait(1u << 5);
-  wr(gI2c2, 0x00, 0);
+  const uint32_t w0 = rd(gI2c2, 0x200), w1 = rd(gI2c2, 0x204);
+  i2c2StopLocked(cfg);
   if (r != 0) return false;
+  for (unsigned i = 0; i < count; ++i) {
+    const uint32_t w = (i < 4) ? w0 : w1;
+    out[i] = static_cast<uint8_t>((w >> ((i & 3u) * 8u)) & 0xffu);
+  }
+  return true;
+}
 
-  uint8_t b[7];
-  b[0] = w0 & 0xff; b[1] = (w0 >> 8) & 0xff; b[2] = (w0 >> 16) & 0xff; b[3] = (w0 >> 24) & 0xff;
-  b[4] = w1 & 0xff; b[5] = (w1 >> 8) & 0xff; b[6] = (w1 >> 16) & 0xff;
+bool i2c2WriteRegLocked(uint8_t chip, uint8_t reg, uint8_t val) {
+  if (!gI2c2) return false;
+  wr(gI2c2, 0x18, 0);
+  wr(gI2c2, 0x1c, 0x7fu);
+  wr(gI2c2, 0x00, 0);
+  wr(gI2c2, 0x04, (124u << 16) | 124u);
+  const uint32_t cfg = (1u << 12) | (2u << 8) | (1u << 6);
+
+  const uint32_t txWord = (static_cast<uint32_t>(chip) << 1) |
+                          (static_cast<uint32_t>(reg) << 8) |
+                          (static_cast<uint32_t>(val) << 16);
+  wr(gI2c2, 0x100, txWord);
+  wr(gI2c2, 0x1c, 0x7fu);
+  wr(gI2c2, 0x18, 1u << 4);
+  wr(gI2c2, 0x00, 1u | (1u << 3) | cfg); // Mode TX (0)
+  if (i2c2Wait(1u << 4)) { wr(gI2c2, 0x00, 0); return false; }
+  wr(gI2c2, 0x00, rd(gI2c2, 0x00) & ~(1u << 3));
+
+  wr(gI2c2, 0x18, (1u << 2) | (1u << 6)); // MBTF | NAK
+  wr(gI2c2, 0x10, 3u);
+  const int r = i2c2Wait(1u << 2, 1u << 6);
+  i2c2StopLocked(cfg);
+  return r == 0;
+}
+
+uint32_t probeRk8602Locked(bool ensureMin825Mv) {
+  if (!ensureI2c2Locked()) return 0;
+  uint8_t idReg = 0;
+  if (!i2c2ReadRegsLocked(0x42, 0x03, &idReg, 1)) return gNpuRailMv;
+  const uint32_t dieId = idReg & 0x0fu;
+  gNpuDieId = dieId;
+  if (dieId == 10u) {
+    uint8_t r0 = 0, r6 = 0;
+    if (!i2c2ReadRegsLocked(0x42, 0x00, &r0, 1) || !i2c2ReadRegsLocked(0x42, 0x06, &r6, 1)) return gNpuRailMv;
+    uint32_t uv = 500000u + 6250u * static_cast<uint32_t>(r6);
+    bool en = (r0 & 0x80u) != 0;
+    if (ensureMin825Mv && (!en || uv < 825000u)) {
+      if (uv < 825000u) (void)i2c2WriteRegLocked(0x42, 0x06, 52u); // 825 mV
+      if (!en) (void)i2c2WriteRegLocked(0x42, 0x00, static_cast<uint8_t>(r0 | 0x80u));
+      IODelay(300);
+      (void)i2c2ReadRegsLocked(0x42, 0x00, &r0, 1);
+      (void)i2c2ReadRegsLocked(0x42, 0x06, &r6, 1);
+      uv = 500000u + 6250u * static_cast<uint32_t>(r6);
+      en = (r0 & 0x80u) != 0;
+    }
+    gNpuRailEn = en ? 1u : 0u;
+    gNpuRailMv = uv / 1000u;
+    return gNpuRailMv;
+  }
+  if (dieId == 8u) {
+    uint8_t r0 = 0;
+    if (!i2c2ReadRegsLocked(0x42, 0x00, &r0, 1)) return gNpuRailMv;
+    uint32_t uv = 712500u + 12500u * static_cast<uint32_t>(r0 & 0x3fu);
+    bool en = (r0 & 0x80u) != 0;
+    if (ensureMin825Mv && (!en || uv < 825000u)) {
+      const uint8_t target = static_cast<uint8_t>(0x80u | (r0 & 0x40u) | 9u); // 825 mV
+      (void)i2c2WriteRegLocked(0x42, 0x00, target);
+      IODelay(300);
+      (void)i2c2ReadRegsLocked(0x42, 0x00, &r0, 1);
+      uv = 712500u + 12500u * static_cast<uint32_t>(r0 & 0x3fu);
+      en = (r0 & 0x80u) != 0;
+    }
+    gNpuRailEn = en ? 1u : 0u;
+    gNpuRailMv = uv / 1000u;
+    return gNpuRailMv;
+  }
+  return gNpuRailMv;
+}
+
+unsigned decodeBcd(uint8_t v) { return (v & 0x0fu) + ((v >> 4) * 10u); }
+
+bool readHym8563Locked() {
+  uint8_t b[7] = {};
+  if (!i2c2ReadRegsLocked(0x51, 0x02, b, 7)) return false;
 
   const bool vlLow = (b[0] & 0x80u) != 0;
   const unsigned sec  = decodeBcd(b[0] & 0x7fu);
@@ -261,38 +428,65 @@ bool readHym8563() {
   return true;
 }
 
+void ensureLocks() {
+  if (!gSensorLock) gSensorLock = IOLockAlloc();
+  if (!gI2c2Lock) gI2c2Lock = IOLockAlloc();
+}
+
 void sensorsWorkerMain(void *, wait_result_t) {
-  gCru = reinterpret_cast<volatile uint32_t *>(ml_io_map(kCruPhys, 0x1000));
-  gIoc = reinterpret_cast<volatile uint32_t *>(ml_io_map(kBusIocPhys, 0x1000));
-  if (!gCru || !gIoc) {
+  if (!ensureCoreMapped()) {
     thread_terminate(current_thread());
     return;
   }
   const bool tsOk  = initTsadc();
+  const bool sarOk = initSaradc();
   const bool pwmOk = initPwm11Fan();
-  const bool i2cOk = initI2c2();
-  if (tsOk) sampleTemperatures();
-  if (pwmOk) setFanDuty(targetFanDutyForTemp(gTempMaxMilli));
-  if (i2cOk) (void)readHym8563();
+  initStatusLeds();
 
-  printf("rk3588-sensors: TSADC=%s (soc=%d.%dC big0=%d.%dC big1=%d.%dC lit=%d.%dC gpu=%d.%dC) PWM11_fan=%u/255 HYM8563_RTC=%s\n",
+  if (tsOk) sampleTemperatures();
+  if (sarOk) sampleSaradc();
+  if (pwmOk) setFanDuty(targetFanDutyForTemp(gTempMaxMilli));
+
+  IOLockLock(gI2c2Lock);
+  const bool i2cOk = ensureI2c2Locked();
+  if (i2cOk) {
+    (void)readHym8563Locked();
+    (void)probeRk8602Locked(false);
+  }
+  IOLockUnlock(gI2c2Lock);
+
+  printf("rk3588-sensors: TSADC=%s (soc=%d.%dC big0=%d.%dC gpu=%d.%dC) SARADC=%s (hw_id=%umV rec_key=%umV) NPU_rail=%umV PWM11=%u/255 RTC=%s\n",
          tsOk ? "OK" : "FAIL",
          gTempMilli[0] / 1000, (gTempMilli[0] % 1000) / 100,
          gTempMilli[1] / 1000, (gTempMilli[1] % 1000) / 100,
-         gTempMilli[2] / 1000, (gTempMilli[2] % 1000) / 100,
-         gTempMilli[3] / 1000, (gTempMilli[3] % 1000) / 100,
          gTempMilli[5] / 1000, (gTempMilli[5] % 1000) / 100,
-         gFanDuty, gRtcIso);
+         sarOk ? "OK" : "FAIL", gSaradcMv[0], gSaradcMv[1],
+         gNpuRailMv, gFanDuty, gRtcIso);
 
   for (;;) {
     IOSleep(5000);
     if (tsOk) sampleTemperatures();
+    if (sarOk) sampleSaradc();
     if (pwmOk) setFanDuty(targetFanDutyForTemp(gTempMaxMilli));
-    if (i2cOk) (void)readHym8563();
+    toggleHeartbeatLed();
+    IOLockLock(gI2c2Lock);
+    if (i2cOk) {
+      (void)readHym8563Locked();
+      (void)probeRk8602Locked(false);
+    }
+    IOLockUnlock(gI2c2Lock);
   }
 }
 
 }  // namespace
+
+extern "C" uint32_t firefly_sensors_ensure_npu_rail(void) {
+  ensureLocks();
+  IOLockLock(gI2c2Lock);
+  const uint32_t mv = probeRk8602Locked(true);
+  IOLockUnlock(gI2c2Lock);
+  return mv;
+}
 
 extern "C" size_t firefly_sensors_format(char *buf, size_t cap) {
   if (!buf || cap < 64) return 0;
@@ -300,13 +494,19 @@ extern "C" size_t firefly_sensors_format(char *buf, size_t cap) {
   if (gSensorLock) IOLockLock(gSensorLock);
   strlcpy(rtcCopy, gRtcIso, sizeof rtcCopy);
   if (gSensorLock) IOLockUnlock(gSensorLock);
+  const unsigned recBtn = (gSaradcReady && gSaradcMv[1] < 150u) ? 1u : 0u;
   int n = snprintf(
       buf, cap,
-      "tsadc_ready=%d soc_mc=%d cpu_big0_mc=%d cpu_big1_mc=%d cpu_little_mc=%d center_mc=%d gpu_mc=%d npu_mc=%d max_mc=%d fan_pwm=%u/255 rtc=%s",
+      "tsadc_ready=%d soc_mc=%d cpu_big0_mc=%d cpu_big1_mc=%d cpu_little_mc=%d center_mc=%d gpu_mc=%d npu_mc=%d max_mc=%d "
+      "fan_pwm=%u/255 rtc=%s npu_rail_mv=%u npu_rail_en=%u saradc_ready=%d saradc_mv=[%u,%u,%u,%u,%u,%u,%u,%u] recovery_btn=%u leds=pwr:1,hb:%u",
       gTsadcReady ? 1 : 0,
       gTempMilli[0], gTempMilli[1], gTempMilli[2], gTempMilli[3],
       gTempMilli[4], gTempMilli[5], gTempMilli[6], gTempMaxMilli,
-      gFanDuty, rtcCopy);
+      gFanDuty, rtcCopy, gNpuRailMv, gNpuRailEn,
+      gSaradcReady ? 1 : 0,
+      gSaradcMv[0], gSaradcMv[1], gSaradcMv[2], gSaradcMv[3],
+      gSaradcMv[4], gSaradcMv[5], gSaradcMv[6], gSaradcMv[7],
+      recBtn, gLedHeartbeat);
   if (n < 0) return 0;
   return static_cast<size_t>(n) < cap ? static_cast<size_t>(n) : (cap - 1);
 }
@@ -315,7 +515,7 @@ extern "C" void firefly_sensors_start(void) {
   static bool started = false;
   if (started) return;
   started = true;
-  gSensorLock = IOLockAlloc();
+  ensureLocks();
   thread_t t = nullptr;
   if (kernel_thread_start(sensorsWorkerMain, nullptr, &t) == KERN_SUCCESS) {
     thread_set_thread_name(t, "rk3588-sensors");

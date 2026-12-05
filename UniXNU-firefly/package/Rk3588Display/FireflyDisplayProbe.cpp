@@ -31,6 +31,7 @@ extern "C" void firefly_sensors_start(void);
 extern "C" void rk3588_dvfs_start(void);
 extern "C" void firefly_trng_start(void);
 extern "C" void firefly_usb_host_start(void);
+extern "C" void firefly_npu_start(void);
 extern "C" void firefly_hid_static_init(void) __asm__("__GLOBAL__sub_I_FireflyHid.cpp");
 extern "C" IOService *firefly_hid_create_and_start(void);
 
@@ -426,7 +427,7 @@ void native_legacy_display_probe(void) {
     PE_Video video = {};
     int vret = PE_current_console(&video);
     IOLog("FireflyDisplay: PE_current_console ret=%d base=0x%lx %lux%lu depth=%lu row=%lu disp=%lu rot=%lu\n",
-          vret, video.v_baseAddr, video.v_width, video.v_height, video.v_depth, video.v_rowBytes, video.v_display, video.v_rotate);
+          vret, video.v_baseAddr, video.v_width, video.v_height, video.v_depth, video.v_rowBytes, video.v_display, (unsigned long)video.v_rotate);
     if (vret || !video.v_baseAddr || !video.v_width || !video.v_height || video.v_depth != 32) return;
 
     IOService *display = native_legacy_display_allocate();
@@ -587,6 +588,7 @@ void native_legacy_display_late_probe(void) {
     rk3588_dvfs_start();
     firefly_trng_start();
     firefly_usb_host_start();
+    firefly_npu_start();
     firefly_audio_start();
 }
 }
