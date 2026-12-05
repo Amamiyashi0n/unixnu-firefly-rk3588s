@@ -11,3 +11,4 @@ Native macOS Sequoia 15.8.3 (`24H241`) board environmental, analog-to-digital, s
   - **RK8602 (`0x42`, `vdd_npu_s0`)**: Live NPU voltage rail telemetry and on-demand `825 mV` enablement (`firefly_sensors_ensure_npu_rail()`).
 - **Board Status LEDs**: Steady `:power` LED (`GPIO1_PD5`) + 5 s `:user` heartbeat LED (`GPIO3_PC0`) via single-bit `HIWORD_UPDATE` writes.
 - **Telemetry**: Exported via `sysctl debug.firefly_sensors`.
+- **PMU1GRF LPDDR4/4X DRAM Topology Telemetry:** Reads `PMU1GRF_OS_REG2` (`0xfd58a208`) and `PMU0_GRF_OS_REG2` (`0xfd588208`) to report DRAM type, active channel mask, and total bus width (`ddr=LPDDR4(ch=0xf,64b)`) in `sysctl debug.firefly_sensors`.

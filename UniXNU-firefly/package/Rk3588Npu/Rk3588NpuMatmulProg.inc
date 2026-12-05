@@ -1,5 +1,5 @@
 static constexpr unsigned kRktMatmulRegcmdWords = 132u;
-alignas(16) static const uint64_t kRktMatmulRegcmdTemplate[132] = {
+alignas(16) static const uint64_t __attribute__((section("__DATA_CONST,__const"))) kRktMatmulRegcmdTemplate[132] = {
   0x0201000000a21040ULL,  0x0201000000001104ULL,  0x0201000000001100ULL,  0x020100000000100cULL,
   0x10010000000e4004ULL,  0x20010000000e5004ULL,  0x020100000000100cULL,  0x0201000003401010ULL,
   0x0201000000091014ULL,  0x0201001000101020ULL,  0x0201001f00201024ULL,  0x0201000000101028ULL,

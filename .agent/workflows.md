@@ -1,5 +1,12 @@
 # Operational Workflows & Safety Rules
 
+## 0. Mandatory Hands-Free Recovery Rule (Minimize/Eliminate Manual Physical Resets)
+
+- **Hard Engineering Constraint:** Avoid requiring manual physical board `RESET` / power-cycle operations whenever software or hardware-watchdog automation can keep the loop 100% hands-free:
+  1. **Never probe raw MMIO / clocks in Safe Linux without arming `/dev/watchdog` (`dw_wdt`) first:** Safe Linux (`Image-5.10.198` via `booti`) leaves `dw_wdt` idle unless `/dev/watchdog` is opened; any risky register probe in Safe Linux MUST open `/dev/watchdog` beforehand so an APB/AXI bus hang auto-resets into U-Boot within ~30 s instead of halting the SoC.
+  2. **Prefer lazy `ioctl` hardware bring-up inside macOS Sequoia:** Defer new accelerator/peripheral MMIO bring-up to on-demand userland `ioctl` calls inside macOS (rather than early boot threads before `firefly-adbd`), where UEFI's armed 30 s `dw_wdt` + `wdt-kick=1800` and instant ARM PSCI `SYSTEM_RESET` (`/sbin/reboot -n -q`, `< 0.35 s`) guarantee automatic recovery and remote re-flashing without physical intervention.
+  3. **Always verify Safe Linux flashing with an armed U-Boot edge catcher:** Trigger reboots via `/sbin/reboot -n -q` while holding `/dev/ttyUSB0` (`1.5 Mbps`) pre-opened so U-Boot `=>` is caught deterministically on the first boot cycle; if host `adb` bulk transfers ever stall on `usb:1-4`, issue `ioctl(fd, USBDEVFS_RESET, 0)` + `adb kill-server && adb start-server` on the Linux host (~2.5 s) rather than rebooting the board.
+
 ## 1. Safety Rules (Critical)
 
 1. **Never mount `mmcblk0p7` in Linux:** `mmcblk0p7` holds the sealed macOS `SHNGROOT` APFS container. Always boot Safe Linux with `/rk-kernel-no-userdata.dtb` and verify `mount | grep mmcblk0p7` is empty before touching `/boot`.
@@ -52,13 +59,14 @@ Output: `uefi-firefly/out/launcher-sequoia-hdmi/uefi-launcher.img` (5,251,560 by
 
 ## 5. Built-in Diagnostics
 
+- `/usr/local/bin/firefly-vpu-bench [iters]` & `sysctl debug.firefly_vpu` — standalone 1-core & 4-core parallel RK3588S `VEPU121` (`0xfdba0000..0xfdbac000`) hardware JPEG encode + Apple `ImageIO`/`CoreGraphics` decode & PSNR verification (`ALL_FIREFLY_VEPU121_QUAD_CHECKS_PASSED`).
 - `/usr/local/bin/firefly-rga-bench [iters]` & `sysctl debug.firefly_rga` — standalone 1-core & 2-core parallel RK3588S RGA3 (`0xfdb60000`/`0xfdb70000`) 2D hardware blit/CSC verification (`ALL_FIREFLY_RGA3_DUALCORE_CHECKS_PASSED`).
 - `/usr/local/bin/firefly-npu-bench [iters]` & `sysctl debug.firefly_npu` — standalone 1-core & 3-core parallel RK3588S RKNPU (`0xfdab0000..0xfdad0000`) INT8 hardware MatMul verification (`ALL_FIREFLY_RKNPU_3CORE_CHECKS_PASSED`).
 - `sysctl debug.firefly_trng` & `dd if=/dev/hwrandom bs=256 count=16` — live hardware TRNGv1 (`0xfe378000`) FIPS 140-2 self-test & entropy stream diagnostics, plus `/usr/bin/pmset -g assertions` to verify `Firefly RK3588S Always-On` (`0x43=CPU,DSPLY`).
 - `sysctl debug.firefly_usb` & `/dev/usb_disk0` — live USB 3.0 `xHCI 1.10` (`0xfcd00000`, `noop_dma_ok=2`), Companion-Safe `EHCI0`, and `BOT` SCSI Mass Storage telemetry.
 - `/usr/local/bin/firefly-audio-bench` — standalone end-to-end CoreAudio HAL + I2S0 48 kHz benchmark.
 - `sysctl debug.firefly_dvfs` — live 3-cluster CPU (`cpub01`, `cpub23`, `cpul`) & `DSU` frequencies/voltages, throttle steps, and modeled dynamic power savings.
-- `sysctl debug.firefly_sensors` — 7-channel TSADC temperatures, PWM11 fan duty & HYM8563 UTC RTC.
+- `sysctl debug.firefly_sensors` — 7-channel TSADC temperatures, 8-channel SARADCv2 voltages, non-secure OTPC silicon binning (`0x3588S`), PMU1GRF DRAM topology (`ddr=LPDDR4(ch=0xf,64b)`), PWM11 fan duty & HYM8563 UTC RTC.
 - **CoreAudio Console Session Note:** Once `UID 501` logs into Aqua (`/dev/console` owned by `501`), macOS `coreaudiod` enforces active-console UID ownership on `AudioDeviceStart`; run desktop audio checks inside the `gui/501` session (e.g. `LaunchAgents` or `Terminal.app`) rather than as `UID 0` under `firefly-adbd`.
 - `/usr/local/bin/mali-vk-bench` — end-to-end native PanVK Vulkan 1.4.354 compute + 1080p graphics + Metal-over-Vulkan `'420v'` zero-copy video verification suite.
 - `/sbin/dmesg` — inspect `mali:` CSF slot/pool/mapping telemetry (`csg-sr`, `wc-recycle`, `vk(...)`, `vk-ycbcr(...)`) and `FireflyVop:` flip counters.

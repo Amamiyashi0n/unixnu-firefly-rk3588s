@@ -22,7 +22,8 @@ constexpr uint64_t kCruPhys    = 0xfd7c0000ULL;
 constexpr uint64_t kBusIocPhys = 0xfd5f8000ULL;
 constexpr uint64_t kTsadcPhys  = 0xfec00000ULL;
 constexpr uint64_t kSaradcPhys = 0xfec10000ULL;
-constexpr uint64_t kOtpPhys    = 0xfecc0000ULL; // Non-secure OTPC (chip code, rev & 6-domain leakage)
+constexpr uint64_t kOtpPhys     = 0xfecc0000ULL; // Non-secure OTPC (chip code, rev & 6-domain leakage)
+constexpr uint64_t kPmu1GrfPhys = 0xfd58a000ULL; // PMU1GRF OS_REG2..4 DRAM topology
 constexpr uint64_t kGpio1Phys  = 0xfec20000ULL; // GPIO1_PD5 (:power LED, pin 29)
 constexpr uint64_t kGpio3Phys  = 0xfec40000ULL; // GPIO3_PC0 (:user LED, pin 16)
 constexpr uint64_t kPwm11Phys  = 0xfebe0030ULL; // PWM2 bank (0xfebe0000) ch 3 = PWM11
@@ -88,6 +89,10 @@ volatile uint32_t gOtpChipCode = 0;
 volatile char gOtpSpecChar = 'S';
 volatile uint32_t gOtpCpuVer = 0;
 volatile uint32_t gOtpLeakage[6] = {}; // b0, b1, lit, gpu, npu, log (mA)
+volatile bool gDdrInfoReady = false;
+const char *gDdrTypeStr = "unknown";
+volatile uint32_t gDdrChMask = 0;
+volatile uint32_t gDdrBusBits = 0;
 char gRtcIso[32] = "unavailable";
 IOLock *gSensorLock = nullptr;
 IOLock *gI2c2Lock = nullptr;
@@ -242,6 +247,42 @@ bool initAndReadOtp() {
   gOtpLeakage[5] = bytes[0x1a]; // log
   gOtpReady = (gOtpChipCode != 0);
   return gOtpReady;
+}
+
+
+bool initAndReadDdrInfo() {
+  volatile uint32_t *pmuGrf = reinterpret_cast<volatile uint32_t *>(ml_io_map(kPmu1GrfPhys, 0x1000));
+  if (!pmuGrf) return false;
+  const uint32_t reg2 = rd(pmuGrf, 0x208u);
+  const uint32_t reg3 = rd(pmuGrf, 0x20cu);
+  const uint32_t reg4 = rd(pmuGrf, 0x210u);
+  uint32_t dtype = (reg2 >> 13) & 0x7u;
+  if (((reg3 >> 28) & 0xfu) >= 3u) {
+    dtype |= ((reg3 >> 12) & 0x3u) << 3;
+  }
+  switch (dtype) {
+    case 3u: gDdrTypeStr = "DDR3"; break;
+    case 6u: gDdrTypeStr = "LPDDR3"; break;
+    case 7u: gDdrTypeStr = "LPDDR4"; break;
+    case 8u: gDdrTypeStr = "LPDDR4X"; break;
+    case 9u: gDdrTypeStr = "LPDDR5"; break;
+    default: gDdrTypeStr = "DRAM"; break;
+  }
+  const uint32_t chMask = ((reg2 >> 28) & 0x3u) | (((reg4 >> 28) & 0x3u) << 2);
+  const uint32_t bwBytes[4] = {
+    (((reg2 >> 2)  & 0x3u) == 0u) ? 4u : 2u,
+    (((reg2 >> 18) & 0x3u) == 0u) ? 4u : 2u,
+    (((reg4 >> 2)  & 0x3u) == 0u) ? 4u : 2u,
+    (((reg4 >> 18) & 0x3u) == 0u) ? 4u : 2u,
+  };
+  uint32_t totalBits = 0u;
+  for (unsigned c = 0; c < 4u; ++c) {
+    if (chMask & (1u << c)) totalBits += bwBytes[c] * 8u;
+  }
+  gDdrChMask = chMask;
+  gDdrBusBits = totalBits;
+  gDdrInfoReady = (chMask != 0u);
+  return gDdrInfoReady;
 }
 
 void initStatusLeds() {
@@ -494,7 +535,9 @@ void sensorsWorkerMain(void *, wait_result_t) {
   const bool sarOk = initSaradc();
   const bool pwmOk = initPwm11Fan();
   const bool otpOk = initAndReadOtp();
+  const bool ddrOk = initAndReadDdrInfo();
   (void)otpOk;
+  (void)ddrOk;
   initStatusLeds();
 
   if (tsOk) sampleTemperatures();
@@ -552,7 +595,7 @@ extern "C" size_t firefly_sensors_format(char *buf, size_t cap) {
   int n = snprintf(
       buf, cap,
       "tsadc_ready=%d soc_mc=%d cpu_big0_mc=%d cpu_big1_mc=%d cpu_little_mc=%d center_mc=%d gpu_mc=%d npu_mc=%d max_mc=%d "
-      "fan_pwm=%u/255 rtc=%s npu_rail_mv=%u npu_rail_en=%u saradc_ready=%d saradc_mv=[%u,%u,%u,%u,%u,%u,%u,%u] recovery_btn=%u leds=pwr:1,hb:%u otp_ready=%d chip=0x%04x%c rev=0x%02x lkg_ma=[%u,%u,%u,%u,%u,%u]",
+      "fan_pwm=%u/255 rtc=%s npu_rail_mv=%u npu_rail_en=%u saradc_ready=%d saradc_mv=[%u,%u,%u,%u,%u,%u,%u,%u] recovery_btn=%u leds=pwr:1,hb:%u otp_ready=%d chip=0x%04x%c rev=0x%02x lkg_ma=[%u,%u,%u,%u,%u,%u] ddr=%s(ch=0x%x,%ub)",
       gTsadcReady ? 1 : 0,
       gTempMilli[0], gTempMilli[1], gTempMilli[2], gTempMilli[3],
       gTempMilli[4], gTempMilli[5], gTempMilli[6], gTempMaxMilli,
@@ -560,7 +603,7 @@ extern "C" size_t firefly_sensors_format(char *buf, size_t cap) {
       gSaradcReady ? 1 : 0,
       gSaradcMv[0], gSaradcMv[1], gSaradcMv[2], gSaradcMv[3],
       gSaradcMv[4], gSaradcMv[5], gSaradcMv[6], gSaradcMv[7],
-      recBtn, gLedHeartbeat, gOtpReady ? 1 : 0, gOtpChipCode, gOtpSpecChar, gOtpCpuVer, gOtpLeakage[0], gOtpLeakage[1], gOtpLeakage[2], gOtpLeakage[3], gOtpLeakage[4], gOtpLeakage[5]);
+      recBtn, gLedHeartbeat, gOtpReady ? 1 : 0, gOtpChipCode, gOtpSpecChar, gOtpCpuVer, gOtpLeakage[0], gOtpLeakage[1], gOtpLeakage[2], gOtpLeakage[3], gOtpLeakage[4], gOtpLeakage[5], gDdrTypeStr, gDdrChMask, gDdrBusBits);
   if (n < 0) return 0;
   return static_cast<size_t>(n) < cap ? static_cast<size_t>(n) : (cap - 1);
 }
