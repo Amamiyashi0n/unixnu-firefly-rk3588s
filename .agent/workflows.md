@@ -59,6 +59,7 @@ Output: `uefi-firefly/out/launcher-sequoia-hdmi/uefi-launcher.img` (5,251,560 by
 
 ## 5. Built-in Diagnostics
 
+- `/usr/local/bin/firefly-jpegd-bench [iters]` & `sysctl debug.firefly_jpegd` — standalone RK3588S `VDPU720` (`0xfdb90000`) hardware JPEG decode + 4-core `VEPU121 -> VDPU720` Silicon-to-Silicon round-trip & Apple `ImageIO` verification (`ALL_FIREFLY_JPEGD_VDPU720_CHECKS_PASSED`).
 - `/usr/local/bin/firefly-vpu-bench [iters]` & `sysctl debug.firefly_vpu` — standalone 1-core & 4-core parallel RK3588S `VEPU121` (`0xfdba0000..0xfdbac000`) hardware JPEG encode + Apple `ImageIO`/`CoreGraphics` decode & PSNR verification (`ALL_FIREFLY_VEPU121_QUAD_CHECKS_PASSED`).
 - `/usr/local/bin/firefly-rga-bench [iters]` & `sysctl debug.firefly_rga` — standalone 1-core & 2-core parallel RK3588S RGA3 (`0xfdb60000`/`0xfdb70000`) 2D hardware blit/CSC verification (`ALL_FIREFLY_RGA3_DUALCORE_CHECKS_PASSED`).
 - `/usr/local/bin/firefly-npu-bench [iters]` & `sysctl debug.firefly_npu` — standalone 1-core & 3-core parallel RK3588S RKNPU (`0xfdab0000..0xfdad0000`) INT8 hardware MatMul verification (`ALL_FIREFLY_RKNPU_3CORE_CHECKS_PASSED`).

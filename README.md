@@ -2,7 +2,7 @@
 
 Bare-metal **macOS Sequoia 15.8.3 (24H241)** porting workspace for the **Firefly ROC-RK3588S-PC V12** (RK3588S, 8 GiB LPDDR4x with `4064 MiB` high RAM bank, 64 GiB eMMC, no SPI NOR).
 
-## Current Milestone (2026-12-05, Probe 202)
+## Current Milestone (2026-12-05, Probe 203)
 
 - **EL0 `LDRAA`/`LDRAB` + `DIT` Soft-PAuth Fast Path, Cortex-A76 Scheduling & Full Aqua Desktop Session:** Boots macOS Sequoia 15.8.3 (24H241) autonomously on Firefly ROC-RK3588S-PC V12 (`xnu-11417.140.69`, 16 KiB ARM64e, `4064 MiB` high RAM) to macOS ADB online in **`74.1 s`** (`0` `armcpu` SMP warnings, 4x Cortex-A76 at `2,139–2,154 MHz` + A55 active) and logs into the full UID 501 Aqua desktop (`Finder`, `Dock`, `ControlCenter`, `Spotlight`, `NotificationCenter`, `WallpaperVideoExtension` `0.3%` steady CPU, `WindowServer` `0.0%–1.6%` steady CPU, `218 ms` interactive shell ping) using a 2,048-opcode `UDF #0xe800..0xefff` palette, 9-instruction PRF, 64B EL1 assembly fast paths, and `ptov_table`-safe EL0 `AT S1E0R` + `_pmap_valid_address` / `_phystokv` assembly fast paths for `retaa`/`retab`, `braa`/`blraa`, `pacia`/`autda`/`xpaci`, `ldraa`/`ldrab`, and ARMv8.4 `DIT`/`UAO`/`TCO`/`SSBS`/`SB`.
 - **Mali-G610 800 MHz Native Vulkan 1.4.354 (`PanVK`) & Zero-Copy `'420v'` Video:** Runs Mali-G610 at `800 MHz` (`NPLL`, `mali-pool=320` `160 x 2 MiB` aligned pool, per-`Group` hardware `CSG_STATE_SUSPEND` / `CSG_STATE_RESUME` in MCU `AS0` `0x04400000 + idx * 0x40000`, `>=2`-chunk tiler heaps with `0` `CS_TILER_OOM`, `0 ms` `sandbox_check` preflight skipping for background helpers, `64 MiB` 4K media import cache, and 1-queue-per-client PanVK init). Concurrent live unlocked desktop `/usr/local/bin/mali-vk-bench` passes all checks (`224.9 us` compute, **`2,617.1 FPS`** 1080p dynamic rendering, **`94.6 FPS`** linear & **`87.6 FPS`** `_sRGB` 1080p `'420v'` zero-copy video with `YC planes 2 conv 0`, **`0` GPU stalls, `0` recoveries, `0` `fatal 0x49`, `0` MMU faults**).
@@ -18,12 +18,14 @@ Bare-metal **macOS Sequoia 15.8.3 (24H241)** porting workspace for the **Firefly
 
 - **Quad-Core VEPU121 Hardware JPEG Encoder Cluster & PMU1GRF DRAM Telemetry (`Rk3588Vpu`, `Rk3588Sensors`):** Brings up all 4 RK3588S `VEPU121` hardware JPEG encoder cores (`0xfdba0000..0xfdbac000`, `396 MHz`, 4x `rockchip,iommu-v2` `@ 0xfdba0800..0xfdbac800` over `kernel_map`-backed `0x30700000..0x307fffff`) with `/dev/rkvpu`, `sysctl debug.firefly_vpu`, and `/usr/local/bin/firefly-vpu-bench` (**`1,968.3–1,980.9 FPS` / `129.0–129.8 MPix/s`** 1-core & **`7,671.8–7,826.3 FPS` / `502.8–512.9 MPix/s` (`3.90x–3.95x` scaling)** 4-core parallel JFIF encoding, Apple `ImageIO`/`CoreGraphics` decode `PSNR = 41.49..49.31 dB`, `0` errors), plus `PMU1GRF` DRAM topology telemetry (`ddr=LPDDR4(ch=0xf,64b)`).
 
+- **VDPU720 Hardware JPEG Decoder & Silicon-to-Silicon Codec Pipeline (`Rk3588Jpegd`):** Drives RK3588S `VDPU720` (`rockchip,rkv-jpeg-decoder-v1`, `0xfdb90000`, `ver=0xdb1f0005`, `786 MHz`, `jpegd_mmu @ 0xfdb90480` over `kernel_map`-backed `0x30800000..0x308fffff`) with `/dev/rkjpegd`, `sysctl debug.firefly_jpegd`, and `/usr/local/bin/firefly-jpegd-bench` (`78–84 us` pure Silicon-to-Silicon `VEPU121 -> VDPU720` round-trip `PSNR = 48.73..49.38 dB` vs ground truth & `42.62..55.11 dB` vs Apple `ImageIO`, **`8,567.9–9,399.8 FPS` / `561.5–616.0 MPix/s` / `928.6 MiB/s` AXI** hardware JPEG decode, `0` errors).
+
 ## Repository Layout
 
 | Directory | Description |
 | --- | --- |
 | `uefi-firefly/` | Firefly `edk2-rk3588` platform, ARM64 Image launcher, DarwinBoot Sequoia/entropy/PAuth patches, and local `Vop2Dxe` override |
-| `UniXNU-firefly/` | Firefly board definitions, `firefly.dts`, Sequoia kernel driver packages (`Rk3588Display`, `Rk3588VopDirect`, `Rk3588Hid`, `Rk3588Emmc`, `Rk3588UsbAdb`, `Rk3588Gmac1`, `Rk3588Audio`, `Rk3588Sensors`, `Rk3588Dvfs`, `Rk3588Trng`, `Rk3588UsbHost`, `Rk3588Npu`, `Rk3588Rga`, `Rk3588Vpu`, `Mali`), and Sequoia root ADT injector |
+| `UniXNU-firefly/` | Firefly board definitions, `firefly.dts`, Sequoia kernel driver packages (`Rk3588Display`, `Rk3588VopDirect`, `Rk3588Hid`, `Rk3588Emmc`, `Rk3588UsbAdb`, `Rk3588Gmac1`, `Rk3588Audio`, `Rk3588Sensors`, `Rk3588Dvfs`, `Rk3588Trng`, `Rk3588UsbHost`, `Rk3588Npu`, `Rk3588Rga`, `Rk3588Vpu`, `Rk3588Jpegd`, `Mali`), and Sequoia root ADT injector |
 | `tools/` | UART2 (1.5 Mbps) board-control/staging scripts and QARMA5/PRF software PAuth implementation (`tools/pauth/`) |
 | `patches/` | Host toolchain compatibility patches |
 | `.agent/` | Agent handover docs covering architecture, operational workflows, safety rules, and progress/TODOs |
