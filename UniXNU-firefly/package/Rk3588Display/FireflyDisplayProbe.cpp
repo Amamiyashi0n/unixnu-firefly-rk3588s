@@ -37,6 +37,7 @@ extern "C" void firefly_vpu_start(void);
 extern "C" void firefly_jpegd_start(void);
 extern "C" void firefly_dma_start(void);
 extern "C" void firefly_rga2_start(void);
+extern "C" void firefly_iep_start(void);
 extern "C" void firefly_hid_static_init(void) __asm__("__GLOBAL__sub_I_FireflyHid.cpp");
 extern "C" IOService *firefly_hid_create_and_start(void);
 
@@ -599,6 +600,7 @@ void native_legacy_display_late_probe(void) {
     firefly_jpegd_start();
     firefly_dma_start();
     firefly_rga2_start();
+    firefly_iep_start();
     firefly_audio_start();
 }
 }

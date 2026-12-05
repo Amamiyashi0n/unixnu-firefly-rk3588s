@@ -70,6 +70,13 @@ off_t uio_offset(struct uio *a_uio);
 }
 
 namespace {
+const char __attribute__((section("__DATA_CONST,__const"))) kRga2Str0[] = "rk3588-rga2: RGA2 @ 0xfdb80000 ver=0x%x(%u.%u) clk=%uMHz pass=0x%x rktimer=%uHz\n";
+const char __attribute__((section("__DATA_CONST,__const"))) kRga2Str1[] = "rk3588-rga2: failed to allocate staging buffers or map 0x30b00000 carveout\n";
+const char __attribute__((section("__DATA_CONST,__const"))) kRga2Str2[] = "rk3588-rga2: /dev/rkrga2 registered (major=%d, lazy RGA2 + 24MHz RKTIMER armed)\n";
+const char __attribute__((section("__DATA_CONST,__const"))) kRga2Str3[] = "rkrga2";
+const char __attribute__((section("__DATA_CONST,__const"))) kRga2Str4[] = "firefly-no-rga2";
+const char __attribute__((section("__DATA_CONST,__const"))) kRga2Str5[] = "rk3588-rga2-init";
+const char __attribute__((section("__DATA_CONST,__const"))) kRga2Str6[] = "ready=%u version=0x%x(%u.%u) freq_mhz=%u boot_pass=0x%x timer_ready=%u timer_hz=%u timer_ticks=%llu total_ops=%u mpix_s=[fill:%u,blit:%u,blend:%u,csc:%u]";
 
 constexpr uint64_t kCruPhys      = 0xfd7c0000ULL;
 constexpr uint64_t kPmuPhys      = 0xfd8d8000ULL;
@@ -400,7 +407,7 @@ bool ensureHardwareInitializedLocked() {
     pass |= 8u;
   }
   gBootPassMask = pass;
-  printf("rk3588-rga2: RGA2 @ 0xfdb80000 ver=0x%x(%u.%u) clk=%uMHz pass=0x%x rktimer=%uHz\n",
+  printf(kRga2Str0,
          gHwVersion, gVerMajor, gVerMinor, gFreqMhz, gBootPassMask, gTimerHz);
   return true;
 }
@@ -585,14 +592,14 @@ void rga2InitMain(void *, wait_result_t) {
   gHeapOut = static_cast<uint8_t *>(IOMalloc(kSurfCap));
   gDmaVirt = reinterpret_cast<uint8_t *>(mapPhysKernelVa(kDmaPhysBase, kDmaPhysSize, kIOMapWriteCombineCache));
   if (!gMutex || !gHeapIn || !gHeapOut || !gDmaVirt) {
-    printf("rk3588-rga2: failed to allocate staging buffers or map 0x30b00000 carveout\n");
+    printf(kRga2Str1);
     thread_terminate(current_thread());
     return;
   }
   for (size_t z = 0; z < (kSurfCap * 2u) / 8u; ++z) reinterpret_cast<uint64_t *>(gHeapIn)[z] = 0ULL;
   for (size_t z = 0; z < kSurfCap / 8u; ++z) reinterpret_cast<uint64_t *>(gHeapOut)[z] = 0ULL;
   firefly_rga2_register_dev();
-  printf("rk3588-rga2: /dev/rkrga2 registered (major=%d, lazy RGA2 + 24MHz RKTIMER armed)\n", gDevMajor);
+  printf(kRga2Str2, gDevMajor);
   thread_terminate(current_thread());
 }
 
@@ -605,7 +612,7 @@ extern "C" void firefly_rga2_register_dev(void) {
   if (major < 0) major = cdevsw_add(-1, &gRkrga2Cdevsw);
   if (major >= 0) {
     gDevMajor = major;
-    (void)devfs_make_node((major << 24) | 0, 0, 0, 0, 0666, "rkrga2");
+    (void)devfs_make_node((major << 24) | 0, 0, 0, 0, 0666, kRga2Str3);
   }
 }
 
@@ -613,11 +620,11 @@ extern "C" void firefly_rga2_start(void) {
   static bool started = false;
   if (started) return;
   unsigned disable = 0;
-  if (PE_parse_boot_argn("firefly-no-rga2", &disable, sizeof(disable)) && disable == 1) return;
+  if (PE_parse_boot_argn(kRga2Str4, &disable, sizeof(disable)) && disable == 1) return;
   started = true;
   thread_t t = nullptr;
   if (kernel_thread_start(rga2InitMain, nullptr, &t) == KERN_SUCCESS && t) {
-    thread_set_thread_name(t, "rk3588-rga2-init");
+    thread_set_thread_name(t, kRga2Str5);
     thread_deallocate(t);
   }
 }
@@ -626,8 +633,7 @@ extern "C" unsigned long firefly_rga2_format(char *buf, unsigned long cap) {
   if (!buf || cap < 64u) return 0u;
   int n = snprintf(
       buf, cap,
-      "ready=%u version=0x%x(%u.%u) freq_mhz=%u boot_pass=0x%x timer_ready=%u timer_hz=%u "
-      "timer_ticks=%llu total_ops=%u mpix_s=[fill:%u,blit:%u,blend:%u,csc:%u]",
+      kRga2Str6,
       gReady, gHwVersion, gVerMajor, gVerMinor, gFreqMhz, gBootPassMask,
       gTimerReady, gTimerHz,
       static_cast<unsigned long long>(readMonotonicTimerTicks()),

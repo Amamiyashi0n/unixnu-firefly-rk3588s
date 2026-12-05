@@ -1,6 +1,6 @@
 # Operational Workflows & Safety Rules
 
-## 0. Mandatory Hands-Free Recovery Rule (尽量不要进行手动重启操作 / Zero Manual Physical Resets)
+## 0. Mandatory Hands-Free Recovery Rule (尽量不要我进行手动重启操作 / Zero Manual Physical Resets)
 
 - **Hard Engineering Mandate (`尽量不要进行手动重启操作` — applies permanently to all future milestones):** Never require manual physical board `RESET` button presses or power cycles; keep 100% of build, flash, boot, bring-up, and USB recovery loops automated in software + hardware watchdog:
   1. **Never access `status = "disabled"` or TrustZone/EL3-firewalled IP blocks:** Audit `inventory/firefly-live.dts` first and skip disabled/firewalled controllers (`crypto@fe370000`, `dfi@fe060000`, `decompress@fea80000`, `vepu@fdb50000`) that trigger synchronous EL3/SError bus halts.

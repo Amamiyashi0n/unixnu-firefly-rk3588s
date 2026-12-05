@@ -1,5 +1,7 @@
 # Architecture Overview
 
+> **Standing Architectural Invariant (`尽量不要我进行手动重启操作` / Zero Manual Physical Resets):** Every kernel driver, `< 4 GiB` DMA carveout (`kernel_map` via `IOMemoryDescriptor`, `0` B in `g_io_map`), lazy on-demand `ioctl` peripheral bring-up, UEFI `dw_wdt` watchdog feed, `< 0.35 s` ARM PSCI `SYSTEM_RESET` (`/sbin/reboot -n -q`), and single-step host `USBDEVFS_SETCONFIGURATION=0` recovery path is engineered so all current and future milestones run **100% hands-free without manual physical resets**.
+
 ## 1. Boot Chain (No SPI NOR)
 
 ```
@@ -91,3 +93,6 @@ BootROM -> eMMC idblock (SPL v1.13 / BL31 v1.44 / OP-TEE v1.15 / DDR v1.15)
 ### `RGA2` 2D Compositor/Rotator/CSC, `24 MHz` 64-Bit `RKTIMER` & 3-Stage Silicon Pipeline (`UniXNU-firefly/package/Rk3588Rga2/`)
 - **`RGA2` Master Command-Queue Engine (`Rk3588Rga2.cpp`):** Ungates `HCLK_RGA2`/`ACLK_RGA2`/`CLK_RGA2_CORE` (`CLKGATE_CON45` bits `7..9`, `CLKSEL_CON100` `GPLL / 2 = 594 MHz`) on `PD_VDPU` and drives `rga2 @ 0xfdb80000` (`ver=0x03263318` `3.2`) in direct `< 4 GiB` physical AXI Master mode (`RGA2_SYS_CTRL=0x26`, `RGA2_CMD_CTRL=(32<<14)|((N-1)<<3)|1`) over `kernel_map`-backed `< 4 GiB` write-combining carveout `0x30b00000..0x30bfffff` (`1 MiB`, `0` bytes in `g_io_map`), supporting solid fill, `0/90/180/270` orthogonal rotation, two-surface premultiplied Porter-Duff `SRC_OVER` alpha blend (`0x000ffff1` / `0x050b142c`), and full-range JFIF `BT.601` / `BT.709` `NV12 -> BGRA8888` CSC via `/dev/rkrga2` (`major=36`), `sysctl debug.firefly_rga2`, and `/usr/local/bin/firefly-rga2-bench`.
 - **Crystal-Locked `24 MHz` 64-Bit `RKTIMER` (`timer@feae0000`):** Selects `xin24m` (`CLKSEL_CON60` bit `2 = 0`), ungates `PCLK_BUSTIMER0` / `CLK_BUSTIMER0` (`CLKGATE_CON15` bits `12,14,15`), and runs `timer0` in 64-bit free-running mode with GIC IRQ masked (`CONTROL_REG=0x1`, `41.67 ns/tick`) for DVFS-invariant sub-microsecond hardware job profiling.
+
+### `IEPv2` Hardware Video Deinterlacer (`EEDI` & `MEMC` `I5O2`) & 4-Stage Silicon Pipeline (`UniXNU-firefly/package/Rk3588Iep/`)
+- **`IEPv2` Engine & `iep_mmu` (`Rk3588Iep.cpp`):** Ungates `HCLK_IEP2P0`/`ACLK_IEP2P0`/`CLK_IEP2P0_CORE` (`CLKGATE_CON45` bits `4..6`, `CLKSEL_CON99` `GPLL / 2 = 594 MHz`) on `PD_VDPU` (`rockchip,skip-pmu-idle-request`) and configures `iep_mmu @ 0xfdbb0800` (`rockchip,iommu-v2`, `0x19`) over `kernel_map`-backed `< 4 GiB` write-combining carveout `0x30c00000..0x30cfffff` (`1 MiB`, 32 KiB guard padding per surface preventing `I1O1T` boundary prefetch faults, `0` bytes in `g_io_map`). Supports `DIL_MODE_BYPASS` (`8`), 1-field Edge-Directed Spatial Deinterlacing (`EEDI` `I1O1T`/`I1O1B`), and 5-field Motion-Compensated Temporal Deinterlacing (`MEMC` `I5O2` with hardware 56-bin `MV` histogram `0x0480..0x04ec` and comb/pulldown counters `0x0400..0x0434`) via `/dev/rkiep` (`major=37`), `sysctl debug.firefly_iep`, and `/usr/local/bin/firefly-iep-bench`.
