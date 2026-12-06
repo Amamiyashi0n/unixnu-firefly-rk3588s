@@ -28,4 +28,4 @@ OUT="$PWD/out/launcher-sequoia-hdmi" tools/stub/build.sh
 - Verified on Firefly ROC-RK3588S-PC V12 with Probe 141 (`../inventory/sequoia-probe-141-hdmi-vopreset-20261130.log`).
 - Serial confirmed `[Firefly-VOP2] DCLK_VOP2 mux 0 -> 1`, `VOP update mode to: 1920x1080p60, type: HDMI0 for VP2`, `DclkRate = 148500(divide: 0)`, `DwHdmiQpSetup: Using DVI mode`, and `DARWINBOOT: video base=0xE6EE0000`.
 - HDMI0 output displayed full-screen 1920x1080 DarwinBoot and the macOS Sequoia 15.8.3 login screen (`Firefly macOS`).
-- Verified 100% hands-free cold boot (`59.9 s` to macOS Sequoia 15.8.3 ADB online under armed `BootWdt`) through Probe 207.
+- Verified 100% hands-free cold boot (`59.9 s` to macOS Sequoia 15.8.3 ADB online under armed `BootWdt`) through Probe 208 (including automatic `BootWdt` Tier-3 `bConfigurationValue=0` recovery and `60.3 s` cold boot).
