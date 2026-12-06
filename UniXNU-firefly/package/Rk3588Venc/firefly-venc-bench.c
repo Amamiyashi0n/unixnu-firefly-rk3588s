@@ -346,7 +346,7 @@ int main(int argc, char **argv) {
          info.hw_version[0], info.hw_version[1],
          info.mmu_status[0], info.mmu_status[1], info.mmu_status[2], info.mmu_status[3],
          info.boot_pass_mask, info.dma_phys_base, info.dma_phys_size / 1024u);
-  if (info.magic != FIREFLY_VENC_MAGIC || info.ready != 1u || info.core_mask != 0x3u || info.boot_pass_mask != 0x3ffu) {
+  if (info.magic != FIREFLY_VENC_MAGIC || info.ready != 1u || info.core_mask != 0x3u || info.boot_pass_mask != 0xfffu) {
     fprintf(stderr, "RKVENC v2 hardware bring-up check failed (pass=0x%x)!\n", info.boot_pass_mask);
     return 4;
   }

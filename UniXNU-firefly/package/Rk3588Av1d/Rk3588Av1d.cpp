@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Rk3588Av1d.cpp: Bare-Metal macOS Sequoia XNU Driver for RK3588S Dedicated AV1 Hardware Decoder
 //                 (av1d@fdc70000 VeriSilicon VPU981 + cache@fdc80000 + av1d_mmu@fdca0000 on PD_AV1,
-//                  396 MHz, 32 MiB <4 GiB WC carveout 0x36000000..0x37ffffff on kernel_map)
+//                  396 MHz, 96 MiB <4 GiB WC carveout 0x32000000 + 20 MiB WB stage 0x2e800000, 4K UHD GOP4)
 #include "Rk3588Av1d.h"
 #include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>
@@ -59,9 +59,9 @@ namespace {
 const char __attribute__((section("__DATA_CONST,__const"))) kAv1dStr0[] =
     "rk3588-av1d: VPU981 @ 0xfdc70000 id=0x%x build=0x%x syn=0x%x clk=%uMHz mmu_cfg=0x%x pass=0x%x major=%d\n";
 const char __attribute__((section("__DATA_CONST,__const"))) kAv1dStr1[] =
-    "rk3588-av1d: failed to allocate staging buffers or map 0x36000000 carveout\n";
+    "rk3588-av1d: failed to map 0x32000000 WC or 0x2e800000 WB carveout\n";
 const char __attribute__((section("__DATA_CONST,__const"))) kAv1dStr2[] =
-    "rk3588-av1d: /dev/rkav1d registered (major=%d, lazy VPU981 1080p KEY+GOP4 AV1 decoder armed)\n";
+    "rk3588-av1d: /dev/rkav1d registered (major=%d, lazy VPU981 4K UHD KEY+GOP4 AV1 decoder armed)\n";
 const char __attribute__((section("__DATA_CONST,__const"))) kAv1dStr3[] = "rkav1d";
 const char __attribute__((section("__DATA_CONST,__const"))) kAv1dStr4[] = "firefly-no-av1d";
 const char __attribute__((section("__DATA_CONST,__const"))) kAv1dStr5[] = "rk3588-av1d-init";
@@ -70,85 +70,92 @@ const char __attribute__((section("__DATA_CONST,__const"))) kAv1dStr6[] =
 const char __attribute__((section("__DATA_CONST,__const"))) kAv1dStrErr[] =
     "rk3588-av1d: err d=%u sta=0x%x axi=%u/%u pkt=%u\n";
 
-const uint32_t * const __attribute__((section("__DATA_CONST,__const"))) kDescRegs[6] = {
-  kAv1dRegs_0, kAv1dRegs_1, kAv1dRegs_2, kAv1dRegs_3, kAv1dRegs_4, kAv1dRegs_5
+const uint32_t * const __attribute__((section("__DATA_CONST,__const"))) kDescRegs[10] = {
+  kAv1dRegs_0, kAv1dRegs_1, kAv1dRegs_2, kAv1dRegs_3, kAv1dRegs_4,
+  kAv1dRegs_5, kAv1dRegs_6, kAv1dRegs_7, kAv1dRegs_8, kAv1dRegs_9
 };
-const uint8_t * const __attribute__((section("__DATA_CONST,__const"))) kDescTile[6] = {
-  kAv1dTile_0, kAv1dTile_1, kAv1dTile_2, kAv1dTile_3, kAv1dTile_4, kAv1dTile_5
+const uint8_t * const __attribute__((section("__DATA_CONST,__const"))) kDescTile[10] = {
+  kAv1dTile_0, kAv1dTile_1, kAv1dTile_2, kAv1dTile_3, kAv1dTile_4,
+  kAv1dTile_5, kAv1dTile_6, kAv1dTile_7, kAv1dTile_8, kAv1dTile_9
 };
-const uint8_t * const __attribute__((section("__DATA_CONST,__const"))) kDescGm[6] = {
-  kAv1dGm_0, kAv1dGm_1, kAv1dGm_2, kAv1dGm_3, kAv1dGm_4, kAv1dGm_5
+const uint8_t * const __attribute__((section("__DATA_CONST,__const"))) kDescGm[10] = {
+  kAv1dGm_0, kAv1dGm_1, kAv1dGm_2, kAv1dGm_3, kAv1dGm_4,
+  kAv1dGm_5, kAv1dGm_6, kAv1dGm_7, kAv1dGm_8, kAv1dGm_9
 };
 
-constexpr uint64_t kCruPhys      = 0xfd7c0000ULL;
-constexpr uint64_t kPmuPhys      = 0xfd8d8000ULL;
-constexpr uint64_t kVcdPhys      = 0xfdc70000ULL;
-constexpr uint64_t kCachePhys    = 0xfdc80000ULL;
-constexpr uint64_t kMmuPhys      = 0xfdca0000ULL;
-constexpr uint32_t kMmioPageSize = 0x00004000u;
+constexpr uint64_t kCruPhys       = 0xfd7c0000ULL;
+constexpr uint64_t kPmuPhys       = 0xfd8d8000ULL;
+constexpr uint64_t kVcdPhys       = 0xfdc70000ULL;
+constexpr uint64_t kCachePhys     = 0xfdc80000ULL;
+constexpr uint64_t kMmuPhys       = 0xfdca0000ULL;
+constexpr uint32_t kMmioPageSize  = 0x00004000u;
 
-constexpr uint32_t kDmaPhysBase  = 0x36000000u;
-constexpr uint32_t kDmaPhysSize  = 0x02000000u;
+constexpr uint32_t kDmaPhysBase   = 0x32000000u;
+constexpr uint32_t kDmaPhysSize   = 0x06000000u; /* 96 MiB WC */
 
-constexpr uint32_t kOffCdfKey    = 0x00004000u;
-constexpr uint32_t kOffCdfInter  = 0x00008000u;
-constexpr uint32_t kOffCdfOut    = 0x0000c000u;
-constexpr uint32_t kOffTileBase  = 0x00010000u;
-constexpr uint32_t kOffGmBase    = 0x00018000u;
-constexpr uint32_t kOffMcSync    = 0x0001e000u;
-constexpr uint32_t kOffFiltMem   = 0x00020000u;
-constexpr uint32_t kOffStrm      = 0x00080000u;
-constexpr uint32_t kOffPpOut     = 0x01300000u;
+constexpr uint32_t kOffCdfBase    = 0x00004000u;
+constexpr uint32_t kOffCdfOut     = 0x0001c000u;
+constexpr uint32_t kOffTileBase   = 0x00020000u;
+constexpr uint32_t kOffGmBase     = 0x00030000u;
+constexpr uint32_t kOffMcSync     = 0x0003c000u;
+constexpr uint32_t kOffFiltMem    = 0x00040000u;
+constexpr uint32_t kOffStrm       = 0x00100000u;
+constexpr uint32_t kOffPpOut      = 0x04500000u;
 
-constexpr uint32_t kMaxInBytes   = 0x00100000u;
-constexpr uint32_t kMaxOutBytes  = 1920u * 1080u * 3u / 2u;
+constexpr uint32_t kStagePhysBase = 0x2e800000u;
+constexpr uint32_t kStagePhysSize = 0x01400000u; /* 20 MiB WB-cached staging (0 B IOMalloc) */
+constexpr uint32_t kStageOutOff   = 0x00400000u;
+constexpr uint32_t kMaxInBytes    = 0x00400000u;
 
-constexpr uint32_t kPmuReq       = 0x010cu;
-constexpr uint32_t kPmuAck       = 0x0118u;
-constexpr uint32_t kPmuIdle      = 0x0120u;
-constexpr uint32_t kPmuPwr       = 0x014cu;
-constexpr uint32_t kPmuStatus    = 0x0180u;
-constexpr uint32_t kPmuMemPwr    = 0x01a0u;
-constexpr uint32_t kPmuMemSt     = 0x01f8u;
-constexpr uint32_t kPmuRepair    = 0x0290u;
+constexpr uint32_t kPmuReq        = 0x010cu;
+constexpr uint32_t kPmuAck        = 0x0118u;
+constexpr uint32_t kPmuIdle       = 0x0120u;
+constexpr uint32_t kPmuPwr        = 0x014cu;
+constexpr uint32_t kPmuStatus     = 0x0180u;
+constexpr uint32_t kPmuMemPwr     = 0x01a0u;
+constexpr uint32_t kPmuMemSt      = 0x01f8u;
+constexpr uint32_t kPmuRepair     = 0x0290u;
 
-IOLock             *gMutex       = nullptr;
-IOMemoryDescriptor *gCruDesc     = nullptr;
-IOMemoryMap        *gCruMap      = nullptr;
-IOMemoryDescriptor *gPmuDesc     = nullptr;
-IOMemoryMap        *gPmuMap      = nullptr;
-IOMemoryDescriptor *gVcdDesc     = nullptr;
-IOMemoryMap        *gVcdMap      = nullptr;
-IOMemoryDescriptor *gCacheDesc   = nullptr;
-IOMemoryMap        *gCacheMap    = nullptr;
-IOMemoryDescriptor *gMmuDesc     = nullptr;
-IOMemoryMap        *gMmuMap      = nullptr;
-IOMemoryDescriptor *gDmaDesc     = nullptr;
-IOMemoryMap        *gDmaMap      = nullptr;
+IOLock             *gMutex        = nullptr;
+IOMemoryDescriptor *gCruDesc      = nullptr;
+IOMemoryMap        *gCruMap       = nullptr;
+IOMemoryDescriptor *gPmuDesc      = nullptr;
+IOMemoryMap        *gPmuMap       = nullptr;
+IOMemoryDescriptor *gVcdDesc      = nullptr;
+IOMemoryMap        *gVcdMap       = nullptr;
+IOMemoryDescriptor *gCacheDesc    = nullptr;
+IOMemoryMap        *gCacheMap     = nullptr;
+IOMemoryDescriptor *gMmuDesc      = nullptr;
+IOMemoryMap        *gMmuMap       = nullptr;
+IOMemoryDescriptor *gDmaDesc      = nullptr;
+IOMemoryMap        *gDmaMap       = nullptr;
+IOMemoryDescriptor *gStageDesc    = nullptr;
+IOMemoryMap        *gStageMap     = nullptr;
 
-volatile uint8_t *gCru           = nullptr;
-volatile uint8_t *gPmu           = nullptr;
-volatile uint8_t *gVcd           = nullptr;
-volatile uint8_t *gCache         = nullptr;
-volatile uint8_t *gMmu           = nullptr;
-uint8_t          *gDmaVirt       = nullptr;
-uint8_t          *gHeapIn        = nullptr;
-uint8_t          *gHeapOut       = nullptr;
+volatile uint8_t *gCru            = nullptr;
+volatile uint8_t *gPmu            = nullptr;
+volatile uint8_t *gVcd            = nullptr;
+volatile uint8_t *gCache          = nullptr;
+volatile uint8_t *gMmu            = nullptr;
+uint8_t          *gDmaVirt        = nullptr;
+uint8_t          *gHeapIn         = nullptr;
+uint8_t          *gBounce         = nullptr;
+uint8_t          *gHeapOut        = nullptr;
 
-int      gDevMajor               = -1;
-bool     gHwInited               = false;
-uint32_t gReady                  = 0;
-uint32_t gClkMhz                 = 0;
-uint32_t gHwId                   = 0;
-uint32_t gHwBuildId              = 0;
-uint32_t gHwSynId                = 0;
-uint32_t gMmuCfg                 = 0;
-uint32_t gBootPassMask           = 0;
-volatile uint32_t gTotalFrames   = 0;
-uint32_t gLastFpsX10             = 0;
-uint32_t gLastMpixS              = 0;
-uint32_t gStagedInBytes          = 0;
-uint32_t gStagedOutBytes         = 0;
+int      gDevMajor                = -1;
+bool     gHwInited                = false;
+uint32_t gReady                   = 0;
+uint32_t gClkMhz                  = 0;
+uint32_t gHwId                    = 0;
+uint32_t gHwBuildId               = 0;
+uint32_t gHwSynId                 = 0;
+uint32_t gMmuCfg                  = 0;
+uint32_t gBootPassMask            = 0;
+volatile uint32_t gTotalFrames    = 0;
+uint32_t gLastFpsX10              = 0;
+uint32_t gLastMpixS               = 0;
+uint32_t gStagedInBytes           = 0;
+uint32_t gStagedOutBytes          = 0;
 
 inline uint32_t rd32(volatile uint8_t *base, uint32_t off) {
   uint32_t v;
@@ -177,22 +184,49 @@ void wcZero64(void *p, size_t bytes) {
   dsbSy();
 }
 
+void wcCopyAlignedSafe(uint8_t *dst, const uint8_t *src, size_t bytes) {
+  if (bytes == 0u) return;
+  if ((((uintptr_t)dst | (uintptr_t)src) & 7u) == 0u) {
+    uint64_t *d64 = reinterpret_cast<uint64_t *>(dst);
+    const uint64_t *s64 = reinterpret_cast<const uint64_t *>(src);
+    const size_t n64 = bytes >> 3;
+    for (size_t i = 0; i < n64; ++i) d64[i] = s64[i];
+    for (size_t i = n64 << 3; i < bytes; ++i) dst[i] = src[i];
+    return;
+  }
+  size_t pos = 0u;
+  while (pos < bytes && (((uintptr_t)(dst + pos)) & 7u) != 0u) {
+    dst[pos] = src[pos];
+    ++pos;
+  }
+  const uint32_t sOff = static_cast<uint32_t>(((uintptr_t)(src + pos)) & 7u);
+  if (sOff == 0u) {
+    while (pos + 8u <= bytes) {
+      *reinterpret_cast<uint64_t *>(dst + pos) = *reinterpret_cast<const uint64_t *>(src + pos);
+      pos += 8u;
+    }
+  } else {
+    const uint32_t sh = sOff * 8u;
+    while (pos + 8u <= bytes) {
+      const uint64_t *al = reinterpret_cast<const uint64_t *>(((uintptr_t)(src + pos)) & ~7ULL);
+      *reinterpret_cast<uint64_t *>(dst + pos) = (al[0] >> sh) | (al[1] << (64u - sh));
+      pos += 8u;
+    }
+  }
+  while (pos < bytes) {
+    dst[pos] = src[pos];
+    ++pos;
+  }
+}
+
 void wcCopyToDma(uint8_t *dst, const uint8_t *src, size_t bytes) {
-  uint64_t *d64 = reinterpret_cast<uint64_t *>(dst);
-  const uint64_t *s64 = reinterpret_cast<const uint64_t *>(src);
-  const size_t n64 = bytes / 8u;
-  for (size_t i = 0; i < n64; ++i) d64[i] = s64[i];
-  for (size_t i = n64 * 8u; i < bytes; ++i) dst[i] = src[i];
+  wcCopyAlignedSafe(dst, src, bytes);
   dsbSy();
 }
 
 void wcCopyFromDma(uint8_t *dst, const uint8_t *src, size_t bytes) {
   dsbSy();
-  uint64_t *d64 = reinterpret_cast<uint64_t *>(dst);
-  const uint64_t *s64 = reinterpret_cast<const uint64_t *>(src);
-  const size_t n64 = bytes / 8u;
-  for (size_t i = 0; i < n64; ++i) d64[i] = s64[i];
-  for (size_t i = n64 * 8u; i < bytes; ++i) dst[i] = src[i];
+  wcCopyAlignedSafe(dst, src, bytes);
 }
 
 volatile uint8_t *mapPhysWindow(uint64_t pa, uint32_t sz, IOOptionBits cacheMode,
@@ -311,28 +345,30 @@ bool ensureHwLocked() {
   gHwSynId   = rd32(gVcd, 310u * 4u);
   gMmuCfg    = rd32(gMmu, 0x01acu);
 
-  wcZero64(gDmaVirt + kOffCdfKey,   0x004000u);
-  wcZero64(gDmaVirt + kOffCdfInter, 0x004000u);
-  wcZero64(gDmaVirt + kOffCdfOut,   0x004000u);
-  wcZero64(gDmaVirt + kOffMcSync,   0x002000u);
-  wcZero64(gDmaVirt + kOffFiltMem,  0x040000u);
-  wcCopyToDma(gDmaVirt + kOffCdfKey,   kAv1dCdfKey,   sizeof(kAv1dCdfKey));
-  wcCopyToDma(gDmaVirt + kOffCdfInter, kAv1dCdfInter, sizeof(kAv1dCdfInter));
-  for (uint32_t d = 0; d < 6u; ++d) {
+  for (uint32_t ci = 0; ci < kAv1dNumCdfs; ++ci) {
+    wcZero64(gDmaVirt + kOffCdfBase + ci * 0x4000u, 0x4000u);
+    wcCopyToDma(gDmaVirt + kOffCdfBase + ci * 0x4000u, kAv1dCdfTables[ci], 12288u);
+  }
+  wcZero64(gDmaVirt + kOffCdfOut,  0x004000u);
+  wcZero64(gDmaVirt + kOffMcSync,  0x004000u);
+  wcZero64(gDmaVirt + kOffFiltMem, 0x080000u);
+  for (uint32_t d = 0; d < 10u; ++d) {
     wcZero64(gDmaVirt + kOffTileBase + d * 0x1000u, 0x1000u);
     wcZero64(gDmaVirt + kOffGmBase   + d * 0x1000u, 0x1000u);
     wcCopyToDma(gDmaVirt + kOffTileBase + d * 0x1000u, kDescTile[d], 32u);
     wcCopyToDma(gDmaVirt + kOffGmBase   + d * 0x1000u, kDescGm[d],   256u);
   }
 
-  gBootPassMask = (pdAv1 && gHwId != 0u) ? 0x7u : 0u;
-  gReady        = (gBootPassMask == 0x7u) ? 1u : 0u;
+  gBootPassMask = (pdAv1 && gHwId != 0u) ? 0xfu : 0u;
+  gReady        = (gBootPassMask == 0xfu) ? 1u : 0u;
   printf(kAv1dStr0, gHwId, gHwBuildId, gHwSynId, gClkMhz, gMmuCfg, gBootPassMask, gDevMajor);
   return (gReady == 1u);
 }
 
 void modeDims(uint32_t rm, uint32_t *outW, uint32_t *outH) {
-  if (rm == FIREFLY_AV1D_RES_1920x1080) {
+  if (rm == FIREFLY_AV1D_RES_3840x2160) {
+    *outW = 3840u; *outH = 2160u;
+  } else if (rm == FIREFLY_AV1D_RES_1920x1080) {
     *outW = 1920u; *outH = 1080u;
   } else if (rm == FIREFLY_AV1D_RES_640x360) {
     *outW = 640u;  *outH = 360u;
@@ -342,6 +378,9 @@ void modeDims(uint32_t rm, uint32_t *outW, uint32_t *outH) {
 }
 
 uint32_t selectDescIdx(uint32_t rm, uint32_t gopIdx) {
+  if (rm == FIREFLY_AV1D_RES_3840x2160) {
+    return 6u + (gopIdx & 3u);
+  }
   if (rm == FIREFLY_AV1D_RES_1920x1080) {
     return 2u + (gopIdx & 3u);
   }
@@ -382,7 +421,7 @@ bool extractFrameObu(const uint8_t *buf, uint32_t len, uint32_t gopIdx,
 bool runAv1DecodeHw(uint32_t descIdx, const uint8_t *pktPtr, uint32_t pktBytes,
                     bool stageStream, uint32_t *outIrq, uint32_t *outUs,
                     uint32_t *outAxiRd, uint32_t *outAxiWr) {
-  if (descIdx >= 6u || pktBytes == 0u || pktBytes > 0x1fc000u) return false;
+  if (descIdx >= 10u || pktBytes == 0u || pktBytes > 0x3fc000u) return false;
 
   if (stageStream) {
     const uint32_t padEnd = (pktBytes + 255u) & ~255u;
@@ -390,8 +429,8 @@ bool runAv1DecodeHw(uint32_t descIdx, const uint8_t *pktPtr, uint32_t pktBytes,
     for (uint32_t z = pktBytes; z < padEnd; ++z) gDmaVirt[kOffStrm + z] = 0u;
     wcZero64(gDmaVirt + kOffCdfOut, 0x3000u);
     wcZero64(gDmaVirt + kOffMcSync, 0x1000u);
-    if (descIdx <= 2u) {
-      wcZero64(gDmaVirt + kOffFiltMem, 0x30000u);
+    if (descIdx <= 2u || descIdx == 6u) {
+      wcZero64(gDmaVirt + kOffFiltMem, 0x60000u);
     }
   }
   dsbSy();
@@ -408,7 +447,7 @@ bool runAv1DecodeHw(uint32_t descIdx, const uint8_t *pktPtr, uint32_t pktBytes,
   wr32(gVcd, 0x0004u, r[1]);
 
   uint32_t sta = 0u;
-  const uint64_t dl = t0 + 100000ULL;
+  const uint64_t dl = t0 + 250000ULL;
   while (nowUs() < dl) {
     sta = rd32(gVcd, 0x0004u);
     if (sta & 0x7f000u) break;
@@ -450,33 +489,48 @@ int rkav1dStubMmap(dev_t, int64_t, int) { return -1; }
 void rkav1dStubStrategy(void *) {}
 
 int rkav1dRead(dev_t, struct uio *uio, int) {
-  if (!gMutex || !gHeapOut) return 6;
+  if (!gMutex || !gHeapOut || !gBounce) return 6;
   IOLockLock(gMutex);
-  const off_t off = uio_offset(uio);
+  off_t off = uio_offset(uio);
   user_ssize_t resid = uio_resid(uio);
   int err = 0;
   if (off >= 0 && static_cast<uint64_t>(off) < gStagedOutBytes && resid > 0) {
-    const uint32_t avail = gStagedOutBytes - static_cast<uint32_t>(off);
-    const int chunk = (resid < static_cast<user_ssize_t>(avail)) ? static_cast<int>(resid) : static_cast<int>(avail);
-    err = uiomove(reinterpret_cast<const char *>(gHeapOut + off), chunk, uio);
+    size_t rem = static_cast<size_t>(resid);
+    const size_t avail = gStagedOutBytes - static_cast<size_t>(off);
+    if (rem > avail) rem = avail;
+    while (rem > 0u && err == 0) {
+      const size_t step = (rem > 65536u) ? 65536u : rem;
+      wcCopyFromDma(gBounce, gHeapOut + off, step);
+      err = uiomove(reinterpret_cast<const char *>(gBounce), static_cast<int>(step), uio);
+      off += static_cast<off_t>(step);
+      rem -= step;
+    }
   }
   IOLockUnlock(gMutex);
   return err;
 }
 
 int rkav1dWrite(dev_t, struct uio *uio, int) {
-  if (!gMutex || !gHeapIn) return 6;
+  if (!gMutex || !gHeapIn || !gBounce) return 6;
   IOLockLock(gMutex);
-  const off_t off = uio_offset(uio);
+  const off_t startOff = uio_offset(uio);
+  off_t off = startOff;
   user_ssize_t resid = uio_resid(uio);
   int err = 0;
   if (off >= 0 && static_cast<uint64_t>(off) < kMaxInBytes && resid > 0) {
-    const uint32_t avail = kMaxInBytes - static_cast<uint32_t>(off);
-    const int chunk = (resid < static_cast<user_ssize_t>(avail)) ? static_cast<int>(resid) : static_cast<int>(avail);
-    err = uiomove(reinterpret_cast<char *>(gHeapIn + off), chunk, uio);
+    size_t rem = static_cast<size_t>(resid);
+    const size_t avail = kMaxInBytes - static_cast<size_t>(off);
+    if (rem > avail) rem = avail;
+    while (rem > 0u && err == 0) {
+      const size_t step = (rem > 65536u) ? 65536u : rem;
+      err = uiomove(reinterpret_cast<char *>(gBounce), static_cast<int>(step), uio);
+      if (err == 0) wcCopyToDma(gHeapIn + off, gBounce, step);
+      off += static_cast<off_t>(step);
+      rem -= step;
+    }
     if (err == 0) {
-      const uint32_t endPos = static_cast<uint32_t>(off) + static_cast<uint32_t>(chunk);
-      if (off == 0 || endPos > gStagedInBytes) gStagedInBytes = endPos;
+      const uint32_t endPos = static_cast<uint32_t>(off);
+      if (startOff == 0 || endPos > gStagedInBytes) gStagedInBytes = endPos;
     }
   } else {
     err = 22;
@@ -513,7 +567,7 @@ int rkav1dIoctl(dev_t, unsigned long cmd, char *data, int, struct proc *) {
     IOLockLock(gMutex);
     if (!ensureHwLocked()) { IOLockUnlock(gMutex); return 6; }
     FireflyAv1dDecodeReq *req = reinterpret_cast<FireflyAv1dDecodeReq *>(data);
-    const uint32_t rm     = (req->res_mode <= FIREFLY_AV1D_RES_1920x1080) ? req->res_mode : 0u;
+    const uint32_t rm     = (req->res_mode <= FIREFLY_AV1D_RES_3840x2160) ? req->res_mode : 0u;
     const uint32_t gopIdx = req->flags & 0xffffu;
     const uint32_t inLen  = (req->in_bytes != 0u && req->in_bytes <= kMaxInBytes) ? req->in_bytes : gStagedInBytes;
     const uint8_t *pktPtr = nullptr;
@@ -548,8 +602,8 @@ int rkav1dIoctl(dev_t, unsigned long cmd, char *data, int, struct proc *) {
     IOLockLock(gMutex);
     if (!ensureHwLocked()) { IOLockUnlock(gMutex); return 6; }
     FireflyAv1dBenchReq *req = reinterpret_cast<FireflyAv1dBenchReq *>(data);
-    const uint32_t rm     = (req->res_mode <= FIREFLY_AV1D_RES_1920x1080) ? req->res_mode : 0u;
-    const uint32_t gopLen = (rm == FIREFLY_AV1D_RES_1920x1080 && req->gop_len == 4u) ? 4u : 1u;
+    const uint32_t rm     = (req->res_mode <= FIREFLY_AV1D_RES_3840x2160) ? req->res_mode : 0u;
+    const uint32_t gopLen = ((rm == FIREFLY_AV1D_RES_1920x1080 || rm == FIREFLY_AV1D_RES_3840x2160) && req->gop_len == 4u) ? 4u : 1u;
     const uint32_t iters  = (req->frames == 0u) ? 1u : ((req->frames > 4096u) ? 4096u : req->frames);
     const uint32_t inLen  = (req->in_bytes != 0u && req->in_bytes <= kMaxInBytes) ? req->in_bytes : gStagedInBytes;
 
@@ -567,7 +621,7 @@ int rkav1dIoctl(dev_t, unsigned long cmd, char *data, int, struct proc *) {
       for (uint32_t z = plens[0]; z < padEnd; ++z) gDmaVirt[kOffStrm + z] = 0u;
       wcZero64(gDmaVirt + kOffCdfOut,  0x3000u);
       wcZero64(gDmaVirt + kOffMcSync,  0x1000u);
-      wcZero64(gDmaVirt + kOffFiltMem, 0x30000u);
+      wcZero64(gDmaVirt + kOffFiltMem, 0x60000u);
     }
 
     uint32_t w = 0u, h = 0u;
@@ -619,16 +673,18 @@ const struct cdevsw __attribute__((section("__DATA_CONST,__const"))) gRkav1dCdev
 void av1dInitMain(void *, wait_result_t) {
   IOSleep(5200);
   gMutex   = IOLockAlloc();
-  gHeapIn  = static_cast<uint8_t *>(IOMalloc(kMaxInBytes));
-  gHeapOut = static_cast<uint8_t *>(IOMalloc(kMaxOutBytes));
   gDmaVirt = const_cast<uint8_t *>(mapPhysWindow(kDmaPhysBase, kDmaPhysSize, kIOMapWriteCombineCache, &gDmaDesc, &gDmaMap));
-  if (!gMutex || !gHeapIn || !gHeapOut || !gDmaVirt) {
+  uint8_t *stageVirt = const_cast<uint8_t *>(mapPhysWindow(kStagePhysBase, kStagePhysSize, kIOMapWriteCombineCache, &gStageDesc, &gStageMap));
+  if (!gMutex || !gDmaVirt || !stageVirt) {
     printf(kAv1dStr1);
     thread_terminate(current_thread());
     return;
   }
-  for (size_t z = 0; z < kMaxInBytes / 8u; ++z)  reinterpret_cast<uint64_t *>(gHeapIn)[z]  = 0ULL;
-  for (size_t z = 0; z < kMaxOutBytes / 8u; ++z) reinterpret_cast<uint64_t *>(gHeapOut)[z] = 0ULL;
+  gBounce  = static_cast<uint8_t *>(IOMallocAligned(65536u, 64u));
+  if (!gBounce) { thread_terminate(current_thread()); return; }
+  gHeapIn  = stageVirt;
+  gHeapOut = stageVirt + kStageOutOff;
+  wcZero64(gHeapIn, kMaxInBytes);
   firefly_av1d_register_dev();
   printf(kAv1dStr2, gDevMajor);
   thread_terminate(current_thread());

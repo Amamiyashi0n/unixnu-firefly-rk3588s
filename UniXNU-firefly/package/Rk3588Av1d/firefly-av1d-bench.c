@@ -125,7 +125,7 @@ int main(int argc, char **argv) {
   printf("[1/9] /dev/rkav1d Info: magic=0x%08x ready=%u clk=%uMHz id=0x%08x build=0x%08x syn=0x%08x mmu_cfg=0x%x pass=0x%x dma=0x%08x(%uMiB)\n",
          inf.magic, inf.ready, inf.clk_mhz, inf.hw_id, inf.hw_build_id, inf.hw_syn_id,
          inf.mmu_cfg, inf.boot_pass_mask, inf.dma_phys_base, inf.dma_phys_size >> 20);
-  if (inf.magic != FIREFLY_AV1D_MAGIC || inf.ready != 1u || inf.boot_pass_mask != 0x7u) {
+  if (inf.magic != FIREFLY_AV1D_MAGIC || inf.ready != 1u || inf.boot_pass_mask != 0xfu) {
     fprintf(stderr, "FAIL: VPU981 not ready!\n");
     return 4;
   }
