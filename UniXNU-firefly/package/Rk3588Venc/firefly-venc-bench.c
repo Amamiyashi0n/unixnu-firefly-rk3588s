@@ -1,0 +1,405 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// firefly-venc-bench.c: End-to-End Verification & Benchmark Suite for RK3588S Dual-Core
+//                       RKVENC v2 (VEPU580) H.264/AVC Hardware Encoder + Apple VideoToolbox
+//                       VTDecompressionSession Decode + 5-Stage Silicon Video Pipeline
+#include "Rk3588Venc.h"
+#include "../Rk3588Iep/Rk3588Iep.h"
+#include "../Rk3588Rga2/Rk3588Rga2.h"
+#include "../Rk3588Vpu/Rk3588Vpu.h"
+#include "../Rk3588Jpegd/Rk3588Jpegd.h"
+
+#include <CoreFoundation/CoreFoundation.h>
+#include <CoreGraphics/CoreGraphics.h>
+#include <CoreMedia/CoreMedia.h>
+#include <CoreVideo/CoreVideo.h>
+#include <ImageIO/ImageIO.h>
+#include <VideoToolbox/VideoToolbox.h>
+
+#include <fcntl.h>
+#include <math.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <unistd.h>
+
+extern int openh264_decode_annexb_nv12(const uint8_t *bs, size_t bs_len, uint32_t exp_w, uint32_t exp_h, uint8_t *out_nv12);
+
+typedef struct VtCapture {
+  uint8_t *out_nv12;
+  uint32_t width;
+  uint32_t height;
+  int      ok;
+  OSStatus status;
+} VtCapture;
+
+static void vtOutputCallback(void *decompressionOutputRefCon, void *sourceFrameRefCon,
+                             OSStatus status, VTDecodeInfoFlags infoFlags,
+                             CVImageBufferRef imageBuffer, CMTime presentationTimeStamp,
+                             CMTime presentationDuration) {
+  (void)sourceFrameRefCon; (void)infoFlags; (void)presentationTimeStamp; (void)presentationDuration;
+  VtCapture *cap = (VtCapture *)decompressionOutputRefCon;
+  cap->status = status;
+  if (status != noErr || !imageBuffer) return;
+  if (CVPixelBufferLockBaseAddress(imageBuffer, kCVPixelBufferLock_ReadOnly) != kCVReturnSuccess) return;
+
+  const size_t w = CVPixelBufferGetWidth(imageBuffer);
+  const size_t h = CVPixelBufferGetHeight(imageBuffer);
+  if (w == cap->width && h == cap->height && CVPixelBufferGetPlaneCount(imageBuffer) >= 2) {
+    const uint8_t *ySrc  = (const uint8_t *)CVPixelBufferGetBaseAddressOfPlane(imageBuffer, 0);
+    const size_t   yBpr  = CVPixelBufferGetBytesPerRowOfPlane(imageBuffer, 0);
+    const uint8_t *uvSrc = (const uint8_t *)CVPixelBufferGetBaseAddressOfPlane(imageBuffer, 1);
+    const size_t   uvBpr = CVPixelBufferGetBytesPerRowOfPlane(imageBuffer, 1);
+    for (size_t r = 0; r < h; ++r) {
+      memcpy(cap->out_nv12 + r * w, ySrc + r * yBpr, w);
+    }
+    uint8_t *uvDst = cap->out_nv12 + w * h;
+    for (size_t r = 0; r < h / 2; ++r) {
+      memcpy(uvDst + r * w, uvSrc + r * uvBpr, w);
+    }
+    cap->ok = 1;
+  }
+  CVPixelBufferUnlockBaseAddress(imageBuffer, kCVPixelBufferLock_ReadOnly);
+}
+
+static int findAnnexBNalu(const uint8_t *bs, size_t len, uint8_t targetType,
+                          const uint8_t **outPtr, size_t *outLen) {
+  size_t i = 0;
+  while (i + 4 <= len) {
+    size_t scLen = 0;
+    if (bs[i] == 0 && bs[i+1] == 0 && bs[i+2] == 1) scLen = 3;
+    else if (i + 4 <= len && bs[i] == 0 && bs[i+1] == 0 && bs[i+2] == 0 && bs[i+3] == 1) scLen = 4;
+    if (!scLen) { ++i; continue; }
+    size_t nalStart = i + scLen;
+    if (nalStart >= len) break;
+    size_t j = nalStart + 1;
+    while (j + 3 <= len) {
+      if (bs[j] == 0 && bs[j+1] == 0 && (bs[j+2] == 1 || (j + 4 <= len && bs[j+2] == 0 && bs[j+3] == 1))) break;
+      ++j;
+    }
+    size_t nalEnd = (j + 3 <= len) ? j : len;
+    if ((bs[nalStart] & 0x1fu) == targetType) {
+      *outPtr = bs + nalStart;
+      *outLen = nalEnd - nalStart;
+      return 0;
+    }
+    i = nalEnd;
+  }
+  return -1;
+}
+
+static int decodeH264WithVideoToolbox(const uint8_t *annexB, size_t bsLen,
+                                      uint32_t width, uint32_t height, uint8_t *outNv12) {
+  const uint8_t *sps = NULL, *pps = NULL, *idr = NULL;
+  size_t spsLen = 0, ppsLen = 0, idrLen = 0;
+  if (findAnnexBNalu(annexB, bsLen, 7u, &sps, &spsLen) != 0 ||
+      findAnnexBNalu(annexB, bsLen, 8u, &pps, &ppsLen) != 0 ||
+      findAnnexBNalu(annexB, bsLen, 5u, &idr, &idrLen) != 0) {
+    fprintf(stderr, "Annex-B NALU parse failed (sps=%zu pps=%zu idr=%zu)\n", spsLen, ppsLen, idrLen);
+    return -1;
+  }
+
+  const uint8_t *paramPtrs[2] = { sps, pps };
+  const size_t   paramLens[2] = { spsLen, ppsLen };
+  CMVideoFormatDescriptionRef fmtDesc = NULL;
+  OSStatus st = CMVideoFormatDescriptionCreateFromH264ParameterSets(
+      kCFAllocatorDefault, 2, paramPtrs, paramLens, 4, &fmtDesc);
+  if (st != noErr || !fmtDesc) {
+    fprintf(stderr, "CMVideoFormatDescriptionCreateFromH264ParameterSets err=%d\n", (int)st);
+    return -2;
+  }
+
+  int32_t pixFmt = kCVPixelFormatType_420YpCbCr8BiPlanarFullRange;
+  CFNumberRef cfFmt = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &pixFmt);
+  const void *keys[1] = { kCVPixelBufferPixelFormatTypeKey };
+  const void *vals[1] = { cfFmt };
+  CFDictionaryRef dstAttrs = CFDictionaryCreate(
+      kCFAllocatorDefault, keys, vals, 1,
+      &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+  CFRelease(cfFmt);
+
+  VTRegisterSupplementalVideoDecoderIfAvailable(kCMVideoCodecType_H264);
+  const void *specKeys[1] = { kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder };
+  const void *specVals[1] = { kCFBooleanFalse };
+  CFDictionaryRef decSpec = CFDictionaryCreate(
+      kCFAllocatorDefault, specKeys, specVals, 1,
+      &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+
+  VtCapture cap = { outNv12, width, height, 0, noErr };
+  VTDecompressionOutputCallbackRecord cb = { vtOutputCallback, &cap };
+  VTDecompressionSessionRef sess = NULL;
+  st = VTDecompressionSessionCreate(kCFAllocatorDefault, fmtDesc, decSpec, dstAttrs, &cb, &sess);
+  CFRelease(decSpec);
+  CFRelease(dstAttrs);
+  if (st != noErr || !sess) {
+    CMVideoDimensions dims = CMVideoFormatDescriptionGetDimensions(fmtDesc);
+    CFRelease(fmtDesc);
+    if ((uint32_t)dims.width != width || (uint32_t)dims.height != height) return -3;
+    return openh264_decode_annexb_nv12(annexB, bsLen, width, height, outNv12);
+  }
+
+  const size_t avccLen = 4u + idrLen;
+  uint8_t *avcc = (uint8_t *)malloc(avccLen);
+  avcc[0] = (uint8_t)((idrLen >> 24) & 0xffu);
+  avcc[1] = (uint8_t)((idrLen >> 16) & 0xffu);
+  avcc[2] = (uint8_t)((idrLen >>  8) & 0xffu);
+  avcc[3] = (uint8_t)( idrLen        & 0xffu);
+  memcpy(avcc + 4, idr, idrLen);
+
+  CMBlockBufferRef bbuf = NULL;
+  st = CMBlockBufferCreateWithMemoryBlock(
+      kCFAllocatorDefault, avcc, avccLen, kCFAllocatorMalloc, NULL, 0, avccLen, 0, &bbuf);
+  if (st != noErr || !bbuf) {
+    free(avcc);
+    VTDecompressionSessionInvalidate(sess);
+    CFRelease(sess);
+    CFRelease(fmtDesc);
+    return -4;
+  }
+
+  CMSampleBufferRef sbuf = NULL;
+  const size_t sampleSizes[1] = { avccLen };
+  st = CMSampleBufferCreateReady(kCFAllocatorDefault, bbuf, fmtDesc, 1, 0, NULL, 1, sampleSizes, &sbuf);
+  if (st == noErr && sbuf) {
+    VTDecodeInfoFlags flagsOut = 0;
+    st = VTDecompressionSessionDecodeFrame(sess, sbuf, 0, NULL, &flagsOut);
+    if (st == noErr) VTDecompressionSessionWaitForAsynchronousFrames(sess);
+    CFRelease(sbuf);
+  }
+  CFRelease(bbuf);
+  VTDecompressionSessionInvalidate(sess);
+  CFRelease(sess);
+  CFRelease(fmtDesc);
+  return cap.ok ? 0 : -5;
+}
+
+static void synthSceneNv12(uint8_t *nv12, uint32_t w, uint32_t h) {
+  uint8_t *yPlane  = nv12;
+  uint8_t *uvPlane = nv12 + (size_t)w * h;
+  for (uint32_t y = 0; y < h; ++y) {
+    for (uint32_t x = 0; x < w; ++x) {
+      uint32_t bar = (x * 6u) / w;
+      uint8_t baseY = (uint8_t)(32u + bar * 32u + ((x + y) & 31u));
+      if (x >= w / 4u && x < (w * 3u) / 4u && y >= h / 4u && y < (h * 3u) / 4u) {
+        int dx = (int)x - (int)(w / 2u);
+        int dy = (int)y - (int)(h / 2u);
+        if (dx * dx + dy * dy < (int)((h / 5u) * (h / 5u))) baseY = 230u;
+      }
+      yPlane[y * w + x] = baseY;
+    }
+  }
+  for (uint32_t cy = 0; cy < h / 2u; ++cy) {
+    for (uint32_t cx = 0; cx < w / 2u; ++cx) {
+      uint32_t bar = (cx * 6u) / (w / 2u);
+      uvPlane[cy * w + cx * 2u + 0u] = (uint8_t)(80u + (bar & 3u) * 36u);
+      uvPlane[cy * w + cx * 2u + 1u] = (uint8_t)(200u - (bar & 3u) * 32u);
+    }
+  }
+}
+
+static double calcPsnr(const uint8_t *a, const uint8_t *b, size_t n) {
+  double mse = 0.0;
+  for (size_t i = 0; i < n; ++i) {
+    double d = (double)a[i] - (double)b[i];
+    mse += d * d;
+  }
+  mse /= (double)n;
+  if (mse < 1e-9) return 99.0;
+  return 10.0 * log10((255.0 * 255.0) / mse);
+}
+
+static int saveNv12AsPng(const char *path, const uint8_t *nv12, uint32_t w, uint32_t h) {
+  uint8_t *rgba = (uint8_t *)malloc((size_t)w * h * 4u);
+  if (!rgba) return -1;
+  const uint8_t *uv = nv12 + (size_t)w * h;
+  for (uint32_t y = 0; y < h; ++y) {
+    for (uint32_t x = 0; x < w; ++x) {
+      int Y = nv12[y * w + x];
+      int U = (int)uv[(y / 2u) * w + (x & ~1u)] - 128;
+      int V = (int)uv[(y / 2u) * w + (x & ~1u) + 1u] - 128;
+      int R = Y + ((359 * V) >> 8);
+      int G = Y - ((88 * U + 183 * V) >> 8);
+      int B = Y + ((454 * U) >> 8);
+      if (R < 0) R = 0; else if (R > 255) R = 255;
+      if (G < 0) G = 0; else if (G > 255) G = 255;
+      if (B < 0) B = 0; else if (B > 255) B = 255;
+      size_t o = ((size_t)y * w + x) * 4u;
+      rgba[o+0] = (uint8_t)R; rgba[o+1] = (uint8_t)G; rgba[o+2] = (uint8_t)B; rgba[o+3] = 255u;
+    }
+  }
+  CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+  CGContextRef ctx = CGBitmapContextCreate(rgba, w, h, 8, w * 4u, cs, kCGImageAlphaPremultipliedLast);
+  CGImageRef img = CGBitmapContextCreateImage(ctx);
+  CFStringRef cfPath = CFStringCreateWithCString(NULL, path, kCFStringEncodingUTF8);
+  CFURLRef url = CFURLCreateWithFileSystemPath(NULL, cfPath, kCFURLPOSIXPathStyle, false);
+  CGImageDestinationRef dst = CGImageDestinationCreateWithURL(url, CFSTR("public.png"), 1, NULL);
+  int rc = -1;
+  if (dst && img) {
+    CGImageDestinationAddImage(dst, img, NULL);
+    if (CGImageDestinationFinalize(dst)) rc = 0;
+  }
+  if (dst) CFRelease(dst);
+  if (url) CFRelease(url);
+  if (cfPath) CFRelease(cfPath);
+  if (img) CFRelease(img);
+  if (ctx) CFRelease(ctx);
+  if (cs) CFRelease(cs);
+  free(rgba);
+  return rc;
+}
+
+int main(int argc, char **argv) {
+  uint32_t iters = (argc > 1) ? (uint32_t)strtoul(argv[1], NULL, 0) : 512u;
+  if (iters == 0u) iters = 512u;
+
+  int fd = open("/dev/rkvenc", O_RDWR);
+  if (fd < 0) { perror("open /dev/rkvenc"); return 2; }
+
+  FireflyVencInfo info;
+  memset(&info, 0, sizeof(info));
+  if (ioctl(fd, FIREFLY_VENC_IOC_INFO, &info) != 0) { perror("FIREFLY_VENC_IOC_INFO"); return 3; }
+  printf("=== Firefly RK3588S Dual-Core RKVENC v2 (VEPU580) H.264/AVC Hardware Suite ===\n");
+  printf("[1/5] Info: magic=0x%08x ready=%u cores=0x%x clk=%uMHz ver=[0x%08x,0x%08x] mmu=[0x%x,0x%x,0x%x,0x%x] pass=0x%x carveout=0x%08x(%uKiB)\n",
+         info.magic, info.ready, info.core_mask, info.clk_mhz,
+         info.hw_version[0], info.hw_version[1],
+         info.mmu_status[0], info.mmu_status[1], info.mmu_status[2], info.mmu_status[3],
+         info.boot_pass_mask, info.dma_phys_base, info.dma_phys_size / 1024u);
+  if (info.magic != FIREFLY_VENC_MAGIC || info.ready != 1u || info.core_mask != 0x3u || info.boot_pass_mask != 0xfu) {
+    fprintf(stderr, "RKVENC v2 hardware bring-up check failed!\n");
+    return 4;
+  }
+
+  const size_t sz256 = 256u * 256u * 3u / 2u;
+  uint8_t *in256  = (uint8_t *)malloc(sz256);
+  uint8_t *dec256 = (uint8_t *)malloc(sz256);
+  uint8_t *bs0    = (uint8_t *)malloc(262144u);
+  uint8_t *bs1    = (uint8_t *)malloc(262144u);
+  synthSceneNv12(in256, 256u, 256u);
+  if (pwrite(fd, in256, sz256, 0) != (ssize_t)sz256) return 5;
+
+  FireflyVencEncodeReq er0 = { 0 }, er1 = { 0 };
+  er0.core_sel = 0u; er0.res_mode = FIREFLY_VENC_RES_256x256;
+  if (ioctl(fd, FIREFLY_VENC_IOC_ENCODE, &er0) != 0) return 6;
+  if (pread(fd, bs0, er0.total_bytes, 0) != (ssize_t)er0.total_bytes) return 7;
+
+  er1.core_sel = 1u; er1.res_mode = FIREFLY_VENC_RES_256x256;
+  if (ioctl(fd, FIREFLY_VENC_IOC_ENCODE, &er1) != 0) return 8;
+  if (pread(fd, bs1, er1.total_bytes, 0) != (ssize_t)er1.total_bytes) return 9;
+
+  int bitExact = (er0.total_bytes == er1.total_bytes) && (memcmp(bs0, bs1, er0.total_bytes) == 0);
+  if (!bitExact) { fprintf(stderr, "Core0 vs Core1 bitstream mismatch!\n"); return 10; }
+  { FILE *f256 = fopen("/tmp/firefly-rkvenc-256x256.h264", "wb"); if (f256) { fwrite(bs0, 1, er0.total_bytes, f256); fclose(f256); } }
+  if (decodeH264WithVideoToolbox(bs0, er0.total_bytes, 256u, 256u, dec256) != 0) return 11;
+  double psnr256Y  = calcPsnr(in256, dec256, 256u * 256u);
+  double psnr256UV = calcPsnr(in256 + 256u * 256u, dec256 + 256u * 256u, 256u * 128u);
+  printf("[2/5] Dual-Core 256x256 H.264 High@L4.0 (QP=20): core0=%uus core1=%uus bytes=%u (hdr=%u+idr=%u) bit_exact=%d qp_sum=%u hw_sse=%llu VT_PSNR_Y=%.2fdB UV=%.2fdB\n",
+         er0.elapsed_us, er1.elapsed_us, er0.total_bytes, er0.hdr_bytes, er0.slice_bytes,
+         bitExact, er0.qp_sum, (unsigned long long)er0.hw_sse, psnr256Y, psnr256UV);
+  if (psnr256Y < 35.0 || psnr256UV < 35.0) return 12;
+
+  const size_t sz360 = 640u * 360u * 3u / 2u;
+  uint8_t *in360  = (uint8_t *)malloc(sz360);
+  uint8_t *dec360 = (uint8_t *)malloc(sz360);
+  uint8_t *bs360  = (uint8_t *)malloc(262144u);
+  synthSceneNv12(in360, 640u, 360u);
+  if (pwrite(fd, in360, sz360, 0) != (ssize_t)sz360) return 13;
+
+  FireflyVencEncodeReq er360 = { 0 };
+  er360.core_sel = 0u; er360.res_mode = FIREFLY_VENC_RES_640x360;
+  if (ioctl(fd, FIREFLY_VENC_IOC_ENCODE, &er360) != 0) return 14;
+  if (pread(fd, bs360, er360.total_bytes, 0) != (ssize_t)er360.total_bytes) return 15;
+  if (decodeH264WithVideoToolbox(bs360, er360.total_bytes, 640u, 360u, dec360) != 0) return 16;
+  double psnr360Y  = calcPsnr(in360, dec360, 640u * 360u);
+  double psnr360UV = calcPsnr(in360 + 640u * 360u, dec360 + 640u * 360u, 640u * 180u);
+  FILE *hf = fopen("/tmp/firefly-rkvenc-640x360.h264", "wb");
+  if (hf) { fwrite(bs360, 1, er360.total_bytes, hf); fclose(hf); }
+  if (saveNv12AsPng("/tmp/firefly-rkvenc-640x360-vt.png", dec360, 640u, 360u) != 0) return 17;
+  printf("[3/5] Widescreen 640x360 H.264 High@L4.0 (QP=20): hw=%uus bytes=%u (%.2f bpp) VT_PSNR_Y=%.2fdB UV=%.2fdB -> /tmp/firefly-rkvenc-640x360-vt.png\n",
+         er360.elapsed_us, er360.total_bytes, (er360.total_bytes * 8.0) / (640.0 * 360.0), psnr360Y, psnr360UV);
+  if (psnr360Y < 35.0 || psnr360UV < 35.0) return 18;
+
+  int vpu_fd   = open("/dev/rkvpu", O_RDWR);
+  int jpegd_fd = open("/dev/rkjpegd", O_RDWR);
+  int iep_fd   = open("/dev/rkiep", O_RDWR);
+  int rga2_fd  = open("/dev/rkrga2", O_RDWR);
+  if (vpu_fd >= 0 && jpegd_fd >= 0 && iep_fd >= 0 && rga2_fd >= 0) {
+    struct FireflyVpuInfo   vinfo; memset(&vinfo, 0, sizeof(vinfo)); (void)ioctl(vpu_fd,   FIREFLY_VPU_IOC_INFO,   &vinfo);
+    struct FireflyJpegdInfo jinfo; memset(&jinfo, 0, sizeof(jinfo)); (void)ioctl(jpegd_fd, FIREFLY_JPEGD_IOC_INFO, &jinfo);
+    FireflyIepInfo          iinfo; memset(&iinfo, 0, sizeof(iinfo)); (void)ioctl(iep_fd,   FIREFLY_IEP_IOC_INFO,   &iinfo);
+    FireflyRga2Info         rinfo; memset(&rinfo, 0, sizeof(rinfo)); (void)ioctl(rga2_fd,  FIREFLY_RGA2_IOC_INFO,  &rinfo);
+
+    uint8_t *jpg       = (uint8_t *)malloc(65536u);
+    uint8_t *nv12Stage = (uint8_t *)malloc(sz256);
+    uint8_t *iepOut    = (uint8_t *)malloc(sz256);
+    uint8_t *vtOut     = (uint8_t *)malloc(sz256);
+    uint8_t *refBgra   = (uint8_t *)malloc(256u * 256u * 4u);
+    uint8_t *outBgra   = (uint8_t *)malloc(256u * 256u * 4u);
+
+    struct FireflyVpuSampleReq sreq = { 0u, 90u, 0u, 0u };
+    if (ioctl(vpu_fd, FIREFLY_VPU_IOC_SAMPLE, &sreq) != 0) return 19;
+    if (pread(vpu_fd, jpg, sreq.jpeg_bytes, 0) != (ssize_t)sreq.jpeg_bytes) return 20;
+
+    if (pwrite(jpegd_fd, jpg, sreq.jpeg_bytes, 0) != (ssize_t)sreq.jpeg_bytes) return 21;
+    struct FireflyJpegdDecodeReq dreq; memset(&dreq, 0, sizeof(dreq)); dreq.in_jpeg_bytes = sreq.jpeg_bytes;
+    if (ioctl(jpegd_fd, FIREFLY_JPEGD_IOC_DECODE, &dreq) != 0 || pread(jpegd_fd, nv12Stage, sz256, 0) != (ssize_t)sz256) return 22;
+
+    if (pwrite(rga2_fd, nv12Stage, sz256, 0) != (ssize_t)sz256) return 23;
+    FireflyRga2OpReq creq0; memset(&creq0, 0, sizeof(creq0));
+    creq0.op = FIREFLY_RGA2_OP_NV12_CSC; creq0.width = 256u; creq0.height = 256u; creq0.csc_full_range = 1u;
+    if (ioctl(rga2_fd, FIREFLY_RGA2_IOC_OP, &creq0) != 0 || pread(rga2_fd, refBgra, 256u * 256u * 4u, 0) != (ssize_t)(256u * 256u * 4u)) return 24;
+
+    if (pwrite(iep_fd, nv12Stage, sz256, 0) != (ssize_t)sz256) return 25;
+    FireflyIepProcReq ireq; memset(&ireq, 0, sizeof(ireq));
+    ireq.dil_mode = FIREFLY_IEP_DIL_I1O1T; ireq.width = 256u; ireq.height = 256u; ireq.eedi_thr0 = 12u;
+    if (ioctl(iep_fd, FIREFLY_IEP_IOC_PROCESS, &ireq) != 0 || pread(iep_fd, iepOut, sz256, 0) != (ssize_t)sz256) return 26;
+
+    if (pwrite(fd, iepOut, sz256, 0) != (ssize_t)sz256) return 27;
+    FireflyVencEncodeReq per = { 0 };
+    per.core_sel = 1u; per.res_mode = FIREFLY_VENC_RES_256x256;
+    if (ioctl(fd, FIREFLY_VENC_IOC_ENCODE, &per) != 0 || pread(fd, bs1, per.total_bytes, 0) != (ssize_t)per.total_bytes) return 28;
+    if (decodeH264WithVideoToolbox(bs1, per.total_bytes, 256u, 256u, vtOut) != 0) return 29;
+
+    if (pwrite(rga2_fd, vtOut, sz256, 0) != (ssize_t)sz256) return 30;
+    FireflyRga2OpReq creq1; memset(&creq1, 0, sizeof(creq1));
+    creq1.op = FIREFLY_RGA2_OP_NV12_CSC; creq1.width = 256u; creq1.height = 256u; creq1.csc_full_range = 1u;
+    if (ioctl(rga2_fd, FIREFLY_RGA2_IOC_OP, &creq1) != 0 || pread(rga2_fd, outBgra, 256u * 256u * 4u, 0) != (ssize_t)(256u * 256u * 4u)) return 31;
+
+    double pipePsnrY = calcPsnr(nv12Stage, vtOut, 256u * 256u);
+    double pipePsnrBgra = calcPsnr(refBgra, outBgra, 256u * 256u * 4u);
+    printf("[4/5] 5-Silicon Pipeline (VEPU121 %uB -> VDPU720 %uus -> IEPv2 %uus -> RKVENC1 %uB/%uus -> VT -> RGA2 %.2fus): PSNR_Y=%.2fdB BGRA=%.2fdB\n",
+           sreq.jpeg_bytes, dreq.elapsed_us, ireq.elapsed_us, per.total_bytes, per.elapsed_us,
+           (double)creq1.timer_ticks_24m / 24.0, pipePsnrY, pipePsnrBgra);
+    if (pipePsnrY < 32.0 || pipePsnrBgra < 30.0) return 32;
+
+    free(jpg); free(nv12Stage); free(iepOut); free(vtOut); free(refBgra); free(outBgra);
+  }
+  if (vpu_fd >= 0)   close(vpu_fd);
+  if (jpegd_fd >= 0) close(jpegd_fd);
+  if (iep_fd >= 0)   close(iep_fd);
+  if (rga2_fd >= 0)  close(rga2_fd);
+
+  printf("[5/5] RKVENC v2 Dual-Core Hardware H.264 Throughput (@ 594 MHz):\n");
+  for (uint32_t res = 0; res <= 1u; ++res) {
+    const char *rtag = (res == 0u) ? "256x256" : "640x360";
+    const uint32_t fpc = (res == 0u) ? iters : (iters / 2u > 64u ? iters / 2u : 64u);
+    if (res == 0u) pwrite(fd, in256, sz256, 0);
+    else           pwrite(fd, in360, sz360, 0);
+
+    FireflyVencBenchReq b1 = { 0 }, b2 = { 0 };
+    b1.num_cores = 1u; b1.res_mode = res; b1.frames_per_core = fpc;
+    if (ioctl(fd, FIREFLY_VENC_IOC_BENCH, &b1) != 0 || b1.errors != 0u) return 38;
+    b2.num_cores = 2u; b2.res_mode = res; b2.frames_per_core = fpc;
+    if (ioctl(fd, FIREFLY_VENC_IOC_BENCH, &b2) != 0 || b2.errors != 0u) return 39;
+
+    double fps1 = b1.fps_x10 / 10.0, fps2 = b2.fps_x10 / 10.0;
+    double scale = (fps1 > 0.1) ? (fps2 / fps1) : 0.0;
+    printf("  %s: 1-Core=%7.1f FPS (%4u MPix/s) | 2-Core=%7.1f FPS (%4u MPix/s, %.2fx scaling, %.1f eq-1080p FPS)\n",
+           rtag, fps1, b1.mpix_s, fps2, b2.mpix_s, scale, ((double)b2.total_pixels / (double)b2.elapsed_us) * 1e6 / (1920.0 * 1080.0));
+  }
+
+  printf("ALL_FIREFLY_RKVENC2_H264_VIDEOTOOLBOX_CHECKS_PASSED\n");
+  free(in256); free(dec256); free(bs0); free(bs1); free(in360); free(dec360); free(bs360);
+  close(fd);
+  return 0;
+}

@@ -69,6 +69,13 @@ off_t uio_offset(struct uio *a_uio);
 }
 
 namespace {
+const char __attribute__((section("__DATA_CONST,__const"))) kDmaStr0[] = "rk3588-dma: PL330 dmac0(id=0x%x,%ubit,ns=%u,pass=%u) dmac1(id=0x%x,%ubit,ns=%u,pass=%u) hwlock=%u pvtm_mask=0x%x\n";
+const char __attribute__((section("__DATA_CONST,__const"))) kDmaStr1[] = "rk3588-dma: failed to allocate staging buffers or map 0x30900000 carveout\n";
+const char __attribute__((section("__DATA_CONST,__const"))) kDmaStr2[] = "rk3588-dma: /dev/rkdma registered (major=%d, lazy Dual-PL330 + HWSpinlock + PVTM armed)\n";
+const char __attribute__((section("__DATA_CONST,__const"))) kDmaStr3[] = "rkdma";
+const char __attribute__((section("__DATA_CONST,__const"))) kDmaStr4[] = "firefly-no-dma";
+const char __attribute__((section("__DATA_CONST,__const"))) kDmaStr5[] = "rk3588-dma-init";
+const char __attribute__((section("__DATA_CONST,__const"))) kDmaStr6[] = "ready_mask=0x%x periph_id=[0x%x,0x%x] bus_bits=[%u,%u] chans=%u boot_pass=0x%x hwlock=%u pvtm_mask=0x%x pvtm_khz=[%u,%u,%u,%u,%u] xfers=%u bytes=%llu bw_mbs=[1ch:%u,8ch:%u,16ch:%u,zero:%u]";
 
 constexpr uint64_t kCruPhys      = 0xfd7c0000ULL; // spans top + bigcore0/1 + dsu CRU (0x60000)
 constexpr uint64_t kCruMapSize   = 0x00060000ULL;
@@ -624,7 +631,7 @@ bool ensureHardwareInitializedLocked() {
   }
   refreshPvtmSummaryLocked(400u);
 
-  printf("rk3588-dma: PL330 dmac0(id=0x%x,%ubit,ns=%u,pass=%u) dmac1(id=0x%x,%ubit,ns=%u,pass=%u) hwlock=%u pvtm_mask=0x%x\n",
+  printf(kDmaStr0,
          gDmac[0].periphId, gDmac[0].busBits, gDmac[0].manNs, gDmac[0].bootPass,
          gDmac[1].periphId, gDmac[1].busBits, gDmac[1].manNs, gDmac[1].bootPass,
          gHwlockPass, gPvtmReadyMask);
@@ -908,7 +915,7 @@ void dmaInitMain(void *, wait_result_t) {
   gUserHeapOut = static_cast<uint8_t *>(IOMalloc(kUserCap));
   gDmaVirt     = reinterpret_cast<uint8_t *>(mapPhysKernelVa(kDmaPhysBase, kDmaPhysSize, kIOMapWriteCombineCache));
   if (!gMutex || !gUserHeapIn || !gUserHeapOut || !gDmaVirt) {
-    printf("rk3588-dma: failed to allocate staging buffers or map 0x30900000 carveout\n");
+    printf(kDmaStr1);
     thread_terminate(current_thread());
     return;
   }
@@ -917,7 +924,7 @@ void dmaInitMain(void *, wait_result_t) {
     reinterpret_cast<uint64_t *>(gUserHeapOut)[z] = 0ULL;
   }
   firefly_dma_register_dev();
-  printf("rk3588-dma: /dev/rkdma registered (major=%d, lazy Dual-PL330 + HWSpinlock + PVTM armed)\n", gDevMajor);
+  printf(kDmaStr2, gDevMajor);
   thread_terminate(current_thread());
 }
 
@@ -930,7 +937,7 @@ extern "C" void firefly_dma_register_dev(void) {
   if (major < 0) major = cdevsw_add(-1, &gRkdmaCdevsw);
   if (major >= 0) {
     gDevMajor = major;
-    (void)devfs_make_node((major << 24) | 0, 0, 0, 0, 0666, "rkdma");
+    (void)devfs_make_node((major << 24) | 0, 0, 0, 0, 0666, kDmaStr3);
   }
 }
 
@@ -938,11 +945,11 @@ extern "C" void firefly_dma_start(void) {
   static bool started = false;
   if (started) return;
   unsigned disable = 0;
-  if (PE_parse_boot_argn("firefly-no-dma", &disable, sizeof(disable)) && disable == 1) return;
+  if (PE_parse_boot_argn(kDmaStr4, &disable, sizeof(disable)) && disable == 1) return;
   started = true;
   thread_t t = nullptr;
   if (kernel_thread_start(dmaInitMain, nullptr, &t) == KERN_SUCCESS && t) {
-    thread_set_thread_name(t, "rk3588-dma-init");
+    thread_set_thread_name(t, kDmaStr5);
     thread_deallocate(t);
   }
 }
@@ -953,9 +960,7 @@ extern "C" unsigned long firefly_dma_format(char *buf, unsigned long cap) {
   const uint32_t bmask = (gDmac[0].bootPass ? 1u : 0u) | (gDmac[1].bootPass ? 2u : 0u);
   int n = snprintf(
       buf, cap,
-      "ready_mask=0x%x periph_id=[0x%x,0x%x] bus_bits=[%u,%u] chans=%u boot_pass=0x%x "
-      "hwlock=%u pvtm_mask=0x%x pvtm_khz=[%u,%u,%u,%u,%u] xfers=%u bytes=%llu "
-      "bw_mbs=[1ch:%u,8ch:%u,16ch:%u,zero:%u]",
+      kDmaStr6,
       rmask, gDmac[0].periphId, gDmac[1].periphId,
       gDmac[0].busBits, gDmac[1].busBits, gDmac[0].numChan + gDmac[1].numChan,
       bmask, gHwlockPass, gPvtmReadyMask,

@@ -164,3 +164,15 @@
 +}
 +SYSCTL_PROC(_debug, OID_AUTO, firefly_iep, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
 +    0, 0, sysctl_firefly_iep, "A", "Firefly RK3588S IEPv2 Video Deinterlacer & Post-Processor telemetry");
++
++extern size_t firefly_venc_format(char *buf, size_t cap);
++static int
++sysctl_firefly_venc SYSCTL_HANDLER_ARGS
++{
++    #pragma unused(oidp, arg1, arg2)
++    char ebuf[768] = {};
++    size_t len = firefly_venc_format(ebuf, sizeof(ebuf));
++    return SYSCTL_OUT(req, ebuf, len + 1);
++}
++SYSCTL_PROC(_debug, OID_AUTO, firefly_venc, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
++    0, 0, sysctl_firefly_venc, "A", "Firefly RK3588S Dual-Core RKVENC v2 H.264/AVC Encoder telemetry");
