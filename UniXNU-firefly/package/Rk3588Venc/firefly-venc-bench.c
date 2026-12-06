@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // firefly-venc-bench.c: End-to-End Verification & Benchmark Suite for RK3588S Dual-Core
 //                       RKVENC v2 (VEPU580) H.264/AVC High@L4.0 & HEVC/H.265 Main@L4.0
-//                       Hardware Encoder + Apple CoreMedia/VideoToolbox + 5-Silicon Pipeline
+//                       (256x256, 640x360, Full-HD 1920x1080 & 4-Frame IDR+3P Motion-Estimated GOP)
 #include "Rk3588Venc.h"
 #include "../Rk3588Iep/Rk3588Iep.h"
 #include "../Rk3588Rga2/Rk3588Rga2.h"
@@ -25,7 +25,9 @@
 #include <unistd.h>
 
 extern int openh264_decode_annexb_nv12(const uint8_t *bs, size_t bs_len, uint32_t exp_w, uint32_t exp_h, uint8_t *out_nv12);
+extern int openh264_decode_gop_nv12(const uint8_t *const *au_ptrs, const size_t *au_lens, uint32_t num_frames, uint32_t exp_w, uint32_t exp_h, uint8_t *out_nv12_seq);
 extern int firefly_hevc_ref_decode_nv12(const uint8_t *bs, size_t bs_len, uint8_t *out_nv12, size_t out_cap, uint32_t *out_w, uint32_t *out_h);
+extern int firefly_hevc_ref_decode_gop_nv12(const uint8_t *bs, size_t bs_len, uint32_t num_frames, uint32_t exp_w, uint32_t exp_h, uint8_t *out_nv12_seq);
 
 typedef struct VtCapture {
   uint8_t *out_nv12;
@@ -233,6 +235,50 @@ static void synthSceneNv12(uint8_t *nv12, uint32_t w, uint32_t h) {
   }
 }
 
+static void synthMovingSceneNv12(uint8_t *nv12, uint32_t w, uint32_t h, uint32_t f) {
+  uint8_t *yPlane  = nv12;
+  uint8_t *uvPlane = nv12 + (size_t)w * h;
+  const int diskCx = (int)(w / 3u) + (int)(f * 16u);
+  const int diskCy = (int)(h / 2u) + (int)(f * 8u);
+  const int diskR2 = (int)(h / 6u) * (int)(h / 6u);
+  const uint32_t boxX0 = (w * 3u) / 5u - f * 12u;
+  const uint32_t boxY0 = h / 4u + f * 8u;
+  const uint32_t boxW  = w / 6u;
+  const uint32_t boxH  = h / 5u;
+
+  for (uint32_t y = 0; y < h; ++y) {
+    for (uint32_t x = 0; x < w; ++x) {
+      uint32_t bar = (x * 6u) / w;
+      uint8_t v = (uint8_t)(30u + bar * 30u + (((x >> 2) + (y >> 2)) & 23u));
+      int dx = (int)x - diskCx;
+      int dy = (int)y - diskCy;
+      if (dx * dx + dy * dy < diskR2) {
+        v = (uint8_t)(220u - (((uint32_t)(dx * dx + dy * dy) >> 9) & 31u));
+      } else if (x >= boxX0 && x < boxX0 + boxW && y >= boxY0 && y < boxY0 + boxH) {
+        v = (uint8_t)(180u + (((x - boxX0) ^ (y - boxY0)) & 47u));
+      }
+      yPlane[y * w + x] = v;
+    }
+  }
+  for (uint32_t cy = 0; cy < h / 2u; ++cy) {
+    for (uint32_t cx = 0; cx < w / 2u; ++cx) {
+      uint32_t px = cx * 2u, py = cy * 2u;
+      uint32_t bar = (cx * 6u) / (w / 2u);
+      uint8_t u = (uint8_t)(84u + (bar & 3u) * 34u);
+      uint8_t v = (uint8_t)(196u - (bar & 3u) * 30u);
+      int dx = (int)px - diskCx;
+      int dy = (int)py - diskCy;
+      if (dx * dx + dy * dy < diskR2) {
+        u = 54u; v = 218u;
+      } else if (px >= boxX0 && px < boxX0 + boxW && py >= boxY0 && py < boxY0 + boxH) {
+        u = 202u; v = 72u;
+      }
+      uvPlane[cy * w + cx * 2u + 0u] = u;
+      uvPlane[cy * w + cx * 2u + 1u] = v;
+    }
+  }
+}
+
 static double calcPsnr(const uint8_t *a, const uint8_t *b, size_t n) {
   double mse = 0.0;
   for (size_t i = 0; i < n; ++i) {
@@ -294,13 +340,13 @@ int main(int argc, char **argv) {
   FireflyVencInfo info;
   memset(&info, 0, sizeof(info));
   if (ioctl(fd, FIREFLY_VENC_IOC_INFO, &info) != 0) { perror("FIREFLY_VENC_IOC_INFO"); return 3; }
-  printf("=== Firefly RK3588S Dual-Core RKVENC v2 (VEPU580) H.264/AVC & HEVC/H.265 Hardware Suite ===\n");
-  printf("[1/7] Info: magic=0x%08x ready=%u cores=0x%x clk=%uMHz ver=[0x%08x,0x%08x] mmu=[0x%x,0x%x,0x%x,0x%x] pass=0x%x carveout=0x%08x(%uKiB)\n",
+  printf("=== Firefly RK3588S Dual-Core RKVENC v2 (VEPU580) Full-HD 1080p & IDR+P GOP Hardware Suite ===\n");
+  printf("[1/10] Info: magic=0x%08x ready=%u cores=0x%x clk=%uMHz ver=[0x%08x,0x%08x] mmu=[0x%x,0x%x,0x%x,0x%x] pass=0x%x carveout=0x%08x(%uKiB)\n",
          info.magic, info.ready, info.core_mask, info.clk_mhz,
          info.hw_version[0], info.hw_version[1],
          info.mmu_status[0], info.mmu_status[1], info.mmu_status[2], info.mmu_status[3],
          info.boot_pass_mask, info.dma_phys_base, info.dma_phys_size / 1024u);
-  if (info.magic != FIREFLY_VENC_MAGIC || info.ready != 1u || info.core_mask != 0x3u || info.boot_pass_mask != 0xffu) {
+  if (info.magic != FIREFLY_VENC_MAGIC || info.ready != 1u || info.core_mask != 0x3u || info.boot_pass_mask != 0x3ffu) {
     fprintf(stderr, "RKVENC v2 hardware bring-up check failed (pass=0x%x)!\n", info.boot_pass_mask);
     return 4;
   }
@@ -313,7 +359,7 @@ int main(int argc, char **argv) {
   synthSceneNv12(in256, 256u, 256u);
   if (pwrite(fd, in256, sz256, 0) != (ssize_t)sz256) return 5;
 
-  // [2/7] Dual-Core 256x256 H.264 High@L4.0
+  // [2/10] Dual-Core 256x256 H.264 High@L4.0
   FireflyVencEncodeReq er0 = { 0 }, er1 = { 0 };
   er0.core_sel = 0u; er0.res_mode = FIREFLY_VENC_RES_256x256;
   if (ioctl(fd, FIREFLY_VENC_IOC_ENCODE, &er0) != 0 || pread(fd, bs0, er0.total_bytes, 0) != (ssize_t)er0.total_bytes) return 6;
@@ -321,15 +367,15 @@ int main(int argc, char **argv) {
   if (ioctl(fd, FIREFLY_VENC_IOC_ENCODE, &er1) != 0 || pread(fd, bs1, er1.total_bytes, 0) != (ssize_t)er1.total_bytes) return 8;
 
   int bitExact = (er0.total_bytes == er1.total_bytes) && (memcmp(bs0, bs1, er0.total_bytes) == 0);
-  if (!bitExact) { fprintf(stderr, "H.264 Core0 vs Core1 bitstream mismatch!\n"); return 10; }
+  if (!bitExact) return 10;
   if (decodeH264WithVideoToolbox(bs0, er0.total_bytes, 256u, 256u, dec256) != 0) return 11;
   double psnr256Y  = calcPsnr(in256, dec256, 256u * 256u);
   double psnr256UV = calcPsnr(in256 + 256u * 256u, dec256 + 256u * 256u, 256u * 128u);
-  printf("[2/7] Dual-Core 256x256 H.264 High@L4.0 (QP=20): core0=%uus core1=%uus bytes=%u (hdr=%u+idr=%u) bit_exact=%d PSNR_Y=%.2fdB UV=%.2fdB\n",
-         er0.elapsed_us, er1.elapsed_us, er0.total_bytes, er0.hdr_bytes, er0.slice_bytes, bitExact, psnr256Y, psnr256UV);
+  printf("[2/10] Dual-Core 256x256 H.264 High@L4.0 (QP=20): core0=%uus core1=%uus bytes=%u bit_exact=%d PSNR_Y=%.2fdB UV=%.2fdB\n",
+         er0.elapsed_us, er1.elapsed_us, er0.total_bytes, bitExact, psnr256Y, psnr256UV);
   if (psnr256Y < 35.0 || psnr256UV < 35.0) return 12;
 
-  // [3/7] Widescreen 640x360 H.264 High@L4.0
+  // [3/10] Widescreen 640x360 H.264 High@L4.0
   const size_t sz360 = 640u * 360u * 3u / 2u;
   uint8_t *in360  = (uint8_t *)malloc(sz360);
   uint8_t *dec360 = (uint8_t *)malloc(sz360);
@@ -343,11 +389,11 @@ int main(int argc, char **argv) {
   if (decodeH264WithVideoToolbox(bs360, er360.total_bytes, 640u, 360u, dec360) != 0) return 16;
   double psnr360Y  = calcPsnr(in360, dec360, 640u * 360u);
   double psnr360UV = calcPsnr(in360 + 640u * 360u, dec360 + 640u * 360u, 640u * 180u);
-  printf("[3/7] Widescreen 640x360 H.264 High@L4.0 (QP=20): hw=%uus bytes=%u (%.2f bpp) PSNR_Y=%.2fdB UV=%.2fdB\n",
+  printf("[3/10] Widescreen 640x360 H.264 High@L4.0 (QP=20): hw=%uus bytes=%u (%.2f bpp) PSNR_Y=%.2fdB UV=%.2fdB\n",
          er360.elapsed_us, er360.total_bytes, (er360.total_bytes * 8.0) / (640.0 * 360.0), psnr360Y, psnr360UV);
   if (psnr360Y < 35.0 || psnr360UV < 35.0) return 18;
 
-  // [4/7] Dual-Core 256x256 HEVC/H.265 Main@L4.0
+  // [4/10] Dual-Core 256x256 HEVC/H.265 Main@L4.0
   if (pwrite(fd, in256, sz256, 0) != (ssize_t)sz256) return 40;
   FireflyVencEncodeReq her0 = { 0 }, her1 = { 0 };
   her0.core_sel = 0u; her0.res_mode = FIREFLY_VENC_RES_HEVC_256x256;
@@ -356,33 +402,123 @@ int main(int argc, char **argv) {
   if (ioctl(fd, FIREFLY_VENC_IOC_ENCODE, &her1) != 0 || pread(fd, bs1, her1.total_bytes, 0) != (ssize_t)her1.total_bytes) return 42;
 
   int hBitExact = (her0.total_bytes == her1.total_bytes) && (memcmp(bs0, bs1, her0.total_bytes) == 0);
-  if (!hBitExact) { fprintf(stderr, "HEVC Core0 vs Core1 bitstream mismatch!\n"); return 43; }
-  { FILE *fh = fopen("/tmp/firefly-rkvenc-256x256.h265", "wb"); if (fh) { fwrite(bs0, 1, her0.total_bytes, fh); fclose(fh); } }
+  if (!hBitExact) return 43;
   if (verifyAndDecodeHevc(bs0, her0.total_bytes, 256u, 256u, dec256) != 0) return 44;
   double hPsnr256Y  = calcPsnr(in256, dec256, 256u * 256u);
   double hPsnr256UV = calcPsnr(in256 + 256u * 256u, dec256 + 256u * 256u, 256u * 128u);
-  printf("[4/7] Dual-Core 256x256 HEVC/H.265 Main@L4.0 (QP=20): core0=%uus core1=%uus bytes=%u (hdr=%u+idr=%u) bit_exact=%d hvc1_ok=1 PSNR_Y=%.2fdB UV=%.2fdB\n",
-         her0.elapsed_us, her1.elapsed_us, her0.total_bytes, her0.hdr_bytes, her0.slice_bytes,
-         hBitExact, hPsnr256Y, hPsnr256UV);
+  printf("[4/10] Dual-Core 256x256 HEVC/H.265 Main@L4.0 (QP=20): core0=%uus core1=%uus bytes=%u bit_exact=%d hvc1_ok=1 PSNR_Y=%.2fdB UV=%.2fdB\n",
+         her0.elapsed_us, her1.elapsed_us, her0.total_bytes, hBitExact, hPsnr256Y, hPsnr256UV);
   if (hPsnr256Y < 35.0 || hPsnr256UV < 35.0) return 45;
 
-  // [5/7] Widescreen 640x360 HEVC/H.265 Main@L4.0
+  // [5/10] Widescreen 640x360 HEVC/H.265 Main@L4.0
   if (pwrite(fd, in360, sz360, 0) != (ssize_t)sz360) return 46;
   FireflyVencEncodeReq her360 = { 0 };
   her360.core_sel = 0u; her360.res_mode = FIREFLY_VENC_RES_HEVC_640x360;
   if (ioctl(fd, FIREFLY_VENC_IOC_ENCODE, &her360) != 0 || pread(fd, bs360, her360.total_bytes, 0) != (ssize_t)her360.total_bytes) return 47;
-  { FILE *fh = fopen("/tmp/firefly-rkvenc-640x360.h265", "wb"); if (fh) { fwrite(bs360, 1, her360.total_bytes, fh); fclose(fh); } }
   if (verifyAndDecodeHevc(bs360, her360.total_bytes, 640u, 360u, dec360) != 0) return 48;
   double hPsnr360Y  = calcPsnr(in360, dec360, 640u * 360u);
   double hPsnr360UV = calcPsnr(in360 + 640u * 360u, dec360 + 640u * 360u, 640u * 180u);
   if (saveNv12AsPng("/tmp/firefly-rkvenc-hevc-640x360.png", dec360, 640u, 360u) != 0) return 49;
-  double savingPct = (1.0 - ((double)her360.total_bytes / (double)er360.total_bytes)) * 100.0;
-  printf("[5/7] Widescreen 640x360 HEVC/H.265 Main@L4.0 (QP=20): hw=%uus bytes=%u (%.2f bpp, %+.1f%% vs H.264) hvc1_ok=1 PSNR_Y=%.2fdB UV=%.2fdB\n",
-         her360.elapsed_us, her360.total_bytes, (her360.total_bytes * 8.0) / (640.0 * 360.0),
-         -savingPct, hPsnr360Y, hPsnr360UV);
+  printf("[5/10] Widescreen 640x360 HEVC/H.265 Main@L4.0 (QP=20): hw=%uus bytes=%u (%.2f bpp) hvc1_ok=1 PSNR_Y=%.2fdB UV=%.2fdB\n",
+         her360.elapsed_us, her360.total_bytes, (her360.total_bytes * 8.0) / (640.0 * 360.0), hPsnr360Y, hPsnr360UV);
   if (hPsnr360Y < 35.0 || hPsnr360UV < 35.0) return 50;
 
-  // [6/7] 5-Silicon HEVC Pipeline
+  // [6/10] Full-HD 1920x1080 (1080p) Dual-Core H.264 High@L4.0 & HEVC Main@L4.0 Intra (IDR)
+  const size_t sz1080 = 1920u * 1080u * 3u / 2u;
+  uint8_t *inSeq1080  = (uint8_t *)malloc(sz1080 * 4u);
+  uint8_t *decSeq1080 = (uint8_t *)malloc(sz1080 * 4u);
+  uint8_t *bs1080_0   = (uint8_t *)malloc(2u * 1024u * 1024u);
+  uint8_t *bs1080_1   = (uint8_t *)malloc(2u * 1024u * 1024u);
+  uint8_t *gopStream  = (uint8_t *)malloc(4u * 1024u * 1024u);
+  for (uint32_t f = 0; f < 4u; ++f) {
+    synthMovingSceneNv12(inSeq1080 + f * sz1080, 1920u, 1080u, f);
+  }
+
+  if (pwrite(fd, inSeq1080, sz1080, 0) != (ssize_t)sz1080) return 60;
+  FireflyVencEncodeReq er1080_0 = { 0 }, er1080_1 = { 0 };
+  er1080_0.core_sel = FIREFLY_VENC_PACK_CORE_GOP(0u, 0u); er1080_0.res_mode = FIREFLY_VENC_RES_1920x1080;
+  if (ioctl(fd, FIREFLY_VENC_IOC_ENCODE, &er1080_0) != 0 || pread(fd, bs1080_0, er1080_0.total_bytes, 0) != (ssize_t)er1080_0.total_bytes) return 61;
+  er1080_1.core_sel = FIREFLY_VENC_PACK_CORE_GOP(1u, 0u); er1080_1.res_mode = FIREFLY_VENC_RES_1920x1080;
+  if (ioctl(fd, FIREFLY_VENC_IOC_ENCODE, &er1080_1) != 0 || pread(fd, bs1080_1, er1080_1.total_bytes, 0) != (ssize_t)er1080_1.total_bytes) return 62;
+  int exact1080Avc = (er1080_0.total_bytes == er1080_1.total_bytes) && (memcmp(bs1080_0, bs1080_1, er1080_0.total_bytes) == 0);
+  if (!exact1080Avc || decodeH264WithVideoToolbox(bs1080_0, er1080_0.total_bytes, 1920u, 1080u, decSeq1080) != 0) return 63;
+  double avc1080Y  = calcPsnr(inSeq1080, decSeq1080, 1920u * 1080u);
+  double avc1080UV = calcPsnr(inSeq1080 + 1920u * 1080u, decSeq1080 + 1920u * 1080u, 1920u * 540u);
+
+  FireflyVencEncodeReq her1080_0 = { 0 }, her1080_1 = { 0 };
+  her1080_0.core_sel = FIREFLY_VENC_PACK_CORE_GOP(0u, 0u); her1080_0.res_mode = FIREFLY_VENC_RES_HEVC_1920x1080;
+  if (ioctl(fd, FIREFLY_VENC_IOC_ENCODE, &her1080_0) != 0 || pread(fd, bs1080_0, her1080_0.total_bytes, 0) != (ssize_t)her1080_0.total_bytes) return 64;
+  her1080_1.core_sel = FIREFLY_VENC_PACK_CORE_GOP(1u, 0u); her1080_1.res_mode = FIREFLY_VENC_RES_HEVC_1920x1080;
+  if (ioctl(fd, FIREFLY_VENC_IOC_ENCODE, &her1080_1) != 0 || pread(fd, bs1080_1, her1080_1.total_bytes, 0) != (ssize_t)her1080_1.total_bytes) return 65;
+  int exact1080Hevc = (her1080_0.total_bytes == her1080_1.total_bytes) && (memcmp(bs1080_0, bs1080_1, her1080_0.total_bytes) == 0);
+  if (!exact1080Hevc || verifyAndDecodeHevc(bs1080_0, her1080_0.total_bytes, 1920u, 1080u, decSeq1080) != 0) return 66;
+  double hevc1080Y  = calcPsnr(inSeq1080, decSeq1080, 1920u * 1080u);
+  double hevc1080UV = calcPsnr(inSeq1080 + 1920u * 1080u, decSeq1080 + 1920u * 1080u, 1920u * 540u);
+  printf("[6/10] Full-HD 1920x1080 Dual-Core Intra IDR: H.264(%uus/%uus %uB exact=%d avc1_ok=1 Y=%.2fdB UV=%.2fdB) | HEVC(%uus/%uus %uB exact=%d hvc1_ok=1 Y=%.2fdB UV=%.2fdB, %+.1f%% vs H.264)\n",
+         er1080_0.elapsed_us, er1080_1.elapsed_us, er1080_0.total_bytes, exact1080Avc, avc1080Y, avc1080UV,
+         her1080_0.elapsed_us, her1080_1.elapsed_us, her1080_0.total_bytes, exact1080Hevc, hevc1080Y, hevc1080UV,
+         ((double)her1080_0.total_bytes / (double)er1080_0.total_bytes - 1.0) * 100.0);
+  if (avc1080Y < 35.0 || hevc1080Y < 35.0) return 67;
+
+  // [7/10] Full-HD 1920x1080 4-Frame IDR+P1+P2+P3 (GOP4) H.264 High@L4.0 Hardware Motion Estimation
+  const uint8_t *auPtrs[4];
+  size_t auLens[4];
+  uint32_t avcUs[4] = { 0 };
+  size_t gopOff = 0;
+  for (uint32_t f = 0; f < 4u; ++f) {
+    if (pwrite(fd, inSeq1080 + f * sz1080, sz1080, 0) != (ssize_t)sz1080) return 70;
+    FireflyVencEncodeReq gr = { 0 };
+    gr.core_sel = FIREFLY_VENC_PACK_CORE_GOP(0u, f);
+    gr.res_mode = FIREFLY_VENC_RES_1920x1080;
+    if (ioctl(fd, FIREFLY_VENC_IOC_ENCODE, &gr) != 0 || pread(fd, gopStream + gopOff, gr.total_bytes, 0) != (ssize_t)gr.total_bytes) return 71;
+    auPtrs[f] = gopStream + gopOff;
+    auLens[f] = gr.total_bytes;
+    avcUs[f]  = gr.elapsed_us;
+    gopOff   += gr.total_bytes;
+  }
+  { FILE *fh = fopen("/tmp/firefly-rkvenc-1080p-gop4.h264", "wb"); if (fh) { fwrite(gopStream, 1, gopOff, fh); fclose(fh); } }
+  if (openh264_decode_gop_nv12(auPtrs, auLens, 4u, 1920u, 1080u, decSeq1080) != 0) return 72;
+  double avcGopY = 0.0, avcGopUV = 0.0;
+  for (uint32_t f = 0; f < 4u; ++f) {
+    avcGopY  += calcPsnr(inSeq1080 + f * sz1080, decSeq1080 + f * sz1080, 1920u * 1080u);
+    avcGopUV += calcPsnr(inSeq1080 + f * sz1080 + 1920u * 1080u, decSeq1080 + f * sz1080 + 1920u * 1080u, 1920u * 540u);
+  }
+  avcGopY *= 0.25; avcGopUV *= 0.25;
+  double avcPavg = (double)(auLens[1] + auLens[2] + auLens[3]) / 3.0;
+  printf("[7/10] Full-HD 1920x1080 H.264 GOP4 (I0+P1+P2+P3): bytes=[%zu, %zu, %zu, %zu] (P/I=%+.1f%%) hw=[%u,%u,%u,%u]us avg_PSNR_Y=%.2fdB UV=%.2fdB\n",
+         auLens[0], auLens[1], auLens[2], auLens[3], (avcPavg / (double)auLens[0] - 1.0) * 100.0,
+         avcUs[0], avcUs[1], avcUs[2], avcUs[3], avcGopY, avcGopUV);
+  if (avcGopY < 35.0 || avcPavg >= (double)auLens[0]) return 73;
+
+  // [8/10] Full-HD 1920x1080 4-Frame IDR+P1+P2+P3 (GOP4) HEVC/H.265 Main@L4.0 Hardware Motion Estimation
+  size_t hauLens[4];
+  uint32_t hevcUs[4] = { 0 };
+  gopOff = 0;
+  for (uint32_t f = 0; f < 4u; ++f) {
+    if (pwrite(fd, inSeq1080 + f * sz1080, sz1080, 0) != (ssize_t)sz1080) return 74;
+    FireflyVencEncodeReq gr = { 0 };
+    gr.core_sel = FIREFLY_VENC_PACK_CORE_GOP(0u, f);
+    gr.res_mode = FIREFLY_VENC_RES_HEVC_1920x1080;
+    if (ioctl(fd, FIREFLY_VENC_IOC_ENCODE, &gr) != 0 || pread(fd, gopStream + gopOff, gr.total_bytes, 0) != (ssize_t)gr.total_bytes) return 75;
+    hauLens[f] = gr.total_bytes;
+    hevcUs[f]  = gr.elapsed_us;
+    gopOff    += gr.total_bytes;
+  }
+  { FILE *fh = fopen("/tmp/firefly-rkvenc-1080p-gop4.h265", "wb"); if (fh) { fwrite(gopStream, 1, gopOff, fh); fclose(fh); } }
+  if (firefly_hevc_ref_decode_gop_nv12(gopStream, gopOff, 4u, 1920u, 1080u, decSeq1080) != 0) return 76;
+  double hevcGopY = 0.0, hevcGopUV = 0.0;
+  for (uint32_t f = 0; f < 4u; ++f) {
+    hevcGopY  += calcPsnr(inSeq1080 + f * sz1080, decSeq1080 + f * sz1080, 1920u * 1080u);
+    hevcGopUV += calcPsnr(inSeq1080 + f * sz1080 + 1920u * 1080u, decSeq1080 + f * sz1080 + 1920u * 1080u, 1920u * 540u);
+  }
+  hevcGopY *= 0.25; hevcGopUV *= 0.25;
+  double hevcPavg = (double)(hauLens[1] + hauLens[2] + hauLens[3]) / 3.0;
+  printf("[8/10] Full-HD 1920x1080 HEVC  GOP4 (I0+P1+P2+P3): bytes=[%zu, %zu, %zu, %zu] (P/I=%+.1f%%) hw=[%u,%u,%u,%u]us avg_PSNR_Y=%.2fdB UV=%.2fdB\n",
+         hauLens[0], hauLens[1], hauLens[2], hauLens[3], (hevcPavg / (double)hauLens[0] - 1.0) * 100.0,
+         hevcUs[0], hevcUs[1], hevcUs[2], hevcUs[3], hevcGopY, hevcGopUV);
+  if (hevcGopY < 35.0 || hevcPavg >= (double)hauLens[0]) return 77;
+
+  // [9/10] 5-Silicon HEVC Pipeline
   int vpu_fd   = open("/dev/rkvpu", O_RDWR);
   int jpegd_fd = open("/dev/rkjpegd", O_RDWR);
   int iep_fd   = open("/dev/rkiep", O_RDWR);
@@ -429,7 +565,7 @@ int main(int argc, char **argv) {
 
     double pipePsnrY = calcPsnr(nv12Stage, hevcOut, 256u * 256u);
     double pipePsnrBgra = calcPsnr(refBgra, outBgra, 256u * 256u * 4u);
-    printf("[6/7] 5-Silicon HEVC Pipeline (VEPU121 %uB -> VDPU720 %uus -> IEPv2 %uus -> RKVENC1[HEVC] %uB/%uus -> RGA2 %.2fus): PSNR_Y=%.2fdB BGRA=%.2fdB\n",
+    printf("[9/10] 5-Silicon HEVC Pipeline (VEPU121 %uB -> VDPU720 %uus -> IEPv2 %uus -> RKVENC1[HEVC] %uB/%uus -> RGA2 %.2fus): PSNR_Y=%.2fdB BGRA=%.2fdB\n",
            sreq.jpeg_bytes, dreq.elapsed_us, ireq.elapsed_us, per.total_bytes, per.elapsed_us,
            (double)creq1.timer_ticks_24m / 24.0, pipePsnrY, pipePsnrBgra);
     if (pipePsnrY < 32.0 || pipePsnrBgra < 30.0) return 32;
@@ -441,29 +577,44 @@ int main(int argc, char **argv) {
   if (iep_fd >= 0)   close(iep_fd);
   if (rga2_fd >= 0)  close(rga2_fd);
 
-  // [7/7] Dual-Core Parallel H.264 & HEVC Throughput
-  printf("[7/7] RKVENC v2 Dual-Core Hardware H.264 & HEVC/H.265 Throughput (@ 594 MHz):\n");
-  const char *mtags[4] = { "H.264 256x256", "H.264 640x360", "HEVC  256x256", "HEVC  640x360" };
-  for (uint32_t res = 0; res <= 3u; ++res) {
-    const uint32_t is360 = (res & 1u);
-    const uint32_t fpc   = (!is360) ? iters : (iters / 2u > 64u ? iters / 2u : 64u);
-    if (!is360) pwrite(fd, in256, sz256, 0);
-    else        pwrite(fd, in360, sz360, 0);
+  // [10/10] Dual-Core Parallel H.264 & HEVC Throughput (256p, 360p, Full-HD 1080p IDR & GOP4)
+  printf("[10/10] RKVENC v2 Dual-Core Hardware H.264 & HEVC/H.265 Throughput (@ 594 MHz):\n");
+  struct BenchCfg { const char *tag; uint32_t res; uint32_t gopFlag; uint32_t fpc; };
+  const struct BenchCfg cfgs[8] = {
+    { "H.264  256x256 (IDR) ", FIREFLY_VENC_RES_256x256,        0u,                          iters },
+    { "H.264  640x360 (IDR) ", FIREFLY_VENC_RES_640x360,        0u,                          iters / 2u > 64u ? iters / 2u : 64u },
+    { "HEVC   256x256 (IDR) ", FIREFLY_VENC_RES_HEVC_256x256,   0u,                          iters },
+    { "HEVC   640x360 (IDR) ", FIREFLY_VENC_RES_HEVC_640x360,   0u,                          iters / 2u > 64u ? iters / 2u : 64u },
+    { "H.264 1920x1080(IDR) ", FIREFLY_VENC_RES_1920x1080,      0u,                          64u },
+    { "H.264 1920x1080(GOP4)", FIREFLY_VENC_RES_1920x1080,      FIREFLY_VENC_BENCH_GOP_FLAG, 64u },
+    { "HEVC  1920x1080(IDR) ", FIREFLY_VENC_RES_HEVC_1920x1080, 0u,                          64u },
+    { "HEVC  1920x1080(GOP4)", FIREFLY_VENC_RES_HEVC_1920x1080, FIREFLY_VENC_BENCH_GOP_FLAG, 64u },
+  };
+  for (unsigned ci = 0; ci < 8u; ++ci) {
+    uint32_t rm = cfgs[ci].res;
+    if (rm >= FIREFLY_VENC_RES_1920x1080) {
+      if (pwrite(fd, inSeq1080, sz1080, 0) != (ssize_t)sz1080) return 80;
+    } else if (rm == FIREFLY_VENC_RES_640x360 || rm == FIREFLY_VENC_RES_HEVC_640x360) {
+      if (pwrite(fd, in360, sz360, 0) != (ssize_t)sz360) return 81;
+    } else {
+      if (pwrite(fd, in256, sz256, 0) != (ssize_t)sz256) return 82;
+    }
 
     FireflyVencBenchReq b1 = { 0 }, b2 = { 0 };
-    b1.num_cores = 1u; b1.res_mode = res; b1.frames_per_core = fpc;
+    b1.num_cores = 1u | cfgs[ci].gopFlag; b1.res_mode = rm; b1.frames_per_core = cfgs[ci].fpc;
     if (ioctl(fd, FIREFLY_VENC_IOC_BENCH, &b1) != 0 || b1.errors != 0u) return 38;
-    b2.num_cores = 2u; b2.res_mode = res; b2.frames_per_core = fpc;
+    b2.num_cores = 2u | cfgs[ci].gopFlag; b2.res_mode = rm; b2.frames_per_core = cfgs[ci].fpc;
     if (ioctl(fd, FIREFLY_VENC_IOC_BENCH, &b2) != 0 || b2.errors != 0u) return 39;
 
     double fps1 = b1.fps_x10 / 10.0, fps2 = b2.fps_x10 / 10.0;
     double scale = (fps1 > 0.1) ? (fps2 / fps1) : 0.0;
     printf("  %s: 1-Core=%7.1f FPS (%4u MPix/s) | 2-Core=%7.1f FPS (%4u MPix/s, %.2fx scaling, %.1f eq-1080p FPS)\n",
-           mtags[res], fps1, b1.mpix_s, fps2, b2.mpix_s, scale,
+           cfgs[ci].tag, fps1, b1.mpix_s, fps2, b2.mpix_s, scale,
            ((double)b2.total_pixels / (double)b2.elapsed_us) * 1e6 / (1920.0 * 1080.0));
   }
 
-  printf("ALL_FIREFLY_RKVENC2_H264_HEVC_VIDEOTOOLBOX_CHECKS_PASSED\n");
+  printf("ALL_FIREFLY_RKVENC2_1080P_GOP_H264_HEVC_VIDEOTOOLBOX_CHECKS_PASSED\n");
+  free(inSeq1080); free(decSeq1080); free(bs1080_0); free(bs1080_1); free(gopStream);
   free(in256); free(dec256); free(bs0); free(bs1); free(in360); free(dec360); free(bs360);
   close(fd);
   return 0;
