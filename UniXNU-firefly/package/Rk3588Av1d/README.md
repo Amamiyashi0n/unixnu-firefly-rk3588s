@@ -1,0 +1,9 @@
+# Rk3588Av1d — Native RK3588S Dedicated AV1 Hardware Video Decoder (`VPU981`) for macOS Sequoia
+
+- **Hardware Blocks:** `av1d @ 0xfdc70000` (`rockchip,av1-decoder` / VeriSilicon `VPU981`, `id=0x80019000, build=0x1f8e`), `cache @ 0xfdc80000` (AV1 L2 cache), and `av1d_mmu @ 0xfdca0000` (`rockchip,iommu-av1`, `mmu_cfg=0x0` 1:1 physical bypass) on `PD_VCODEC -> PD_VDPU -> PD_AV1` at `396 MHz` (`GPLL / 3`).
+- **Memory & Safety:** Maps dedicated `< 4 GiB` write-combining carveout `0x36000000..0x37ffffff` (`32 MiB`: static `AV1CDFs`, `AV1_TILE_BASE`, `AV1_GLOBAL_MODEL`, `4 x 4 MiB` tiled DPB + collocated MV pool, and contiguous linear `NV12` PP output) on `kernel_map` via `IOMemoryDescriptor::withPhysicalAddress` (`0` B in `g_io_map`), places all templates and strings in `__DATA_CONST,__const` (`ZERO_SIMD_OK`), and runs 100% lazily on first `ioctl`.
+- **Interfaces:** `/dev/rkav1d` (`major=40`), `sysctl debug.firefly_av1d`, and TrustCache-signed `firefly-av1d-bench`.
+- **Verified Silicon Performance (macOS Sequoia 15.8.3 Probe 211):** **`0` byte mismatches (`iso_mism = 0, 99.00 dB`)** vs VideoLAN `dav1d 1.5.5`:
+  - **`256x256` & `640x360` Intra `KEY`:** `iso_mism = 0 / 98,304` (`710–757 us`, **`912.7–1,266.7 FPS`**) and `iso_mism = 0 / 345,600` (`2,187–2,283 us`, **`329.8–441.2 FPS` / `101 MPix/s`**).
+  - **Full-HD `1920x1080` Intra `KEY0` & 4-Frame `KEY0->P1->P2->P3` (`GOP4`) DPB Loop:** `iso_mism = 0 / 3,110,400` (`8,743–8,782 us`, **`94.4–113.1 FPS` / `234 MPix/s`**) on Intra `KEY` and **`iso_mism = 0 / 12,441,600`** (`2,386–2,438 us` P-frames, **`224.1–245.4 FPS` / `464–508 MPix/s`**) across the 4-frame `1080p` multi-reference DPB loop.
+  - **Pure-Silicon 1080p `AV1 -> HEVC` Transcode & Post-Proc Pipeline:** `VPU981 -> VEPU580 -> VDPU381` 4-frame `1920x1080` `AV1 -> HEVC` hardware transcode at **`P3_PSNR_Y = 51.32 dB`**, plus `VPU981 -> IEPv2 -> RGA2` `BGRA8888` pipeline.

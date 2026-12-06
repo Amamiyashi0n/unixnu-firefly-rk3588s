@@ -28,7 +28,7 @@
  			    "( while true; do /private/etc/firefly-adbd </dev/null >/dev/null 2>&1; sleep 1; done ) </dev/null >/dev/null 2>&1 &\n"
 +			    "( sleep 15; mkdir -p /usr/local/bin 2>/dev/null; ln -sf /Library/GPUBundles/NativeMaliMetal.bundle/Contents/MacOS/firefly-npu-bench /usr/local/bin/firefly-npu-bench 2>/dev/null; ln -sf /Library/GPUBundles/NativeMaliMetal.bundle/Contents/MacOS/firefly-rga-bench /usr/local/bin/firefly-rga-bench 2>/dev/null; /usr/bin/pmset -a sleep 0 displaysleep 0 disksleep 0 standby 0 autopoweroff 0 powernap 0 >/dev/null 2>&1; while true; do /usr/bin/caffeinate -dims /bin/sleep 3600 </dev/null >/dev/null 2>&1; sleep 2; done ) </dev/null >/dev/null 2>&1 &\n"
  			    "( sleep 30; /bin/sh /private/var/ngpu/desktop/setup.sh >/private/var/tmp/firefly-setup.log 2>&1 ) </dev/null >/dev/null 2>&1 &\n"
-@@ -9101,4 +9107,99 @@
+@@ -9101,4 +9107,111 @@
  }
  SYSCTL_PROC(_debug, OID_AUTO, firefly_stacks, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
      0, 0, sysctl_firefly_stacks, "A", "Firefly GUI process thread states & PC/LR dump");
@@ -188,3 +188,16 @@
 +}
 +SYSCTL_PROC(_debug, OID_AUTO, firefly_vdec, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
 +    0, 0, sysctl_firefly_vdec, "A", "Firefly RK3588S Dual-Core RKVDEC2 H.264/AVC Decoder telemetry");
++
++extern size_t firefly_av1d_format(char *buf, size_t cap);
++static int
++sysctl_firefly_av1d SYSCTL_HANDLER_ARGS
++{
++    #pragma unused(oidp, arg1, arg2)
++    char abuf[768] = {};
++    size_t len = firefly_av1d_format(abuf, sizeof(abuf));
++    return SYSCTL_OUT(req, abuf, len + 1);
++}
++SYSCTL_PROC(_debug, OID_AUTO, firefly_av1d, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
++    0, 0, sysctl_firefly_av1d, "A", "Firefly RK3588S VPU981 AV1 Decoder telemetry");
+
