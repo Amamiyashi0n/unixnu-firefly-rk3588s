@@ -20,7 +20,9 @@ enum FireflyVdecResMode {
   FIREFLY_VDEC_RES_1920x1080      = 4,
   FIREFLY_VDEC_RES_HEVC_1920x1080 = 5,
   FIREFLY_VDEC_RES_3840x2160      = 6,
-  FIREFLY_VDEC_RES_HEVC_3840x2160 = 7
+  FIREFLY_VDEC_RES_HEVC_3840x2160   = 7,
+  FIREFLY_VDEC_RES_HEVC10_1920x1080 = 8,
+  FIREFLY_VDEC_RES_HEVC10_3840x2160 = 9
 };
 
 #define FIREFLY_VDEC_PACK_CORE_GOP(core, gop_idx) (((uint32_t)(core) & 1u) | (((uint32_t)(gop_idx) & 0xffffu) << 16))

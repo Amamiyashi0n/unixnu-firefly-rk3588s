@@ -82,3 +82,11 @@ Output: `uefi-firefly/out/launcher-sequoia-hdmi/uefi-launcher.img` (5,251,560 by
 - `/sbin/dmesg` — inspect `mali:` CSF slot/pool/mapping telemetry (`csg-sr`, `wc-recycle`, `vk(...)`, `vk-ycbcr(...)`) and `FireflyVop:` flip counters.
 - `sysctl -b debug.firefly_fb > /tmp/fb.raw` — dump raw 1920x1080 BGRA GOP framebuffer.
 - `sysctl debug.firefly_stacks` — dump kernel/user thread states for display/login troubleshooting.
+
+<!-- PROBE_213_SYNC_20261207 -->
+## Hardened Zero-Reset ADB, Background Benchmark & arm64e Metal Build Rules (Probe 213)
+- **Permanent Zero-Manual-Reset Policy (尽量不要我进行手动重启操作)**:
+  1. **NEVER Call adb reconnect offline**: When restoring USB ADB via adb kill-server -> SETCONFIGURATION(0) -> SETCONFIGURATION(1) (ioctl 0x80045505) -> adb start-server, wait 3-6 seconds for the CNXN handshake to transition to device naturally. NEVER invoke adb reconnect offline — it triggers a host USB port reset that wipes bConfigurationValue back to 0 and drops the transport.
+  2. **Host-Side Session Detachment & Non-Competing Polling**: Launch multi-stage adb shell suites via host-side Popen(..., start_new_session=True) writing remote .log/.rc files, and poll host PID completion (os.kill(pid, 0)) before issuing follow-up adb shell reads so high-priority (-n -20) benchmark runs are not contended.
+  3. **No Core Dumps on Root Ramdisk & Zero-Rebuild GPU Tracing**: Never run ulimit -c unlimited on the 5.6 GiB root ramdisk (/). Use SHENG_DIAG=1 NMB_LOG_STDERR=1 to inspect /var/folders/zz/.../C/m2v-<prog>/pipelines-<pid>.log and /dev/ttyUSB0 FireflyExit telemetry without rebuilding.
+<!-- PROBE_213_SYNC_20261207 -->

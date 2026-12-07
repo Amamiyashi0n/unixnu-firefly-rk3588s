@@ -209,3 +209,20 @@
    - Validate HDMI0 packet-mode digital audio sink negotiation (`firefly-hdmi-audio=1` over `I2S5_8CH` + `DW-HDMI-QP`) and evaluate USB/SDIO Wi-Fi + Bluetooth on macOS Sequoia.
 4. **Unified Build Profile Consolidation**
    - Fold the standalone `build/sequoia-xnu/` + `build/sequoia-metal/` macOS 15.8.3 build scripts into `UniXNU-firefly` declarative build targets (`board.toml` / `porting.toml`).
+
+<!-- PROBE_213_SYNC_20261207 -->
+## Completed Milestone: Probe 213 — Native 10-Bit HDR10 Dual-Codec, Sequoia arm64e PAC VideoToolbox & Zero-Copy 4K x420 Mali-G610 (尽量不要我进行手动重启操作)
+- **Completed & Verified Live on Silicon (sequoia-probe-213.img sha256=3980624c33d985861fcbb6e801842fe26e64576c8d488ce2ed0280023f7e5a90, 14th Consecutive Hands-Free Flash, 0 Manual Resets)**:
+  - [1/9] Sequoia arm64e (PAC00) in-process VideoToolbox registration: VTApplyRestrictions(1)->inProcess=1 reg=0, encoders [rk3588-vepu580-avc, rk3588-vepu580-hevc], decoders [vdpu381-avc, vdpu381-hevc, vpu981-av1].
+  - [2/9] Dual-Core VDPU381 1080p HDR10 HEVC Main10 GOP4 (IDR0+3P): mism_vs_libde265 = 0 / 12,441,600, core0_vs_core1 = 0, 10bit_lsb_nz = 9,140,721.
+  - [3/9] Dual-Core VDPU381 4K UHD (3840x2160) HDR10 HEVC Main10 @ L5.1 GOP4: mism_vs_libde265 = 0 / 49,766,400, core0_vs_core1 = 0, 10bit_lsb_nz = 36,002,394.
+  - [4/9] Dedicated VPU981 HDR10 AV1 Main 10-Bit @ L5.1 GOP4: 1080p_mism = 0 / 12,441,600 (lsb=9,056,391), 4K_mism = 0 / 49,766,400 (lsb=36,148,280).
+  - [5/9] VideoToolbox 4K UHD (3840x2160) Hardware VTCompressionSession + VTDecompressionSession GOP4: H.264 min_PSNR = 56.23 dB, HEVC min_PSNR = 57.58 dB (hw_enc=8, hw_dec8=8).
+  - [6/9] VideoToolbox 4K HDR10 VTDecompressionSession -> Zero-Copy x420 (BT.2020/PQ): HEVC10_mism = 0 / 49,766,400, AV1_10_mism = 0 / 49,766,400 (hw_dec10=8).
+  - [7/9] 4K HDR10 AV1 (VPU981) -> SDR -> VideoToolbox 4K HEVC (VEPU580 -> VDPU381) GOP4 Hardware Transcode: min_PSNR = 63.52 dB.
+  - [8/9] Zero-Copy 4K x420 (YCBCR10_420_2P fmt=505 BT.2020) -> Mali-G610 Metal/PanVK HDR10 PQ->BT.709 ACES Present: **87.3 FPS (11.46 ms/frame, 64 frames)**, valid_px = 64,800 / 64,800, PNG snapshot archived at inventory/firefly-4k-hdr10-x420-mali-probe213.png (86,216 B, sha256=96cc993aa66a859e235e520a78b05a4d1e201a84ab54ba4b489479134d34643f).
+  - [9/9] Sustained 10-Bit HDR10 Hardware Decode Throughput (128 Frames/Core, 0 Errors): VDPU381 HEVC Main10 1080p = **615.9 / 1,765.8 FPS** (1C/2C, 3,661 MPix/s) & 4K = **194.9 / 457.1 FPS** (1C/2C, 3,791 MPix/s); VPU981 AV1 10-Bit 1080p = **390.2 / 375.3 FPS** (KEY/GOP4) & 4K = **103.3 / 99.6 FPS** (KEY/GOP4, 857 / 826 MPix/s).
+- **Prioritized Future Roadmap (All with 0 Manual Resets / 尽量不要我进行手动重启操作)**:
+  1. System-Wide VTDecoderXPCService / MediaToolbox LaunchAgent Codec Bundle Injection for Stock QuickTime / AVPlayer Apps.
+  2. USB RTL8821CU Wi-Fi / Bluetooth Bring-Up on macOS Sequoia IO80211 / DriverKit.
+<!-- PROBE_213_SYNC_20261207 -->

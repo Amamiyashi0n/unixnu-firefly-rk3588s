@@ -70,17 +70,20 @@ const char __attribute__((section("__DATA_CONST,__const"))) kAv1dStr6[] =
 const char __attribute__((section("__DATA_CONST,__const"))) kAv1dStrErr[] =
     "rk3588-av1d: err d=%u sta=0x%x axi=%u/%u pkt=%u\n";
 
-const uint32_t * const __attribute__((section("__DATA_CONST,__const"))) kDescRegs[10] = {
-  kAv1dRegs_0, kAv1dRegs_1, kAv1dRegs_2, kAv1dRegs_3, kAv1dRegs_4,
-  kAv1dRegs_5, kAv1dRegs_6, kAv1dRegs_7, kAv1dRegs_8, kAv1dRegs_9
+const uint32_t * const __attribute__((section("__DATA_CONST,__const"))) kDescRegs[18] = {
+  kAv1dRegs_0,  kAv1dRegs_1,  kAv1dRegs_2,  kAv1dRegs_3,  kAv1dRegs_4,  kAv1dRegs_5,
+  kAv1dRegs_6,  kAv1dRegs_7,  kAv1dRegs_8,  kAv1dRegs_9,  kAv1dRegs_10, kAv1dRegs_11,
+  kAv1dRegs_12, kAv1dRegs_13, kAv1dRegs_14, kAv1dRegs_15, kAv1dRegs_16, kAv1dRegs_17
 };
-const uint8_t * const __attribute__((section("__DATA_CONST,__const"))) kDescTile[10] = {
-  kAv1dTile_0, kAv1dTile_1, kAv1dTile_2, kAv1dTile_3, kAv1dTile_4,
-  kAv1dTile_5, kAv1dTile_6, kAv1dTile_7, kAv1dTile_8, kAv1dTile_9
+const uint8_t * const __attribute__((section("__DATA_CONST,__const"))) kDescTile[18] = {
+  kAv1dTile_0,  kAv1dTile_1,  kAv1dTile_2,  kAv1dTile_3,  kAv1dTile_4,  kAv1dTile_5,
+  kAv1dTile_6,  kAv1dTile_7,  kAv1dTile_8,  kAv1dTile_9,  kAv1dTile_10, kAv1dTile_11,
+  kAv1dTile_12, kAv1dTile_13, kAv1dTile_14, kAv1dTile_15, kAv1dTile_16, kAv1dTile_17
 };
-const uint8_t * const __attribute__((section("__DATA_CONST,__const"))) kDescGm[10] = {
-  kAv1dGm_0, kAv1dGm_1, kAv1dGm_2, kAv1dGm_3, kAv1dGm_4,
-  kAv1dGm_5, kAv1dGm_6, kAv1dGm_7, kAv1dGm_8, kAv1dGm_9
+const uint8_t * const __attribute__((section("__DATA_CONST,__const"))) kDescGm[18] = {
+  kAv1dGm_0,  kAv1dGm_1,  kAv1dGm_2,  kAv1dGm_3,  kAv1dGm_4,  kAv1dGm_5,
+  kAv1dGm_6,  kAv1dGm_7,  kAv1dGm_8,  kAv1dGm_9,  kAv1dGm_10, kAv1dGm_11,
+  kAv1dGm_12, kAv1dGm_13, kAv1dGm_14, kAv1dGm_15, kAv1dGm_16, kAv1dGm_17
 };
 
 constexpr uint64_t kCruPhys       = 0xfd7c0000ULL;
@@ -94,13 +97,13 @@ constexpr uint32_t kDmaPhysBase   = 0x32000000u;
 constexpr uint32_t kDmaPhysSize   = 0x06000000u; /* 96 MiB WC */
 
 constexpr uint32_t kOffCdfBase    = 0x00004000u;
-constexpr uint32_t kOffCdfOut     = 0x0001c000u;
-constexpr uint32_t kOffTileBase   = 0x00020000u;
-constexpr uint32_t kOffGmBase     = 0x00030000u;
-constexpr uint32_t kOffMcSync     = 0x0003c000u;
-constexpr uint32_t kOffFiltMem    = 0x00040000u;
+constexpr uint32_t kOffCdfOut     = 0x00024000u;
+constexpr uint32_t kOffTileBase   = 0x00028000u;
+constexpr uint32_t kOffGmBase     = 0x0003c000u;
+constexpr uint32_t kOffMcSync     = 0x00050000u;
+constexpr uint32_t kOffFiltMem    = 0x00060000u;
 constexpr uint32_t kOffStrm       = 0x00100000u;
-constexpr uint32_t kOffPpOut      = 0x04500000u;
+constexpr uint32_t kOffPpOut      = 0x04e00000u;
 
 constexpr uint32_t kStagePhysBase = 0x2e800000u;
 constexpr uint32_t kStagePhysSize = 0x01400000u; /* 20 MiB WB-cached staging (0 B IOMalloc) */
@@ -352,7 +355,7 @@ bool ensureHwLocked() {
   wcZero64(gDmaVirt + kOffCdfOut,  0x004000u);
   wcZero64(gDmaVirt + kOffMcSync,  0x004000u);
   wcZero64(gDmaVirt + kOffFiltMem, 0x080000u);
-  for (uint32_t d = 0; d < 10u; ++d) {
+  for (uint32_t d = 0; d < 18u; ++d) {
     wcZero64(gDmaVirt + kOffTileBase + d * 0x1000u, 0x1000u);
     wcZero64(gDmaVirt + kOffGmBase   + d * 0x1000u, 0x1000u);
     wcCopyToDma(gDmaVirt + kOffTileBase + d * 0x1000u, kDescTile[d], 32u);
@@ -366,9 +369,9 @@ bool ensureHwLocked() {
 }
 
 void modeDims(uint32_t rm, uint32_t *outW, uint32_t *outH) {
-  if (rm == FIREFLY_AV1D_RES_3840x2160) {
+  if (rm == FIREFLY_AV1D_RES_3840x2160 || rm == FIREFLY_AV1D_RES_10B_3840x2160) {
     *outW = 3840u; *outH = 2160u;
-  } else if (rm == FIREFLY_AV1D_RES_1920x1080) {
+  } else if (rm == FIREFLY_AV1D_RES_1920x1080 || rm == FIREFLY_AV1D_RES_10B_1920x1080) {
     *outW = 1920u; *outH = 1080u;
   } else if (rm == FIREFLY_AV1D_RES_640x360) {
     *outW = 640u;  *outH = 360u;
@@ -378,15 +381,11 @@ void modeDims(uint32_t rm, uint32_t *outW, uint32_t *outH) {
 }
 
 uint32_t selectDescIdx(uint32_t rm, uint32_t gopIdx) {
-  if (rm == FIREFLY_AV1D_RES_3840x2160) {
-    return 6u + (gopIdx & 3u);
-  }
-  if (rm == FIREFLY_AV1D_RES_1920x1080) {
-    return 2u + (gopIdx & 3u);
-  }
-  if (rm == FIREFLY_AV1D_RES_640x360) {
-    return 1u;
-  }
+  if (rm == FIREFLY_AV1D_RES_10B_3840x2160) return 14u + (gopIdx & 3u);
+  if (rm == FIREFLY_AV1D_RES_10B_1920x1080) return 10u + (gopIdx & 3u);
+  if (rm == FIREFLY_AV1D_RES_3840x2160)     return 6u  + (gopIdx & 3u);
+  if (rm == FIREFLY_AV1D_RES_1920x1080)     return 2u  + (gopIdx & 3u);
+  if (rm == FIREFLY_AV1D_RES_640x360)       return 1u;
   return 0u;
 }
 
@@ -421,7 +420,7 @@ bool extractFrameObu(const uint8_t *buf, uint32_t len, uint32_t gopIdx,
 bool runAv1DecodeHw(uint32_t descIdx, const uint8_t *pktPtr, uint32_t pktBytes,
                     bool stageStream, uint32_t *outIrq, uint32_t *outUs,
                     uint32_t *outAxiRd, uint32_t *outAxiWr) {
-  if (descIdx >= 10u || pktBytes == 0u || pktBytes > 0x3fc000u) return false;
+  if (descIdx >= 18u || pktBytes == 0u || pktBytes > 0x2fc000u) return false;
 
   if (stageStream) {
     const uint32_t padEnd = (pktBytes + 255u) & ~255u;
@@ -429,8 +428,8 @@ bool runAv1DecodeHw(uint32_t descIdx, const uint8_t *pktPtr, uint32_t pktBytes,
     for (uint32_t z = pktBytes; z < padEnd; ++z) gDmaVirt[kOffStrm + z] = 0u;
     wcZero64(gDmaVirt + kOffCdfOut, 0x3000u);
     wcZero64(gDmaVirt + kOffMcSync, 0x1000u);
-    if (descIdx <= 2u || descIdx == 6u) {
-      wcZero64(gDmaVirt + kOffFiltMem, 0x60000u);
+    if (descIdx <= 2u || descIdx == 6u || descIdx == 10u || descIdx == 14u) {
+      wcZero64(gDmaVirt + kOffFiltMem, 0x80000u);
     }
   }
   dsbSy();
@@ -567,7 +566,8 @@ int rkav1dIoctl(dev_t, unsigned long cmd, char *data, int, struct proc *) {
     IOLockLock(gMutex);
     if (!ensureHwLocked()) { IOLockUnlock(gMutex); return 6; }
     FireflyAv1dDecodeReq *req = reinterpret_cast<FireflyAv1dDecodeReq *>(data);
-    const uint32_t rm     = (req->res_mode <= FIREFLY_AV1D_RES_3840x2160) ? req->res_mode : 0u;
+    const uint32_t rm     = (req->res_mode <= FIREFLY_AV1D_RES_10B_3840x2160) ? req->res_mode : 0u;
+    const bool     is10b  = (rm >= FIREFLY_AV1D_RES_10B_1920x1080);
     const uint32_t gopIdx = req->flags & 0xffffu;
     const uint32_t inLen  = (req->in_bytes != 0u && req->in_bytes <= kMaxInBytes) ? req->in_bytes : gStagedInBytes;
     const uint8_t *pktPtr = nullptr;
@@ -581,10 +581,26 @@ int rkav1dIoctl(dev_t, unsigned long cmd, char *data, int, struct proc *) {
     const uint32_t descIdx = selectDescIdx(rm, gopIdx);
     uint32_t irq = 0u, us = 0u, ar = 0u, aw = 0u;
     const bool ok = runAv1DecodeHw(descIdx, pktPtr, pktLen, true, &irq, &us, &ar, &aw);
-    const uint32_t nv12Bytes = w * h * 3u / 2u;
+    uint32_t outBytes = 0u;
     if (ok) {
-      wcCopyFromDma(gHeapOut, gDmaVirt + kOffPpOut, nv12Bytes);
-      gStagedOutBytes = nv12Bytes;
+      if (is10b) {
+        const uint32_t hwStride = (w == 3840u) ? 4864u : 2816u;
+        const uint32_t rowBytes = (w == 3840u) ? 4800u : 2400u;
+        const uint8_t *ppBase   = gDmaVirt + kOffPpOut;
+        for (uint32_t r = 0u; r < h; ++r) {
+          wcCopyFromDma(gHeapOut + r * rowBytes, ppBase + r * hwStride, rowBytes);
+        }
+        const uint8_t *uvSrc = ppBase   + hwStride * h;
+        uint8_t       *uvDst = gHeapOut + rowBytes * h;
+        for (uint32_t r = 0u; r < (h >> 1); ++r) {
+          wcCopyFromDma(uvDst + r * rowBytes, uvSrc + r * hwStride, rowBytes);
+        }
+        outBytes = rowBytes * h * 3u / 2u;
+      } else {
+        outBytes = w * h * 3u / 2u;
+        wcCopyFromDma(gHeapOut, gDmaVirt + kOffPpOut, outBytes);
+      }
+      gStagedOutBytes = outBytes;
     }
     req->width          = w;
     req->height         = h;
@@ -593,7 +609,7 @@ int rkav1dIoctl(dev_t, unsigned long cmd, char *data, int, struct proc *) {
     req->axi_rd_words   = ar;
     req->axi_wr_words   = aw;
     req->pkt_bytes      = pktLen;
-    req->out_nv12_bytes = ok ? nv12Bytes : 0u;
+    req->out_nv12_bytes = outBytes;
     IOLockUnlock(gMutex);
     return ok ? 0 : 5;
   }
@@ -602,8 +618,8 @@ int rkav1dIoctl(dev_t, unsigned long cmd, char *data, int, struct proc *) {
     IOLockLock(gMutex);
     if (!ensureHwLocked()) { IOLockUnlock(gMutex); return 6; }
     FireflyAv1dBenchReq *req = reinterpret_cast<FireflyAv1dBenchReq *>(data);
-    const uint32_t rm     = (req->res_mode <= FIREFLY_AV1D_RES_3840x2160) ? req->res_mode : 0u;
-    const uint32_t gopLen = ((rm == FIREFLY_AV1D_RES_1920x1080 || rm == FIREFLY_AV1D_RES_3840x2160) && req->gop_len == 4u) ? 4u : 1u;
+    const uint32_t rm     = (req->res_mode <= FIREFLY_AV1D_RES_10B_3840x2160) ? req->res_mode : 0u;
+    const uint32_t gopLen = ((rm >= FIREFLY_AV1D_RES_1920x1080) && req->gop_len == 4u) ? 4u : 1u;
     const uint32_t iters  = (req->frames == 0u) ? 1u : ((req->frames > 4096u) ? 4096u : req->frames);
     const uint32_t inLen  = (req->in_bytes != 0u && req->in_bytes <= kMaxInBytes) ? req->in_bytes : gStagedInBytes;
 

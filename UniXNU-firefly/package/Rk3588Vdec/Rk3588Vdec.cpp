@@ -59,6 +59,7 @@ namespace {
 #include "Rk3588VdecHevcTemplate.inc"
 #include "Rk3588Vdec1080pTemplate.inc"
 #include "Rk3588Vdec4kTemplate.inc"
+#include "Rk3588VdecHdr10Template.inc"
 
 const char __attribute__((section("__DATA_CONST,__const"))) kVdecStr0[] = "rk3588-vdec: RKVDEC2 @ 0xfdc38000+0xfdc48000 id=[0x%x,0x%x] clk=%uMHz mmu=[0x%x,0x%x,0x%x,0x%x] pass=0x%x major=%d\n";
 const char __attribute__((section("__DATA_CONST,__const"))) kVdecStr1[] = "rk3588-vdec: failed to map 0x20000000 WC or 0x2d400000 WB carveout\n";
@@ -94,6 +95,8 @@ constexpr uint32_t kOffHevcPps360   = 0x0054000u;
 constexpr uint32_t kOffHevcPps1080  = 0x0058000u;
 constexpr uint32_t kOffHevcPps2160  = 0x005c000u;
 constexpr uint32_t kOffHevcRps      = 0x0060000u;
+constexpr uint32_t kOffHevc10Pps1080 = 0x0064000u;
+constexpr uint32_t kOffHevc10Pps2160 = 0x0068000u;
 constexpr uint32_t kOffRcb          = 0x0080000u; /* 1 MiB RCB */
 constexpr uint32_t kOffColmv0       = 0x0180000u; /* 9 MiB 4K ColMV 0 */
 constexpr uint32_t kOffColmv1       = 0x0a80000u; /* 9 MiB 4K ColMV 1 */
@@ -370,20 +373,37 @@ void cruResetCore(unsigned core) {
 }
 
 uint32_t clampDecResMode(uint32_t rm) {
-  return (rm <= FIREFLY_VDEC_RES_HEVC_3840x2160) ? rm : FIREFLY_VDEC_RES_256x256;
+  return (rm <= FIREFLY_VDEC_RES_HEVC10_3840x2160) ? rm : FIREFLY_VDEC_RES_256x256;
+}
+
+bool isDecHevc10Mode(uint32_t rm) {
+  return (rm == FIREFLY_VDEC_RES_HEVC10_1920x1080) || (rm == FIREFLY_VDEC_RES_HEVC10_3840x2160);
 }
 
 bool isDecHevcMode(uint32_t rm) {
-  return (rm == FIREFLY_VDEC_RES_HEVC_256x256) ||
+  return isDecHevc10Mode(rm) ||
+         (rm == FIREFLY_VDEC_RES_HEVC_256x256) ||
          (rm == FIREFLY_VDEC_RES_HEVC_640x360) ||
          (rm == FIREFLY_VDEC_RES_HEVC_1920x1080) ||
          (rm == FIREFLY_VDEC_RES_HEVC_3840x2160);
 }
 
+bool isDec2160Mode(uint32_t rm) {
+  return (rm == FIREFLY_VDEC_RES_3840x2160) ||
+         (rm == FIREFLY_VDEC_RES_HEVC_3840x2160) ||
+         (rm == FIREFLY_VDEC_RES_HEVC10_3840x2160);
+}
+
+bool isDec1080Mode(uint32_t rm) {
+  return (rm == FIREFLY_VDEC_RES_1920x1080) ||
+         (rm == FIREFLY_VDEC_RES_HEVC_1920x1080) ||
+         (rm == FIREFLY_VDEC_RES_HEVC10_1920x1080);
+}
+
 void decModeDims(uint32_t rm, uint32_t *outW, uint32_t *outH) {
-  if (rm >= FIREFLY_VDEC_RES_3840x2160) {
+  if (isDec2160Mode(rm)) {
     *outW = 3840u; *outH = 2160u;
-  } else if (rm >= FIREFLY_VDEC_RES_1920x1080) {
+  } else if (isDec1080Mode(rm)) {
     *outW = 1920u; *outH = 1080u;
   } else if (rm == FIREFLY_VDEC_RES_640x360 || rm == FIREFLY_VDEC_RES_HEVC_640x360) {
     *outW = 640u;  *outH = 360u;
@@ -423,9 +443,10 @@ bool runCoreDecodeHw(unsigned core, uint32_t resMode, uint32_t gopIdx, uint32_t 
                      uint32_t *outIrq, uint32_t *outUs, uint32_t *outCycles, uint32_t dbgFlags = 0u) {
   if (core >= 2u || !gRegs[core] || !gLink[core] || !gCcu || sliceBytes == 0u) return false;
   volatile uint8_t *regs  = gRegs[core];
+  const bool isHevc10     = isDecHevc10Mode(resMode);
   const bool isHevc       = isDecHevcMode(resMode);
-  const bool is2160       = (resMode >= FIREFLY_VDEC_RES_3840x2160);
-  const bool is1080       = (!is2160 && resMode >= FIREFLY_VDEC_RES_1920x1080);
+  const bool is2160       = isDec2160Mode(resMode);
+  const bool is1080       = isDec1080Mode(resMode);
   const bool is360        = (resMode == FIREFLY_VDEC_RES_640x360 || resMode == FIREFLY_VDEC_RES_HEVC_640x360);
   const bool isP          = (gopIdx > 0u);
   const uint32_t curS     = isP ? (gopIdx & 1u) : 0u;
@@ -434,9 +455,10 @@ bool runCoreDecodeHw(unsigned core, uint32_t resMode, uint32_t gopIdx, uint32_t 
   const uint32_t coreMask   = (core == 0u) ? 0x00010001u : 0x00020002u;
   const uint32_t corePa     = kDmaPhysBase + core * kCoreStride;
   const uint32_t cabacPa    = corePa + (isHevc ? kOffHevcCabac : kOffCabac);
-  const uint32_t spsPa      = corePa + (isHevc
-      ? (is2160 ? kOffHevcPps2160 : (is1080 ? kOffHevcPps1080 : (is360 ? kOffHevcPps360 : kOffHevcPps256)))
-      : (is2160 ? kOffSps2160     : (is1080 ? kOffSps1080     : (is360 ? kOffSps360     : kOffSps256))));
+  const uint32_t spsPa      = corePa + (isHevc10
+      ? (is2160 ? kOffHevc10Pps2160 : kOffHevc10Pps1080)
+      : (isHevc ? (is2160 ? kOffHevcPps2160 : (is1080 ? kOffHevcPps1080 : (is360 ? kOffHevcPps360 : kOffHevcPps256)))
+                : (is2160 ? kOffSps2160     : (is1080 ? kOffSps1080     : (is360 ? kOffSps360     : kOffSps256)))));
   const uint32_t rpsPa      = corePa + (isHevc ? kOffHevcRps : kOffRps);
   const uint32_t rcbPa      = corePa + kOffRcb;
   const uint32_t colmvCurPa = corePa + (curS ? kOffColmv1  : kOffColmv0);
@@ -444,9 +466,10 @@ bool runCoreDecodeHw(unsigned core, uint32_t resMode, uint32_t gopIdx, uint32_t 
   const uint32_t strmPa     = corePa + kOffStrm;
   const uint32_t decoutPa   = corePa + (curS ? kOffDecout1 : kOffDecout0);
   const uint32_t refPa      = corePa + (refS ? kOffDecout1 : kOffDecout0);
-  const uint32_t *rcbOff    = isHevc
-      ? (is2160 ? kRkvdecHevcRcbOff_3840x2160 : (is1080 ? kRkvdecHevcRcbOff_1920x1080 : (is360 ? kRkvdecHevcRcbOff_640x360 : kRkvdecHevcRcbOff_256x256)))
-      : (is2160 ? kRkvdecRcbOff_3840x2160     : (is1080 ? kRkvdecRcbOff_1920x1080     : (is360 ? kRkvdecRcbOff_640x360     : kRkvdecRcbOff_256x256)));
+  const uint32_t *rcbOff    = isHevc10
+      ? (is2160 ? kRkvdecHevc10RcbOff_3840x2160 : kRkvdecHevc10RcbOff_1920x1080)
+      : (isHevc ? (is2160 ? kRkvdecHevcRcbOff_3840x2160 : (is1080 ? kRkvdecHevcRcbOff_1920x1080 : (is360 ? kRkvdecHevcRcbOff_640x360 : kRkvdecHevcRcbOff_256x256)))
+                : (is2160 ? kRkvdecRcbOff_3840x2160     : (is1080 ? kRkvdecRcbOff_1920x1080     : (is360 ? kRkvdecRcbOff_640x360     : kRkvdecRcbOff_256x256))));
 
   if (!isHevc) {
     uint8_t *rpsVirt = gDmaVirt + static_cast<size_t>(core) * kCoreStride + kOffRps;
@@ -487,7 +510,7 @@ bool runCoreDecodeHw(unsigned core, uint32_t resMode, uint32_t gopIdx, uint32_t 
   if (dbgFlags & 0x01u) r12 &= ~0x80u;
   if (dbgFlags & 0x02u) r12 &= ~0x01u;
   if (dbgFlags & 0x20u) r12 |= 0x100u;
-  uint32_t r13 = isP ? 0x00048203u : 0x01048203u;
+  uint32_t r13 = isHevc10 ? (isP ? 0x00048201u : 0x01048201u) : (isP ? 0x00048203u : 0x01048203u);
   if (dbgFlags & 0x04u) r13 &= ~0x02u;
   wr32(regs, 12u * 4u, r12);
   wr32(regs, 13u * 4u, r13);
@@ -495,10 +518,12 @@ bool runCoreDecodeHw(unsigned core, uint32_t resMode, uint32_t gopIdx, uint32_t 
   wr32(regs, 15u * 4u, 0u);
   wr32(regs, 16u * 4u, ((sliceBytes + 15u) & ~15u) + (isHevc ? 64u : 0u));
   wr32(regs, 17u * 4u, (isHevc && !(dbgFlags & 0x80u)) ? 0x00000001u : 0x00003fffu);
-  const uint32_t r18 = is2160 ? 0xf0u : (is1080 ? 0x78u : (is360 ? 0x28u : 0x10u));
-  const uint32_t r20 = is2160 ? 0x0007e900u
-                              : (is1080 ? (isHevc ? 0x0001fa40u : 0x0001fe00u)
-                                        : (is360  ? (isHevc ? 0x00003840u : 0x00003980u) : 0x00001000u));
+  const uint32_t r18 = isHevc10 ? (is2160 ? 0x130u : 0xb0u)
+                                : (is2160 ? 0xf0u  : (is1080 ? 0x78u : (is360 ? 0x28u : 0x10u)));
+  const uint32_t r20 = isHevc10 ? (is2160 ? 0x000a0500u : 0x0002e680u)
+                                : (is2160 ? 0x0007e900u
+                                          : (is1080 ? (isHevc ? 0x0001fa40u : 0x0001fe00u)
+                                                    : (is360  ? (isHevc ? 0x00003840u : 0x00003980u) : 0x00001000u)));
   wr32(regs, 18u * 4u, r18);
   wr32(regs, 19u * 4u, r18);
   wr32(regs, 20u * 4u, r20);
@@ -508,7 +533,7 @@ bool runCoreDecodeHw(unsigned core, uint32_t resMode, uint32_t gopIdx, uint32_t 
   wr32(regs, 27u * 4u, 0u);
   wr32(regs, 28u * 4u, (core << 16));
   for (uint32_t r = 29u; r <= 31u; ++r) wr32(regs, r * 4u, 0u);
-  wr32(regs, 32u * 4u, 0x00ffffffu);
+  wr32(regs, 32u * 4u, isHevc10 ? 0x0003ffffu : 0x00ffffffu);
 
   for (uint32_t r = 64u; r <= 112u; ++r) {
     wr32(regs, r * 4u, (isHevc && r == 103u) ? 0x0000ffffu : 0u);
@@ -686,8 +711,10 @@ bool ensureHwLocked() {
     wcZero64(slot + kOffHevcPps256,  0x004000u);
     wcZero64(slot + kOffHevcPps360,  0x004000u);
     wcZero64(slot + kOffHevcPps1080, 0x004000u);
-    wcZero64(slot + kOffHevcPps2160, 0x004000u);
-    wcZero64(slot + kOffHevcRps,     0x001000u);
+    wcZero64(slot + kOffHevcPps2160,   0x004000u);
+    wcZero64(slot + kOffHevcRps,       0x001000u);
+    wcZero64(slot + kOffHevc10Pps1080, 0x004000u);
+    wcZero64(slot + kOffHevc10Pps2160, 0x004000u);
     wcZero64(slot + kOffRcb,         0x100000u);
     wcZero64(slot + kOffColmv0,      0x900000u);
     wcZero64(slot + kOffColmv1,      0x900000u);
@@ -704,7 +731,9 @@ bool ensureHwLocked() {
       wcCopyToDma(slot + kOffHevcPps256  + i * 112u, kRkvdecHevcSpsPps112_256x256,   112u);
       wcCopyToDma(slot + kOffHevcPps360  + i * 112u, kRkvdecHevcSpsPps112_640x360,   112u);
       wcCopyToDma(slot + kOffHevcPps1080 + i * 112u, kRkvdecHevcSpsPps112_1920x1080, 112u);
-      wcCopyToDma(slot + kOffHevcPps2160 + i * 112u, kRkvdecHevcSpsPps112_3840x2160, 112u);
+      wcCopyToDma(slot + kOffHevcPps2160   + i * 112u, kRkvdecHevcSpsPps112_3840x2160,   112u);
+      wcCopyToDma(slot + kOffHevc10Pps1080 + i * 112u, kRkvdecHevc10SpsPps112_1920x1080, 112u);
+      wcCopyToDma(slot + kOffHevc10Pps2160 + i * 112u, kRkvdecHevc10SpsPps112_3840x2160, 112u);
     }
   }
   initVdecIommu();
@@ -795,9 +824,10 @@ int rkvdecIoctl(dev_t, unsigned long cmd, char *data, int, struct proc *) {
     const uint32_t dbgFlags = ((req->core_sel >> 8u) & 0xffu);
     const uint32_t gopIdx   = (req->core_sel >> 16u);
     const uint32_t resMode  = clampDecResMode(req->res_mode);
+    const bool     isHevc10 = isDecHevc10Mode(resMode);
     const bool     isHevc   = isDecHevcMode(resMode);
-    const bool     is2160   = (resMode >= FIREFLY_VDEC_RES_3840x2160);
-    const bool     is1080   = (!is2160 && resMode >= FIREFLY_VDEC_RES_1920x1080);
+    const bool     is2160   = isDec2160Mode(resMode);
+    const bool     is1080   = isDec1080Mode(resMode);
     const bool     is360    = (resMode == FIREFLY_VDEC_RES_640x360 || resMode == FIREFLY_VDEC_RES_HEVC_640x360);
     const uint32_t inBytes  = req->in_bytes;
     IOLockLock(gMutex);
@@ -806,7 +836,8 @@ int rkvdecIoctl(dev_t, unsigned long cmd, char *data, int, struct proc *) {
     if (sliceLen == 0u) { IOLockUnlock(gMutex); return 22; }
     const uint32_t curS = (gopIdx > 0u) ? (gopIdx & 1u) : 0u;
     uint8_t *decoutVirt = gDmaVirt + static_cast<size_t>(core) * kCoreStride + (curS ? kOffDecout1 : kOffDecout0);
-    wcZero64(decoutVirt, is2160 ? 0x0d00000u : (is1080 ? 0x380000u : (is360 ? 0x60000u : 0x20000u)));
+    wcZero64(decoutVirt, isHevc10 ? (is2160 ? 0x1000000u : 0x0480000u)
+                                  : (is2160 ? 0x0d00000u : (is1080 ? 0x380000u : (is360 ? 0x60000u : 0x20000u))));
     uint32_t irq = 0, us = 0, cyc = 0;
     const bool ok = runCoreDecodeHw(core, resMode, gopIdx, sliceLen, &irq, &us, &cyc, dbgFlags);
     if (!ok) {
@@ -815,7 +846,20 @@ int rkvdecIoctl(dev_t, unsigned long cmd, char *data, int, struct proc *) {
       IOLockUnlock(gMutex);
       return 5;
     }
-    if (is2160) {
+    if (isHevc10) {
+      const uint32_t hRows    = is2160 ? 2160u : 1080u;
+      const uint32_t hwStride = is2160 ? 4864u : 2816u;
+      const uint32_t rowBytes = is2160 ? 4800u : 2400u;
+      for (uint32_t r = 0u; r < hRows; ++r) {
+        wcCopyFromDma(gHeapOut + r * rowBytes, decoutVirt + r * hwStride, rowBytes);
+      }
+      const uint8_t *uvSrc = decoutVirt + hwStride * hRows;
+      uint8_t       *uvDst = gHeapOut   + rowBytes * hRows;
+      for (uint32_t r = 0u; r < (hRows >> 1); ++r) {
+        wcCopyFromDma(uvDst + r * rowBytes, uvSrc + r * hwStride, rowBytes);
+      }
+      gStagedOutBytes = rowBytes * hRows * 3u / 2u;
+    } else if (is2160) {
       const uint32_t outSz = 3840u * 2160u * 3u / 2u;
       wcCopyFromDma(gHeapOut, decoutVirt, outSz);
       gStagedOutBytes = outSz;
