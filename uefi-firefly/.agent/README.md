@@ -35,3 +35,8 @@ OUT="$PWD/out/launcher-sequoia-hdmi" tools/stub/build.sh
 - **Standing Directive (尽量不要我进行手动重启操作)**: Boot and recovery remain 100% automated via UEFI /boot/sequoia-probe.img auto-boot and 3-tier Safe Linux fallback (14 consecutive hands-free flashes with 0 manual physical resets).
 - **Low-4G Media Carveout Utilization**: Probe 213 10-bit HDR10 VDPU381 (0xc2000000, 64 MiB) and VPU981 (0xc8000000, 128 MiB with 18.5 MiB 10-bit reference slot stride and kOffPpOut = 0x04e00000) operate entirely inside existing Low-4G physical carveouts (0 B IOMalloc, no UEFI firmware flash needed).
 <!-- PROBE_213_SYNC_20261207 -->
+
+<!-- PROBE_214_SYNC_20261207 -->
+## Probe 214 Hands-Free Boot & Low-4G Carveout Continuity (尽量不要我进行手动重启操作)
+- **Standing Directive (尽量不要我进行手动重启操作)**: Verified across 16 consecutive hands-free UEFI/Safe-Linux flashes with 0 manual physical resets (`sequoia-probe-214.img` `sha256=b15d7ecb7d0170d45882865a659ef51c66b4d8d6c16b312013d56c0a4967a2e4`, `520 ms` contiguous `/boot/sequoia-probe.img` load, zero UEFI flash changes needed).
+<!-- PROBE_214_SYNC_20261207 -->

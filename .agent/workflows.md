@@ -90,3 +90,12 @@ Output: `uefi-firefly/out/launcher-sequoia-hdmi/uefi-launcher.img` (5,251,560 by
   2. **Host-Side Session Detachment & Non-Competing Polling**: Launch multi-stage adb shell suites via host-side Popen(..., start_new_session=True) writing remote .log/.rc files, and poll host PID completion (os.kill(pid, 0)) before issuing follow-up adb shell reads so high-priority (-n -20) benchmark runs are not contended.
   3. **No Core Dumps on Root Ramdisk & Zero-Rebuild GPU Tracing**: Never run ulimit -c unlimited on the 5.6 GiB root ramdisk (/). Use SHENG_DIAG=1 NMB_LOG_STDERR=1 to inspect /var/folders/zz/.../C/m2v-<prog>/pipelines-<pid>.log and /dev/ttyUSB0 FireflyExit telemetry without rebuilding.
 <!-- PROBE_213_SYNC_20261207 -->
+
+<!-- PROBE_214_SYNC_20261207 -->
+## Probe 214 Instant Tier-2 PSCI Reboot & Non-Root UID 501 AVFoundation Diagnostics
+- **Permanent Zero-Manual-Reset Policy (尽量不要我进行手动重启操作)**:
+  - **Tier-2 ADB `device` Handshake Gate (`16` Consecutive Hands-Free Flashes)**: Within the 30-minute `wdt-kick=1800` grace window, wait up to 7 seconds after `SETCONFIGURATION(1)` + `adb start-server` for `adb devices` to reach `device` before firing `adb -s 522485aca1eb578e shell /sbin/reboot -n -q`, achieving `< 0.35 s` ARM PSCI reset into U-Boot and ~35 s end-to-end Safe Linux flashing.
+  - **System-Wide `AVFoundation` Diagnostics**:
+    - `/usr/local/bin/firefly-avfoundation-bench` — 7-stage non-root `UID 501` (`unixnu`) verification of `/Library/Video/Plug-Ins/FireflyVideoCodec.bundle` + `/usr/local/lib/libFireflyVideoToolbox.dylib`, stock `AVAssetWriter` 4K `.mp4`/`.mov` authoring (`VEPU580`), stock `AVURLAsset`+`AVAssetReader` 4K 8-bit (`56.06 / 57.62 dB`) & 10-bit HDR10 (`0 / 49,766,400` mismatches on `VDPU381` & `VPU981`) decode, file-to-file 4K HDR10 `AV1 .mp4 -> HEVC .mov` transcode (`63.52 dB`), zero-link pure client injection, and `90.3 FPS` zero-copy `'x420'` `Mali-G610` ACES presentation (`ALL_FIREFLY_AVFOUNDATION_SYSTEM_CODEC_CHECKS_PASSED`).
+    - `DYLD_INSERT_LIBRARIES=/usr/local/lib/libFireflyVideoToolbox.dylib FIREFLY_VT_STATS_FILE=/tmp/vt.stats <app>` — zero-recompile hardware `AVFoundation` / `VideoToolbox` acceleration & telemetry for unmodified stock `arm64e` apps (`/usr/local/bin/firefly-avf-pure-client`).
+<!-- PROBE_214_SYNC_20261207 -->

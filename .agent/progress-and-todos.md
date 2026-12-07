@@ -226,3 +226,19 @@
   1. System-Wide VTDecoderXPCService / MediaToolbox LaunchAgent Codec Bundle Injection for Stock QuickTime / AVPlayer Apps.
   2. USB RTL8821CU Wi-Fi / Bluetooth Bring-Up on macOS Sequoia IO80211 / DriverKit.
 <!-- PROBE_213_SYNC_20261207 -->
+
+<!-- PROBE_214_SYNC_20261207 -->
+## Completed Milestone: Probe 214 — System-Wide Sequoia Hardware Video Codec Bundle & Non-Root UID 501 Stock AVFoundation 4K/HDR10 Suite (尽量不要我进行手动重启操作)
+- **Completed & Verified Live on Silicon (`sequoia-probe-214.img` `sha256=b15d7ecb7d0170d45882865a659ef51c66b4d8d6c16b312013d56c0a4967a2e4`, 16th Consecutive Hands-Free Flash, 0 Manual Resets)**:
+  - [1/7] Non-Root Desktop `UID=501` (`unixnu`) Auto-Bootstrap: `preMainInit=1 inProcess=1 dev0666=1 bundle=1 vtEncList=8 vtDecList=23` (`/Library/Video/Plug-Ins/FireflyVideoCodec.bundle` + `/usr/local/lib/libFireflyVideoToolbox.dylib`).
+  - [2/7] Stock `AVAssetWriter` 4K UHD (`3840x2160`, `8f=2xGOP4`) Hardware `VEPU580` Authoring: `avc.mp4=164,002 B`, `hevc.mov=454,530 B`, `hw_enc_frames=16`, `interComp=4`.
+  - [3/7] Stock `AVURLAsset` + `AVAssetReader` 4K UHD Hardware `VDPU381` Demux+Decode: `avc.mp4_minPSNR = 56.06 dB`, `hevc.mov_minPSNR = 57.62 dB`, `hw_dec8=16`, `decSessions=2`.
+  - [4/7] Stock `AVURLAsset` + `AVAssetReader` 4K 10-Bit HDR10 (`.mov` `'hvc1'` Main10 & `.mp4` `'av01'` Main 10-Bit, `BT.2020`/PQ) -> Zero-Copy `'x420'`: `HEVC10_mism = 0 / 49,766,400` (`VDPU381`), `AV1_10_mism = 0 / 49,766,400` (`VPU981`), `hw_dec10=8`.
+  - [5/7] File-to-File Stock `AVAssetReader` (4K HDR10 AV1 `.mp4` on `VPU981`) -> `AVAssetWriter` (4K HEVC `.mov` on `VEPU580`) Hardware Transcode: `min_PSNR = 63.52 dB`.
+  - [6/7] Zero-Link Unmodified Stock `AVFoundation` Client (`DYLD_INSERT_LIBRARIES=/usr/local/lib/libFireflyVideoToolbox.dylib /usr/local/bin/firefly-avf-pure-client`): `uid=501 init=1 inProc=1 encSessions=2 encFrames=4 decSessions=2 dec10=8` (`hevc_out_bytes=29,011`).
+  - [7/7] Zero-Copy `AVAssetReader` 4K `'x420'` (`MTLPixelFormatYCBCR10_420_2P = 505`, `BT.2020`) -> `Mali-G610` Metal/PanVK ACES Present (`euid=501`): **`90.3 FPS` (`11.07 ms`/frame, 64 frames)**, `valid_px = 64,800 / 64,800`, bit-exact PNG `sha256=96cc993aa66a859e235e520a78b05a4d1e201a84ab54ba4b489479134d34643f` archived at `inventory/firefly-4k-avfoundation-hdr10-mali-probe214.png`.
+  - Passed all **14/14** concurrent full-SoC hardware accelerator suites (`AVF`, `HDR10VT`, `UHD4K`, `AV1D`, `VDEC`, `VENC`, `IEP`, `RGA2`, `DMA`, `JPEGD`, `VPU`, `RGA`, `NPU`, `MALI` all `EXIT=0`, `soc_mc = 49.0 °C`, `throttle_steps = 0`) archived in `inventory/sequoia-probe-214-avfoundation-system-codec-20261207.log`.
+- **Prioritized Future Roadmap (All with 0 Manual Resets / 尽量不要我进行手动重启操作)**:
+  1. Native Desktop GUI Media Player App (`FireflyPlayer.app`) Integrating Hardware `AVFoundation` + `CAMetalLayer` HDR10 ACES + `FireflyAudio` ES8388 A/V Sync.
+  2. USB `RTL8821CU` Wi-Fi / Bluetooth Bring-Up on macOS Sequoia.
+<!-- PROBE_214_SYNC_20261207 -->

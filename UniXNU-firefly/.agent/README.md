@@ -23,3 +23,9 @@ Board integration repository for **Firefly ROC-RK3588S-PC V12** targeting **macO
 - **Standing Directive (尽量不要我进行手动重启操作)**: Enforced across 14 consecutive hands-free flashes (0 manual physical resets).
 - **Probe 213 Packages (100% Live-Verified [1/9]-[9/9] EXIT_RC=0)**: package/Rk3588Vdec (Dual-Core VDPU381 10-bit HEVC Main10 @ L5.1 modes 8/9, packed NV15, 0 / 49,766,400 4K mismatches, 457.1 FPS 4K 2-core) and package/Rk3588Av1d (VPU981 10-bit AV1 Main 10-Bit @ L5.1 modes 4/5, 103.3 / 99.6 FPS 4K + FireflyVideoToolboxBridge.h Sequoia arm64e PAC in-process VideoToolbox plugin + firefly-hdr10-vt-bench.mm 87.3 FPS zero-copy 4K x420 Metal/PanVK ACES presentation); prelinked kernel Segment __TEXT == 1,622,016 exact (ZERO_SIMD_OK).
 <!-- PROBE_213_SYNC_20261207 -->
+
+<!-- PROBE_214_SYNC_20261207 -->
+## Probe 214 System-Wide Sequoia Codec Bundle & AVFoundation Package Sync (尽量不要我进行手动重启操作)
+- **Standing Directive (尽量不要我进行手动重启操作)**: Enforced across 16 consecutive hands-free flashes (0 manual physical resets); kernel `24H241-soft-pauth-apfs-v213.macho` (`Segment __TEXT == 1,622,016` exact) preserved untouched.
+- **Probe 214 Userspace Deliverables (`package/Rk3588Av1d/`)**: `FireflyVideoCodecPlugin.{h,mm}` (`libFireflyVideoToolbox.dylib` + `FireflyVideoCodec.bundle`), upgraded `FireflyVideoToolboxBridge.h` (`IsPreferredInternalPlugin`, `'hev1'`, `'x420'` encoder input, `av1C` `configOBUs` auto-injection, cold-boot `IOC_INFO` warm-up), `firefly-avf-pure-client.mm`, and `firefly-avfoundation-bench.mm` (all 7/7 stages & 14/14 full-SoC suites `EXIT=0` as `UID 501`).
+<!-- PROBE_214_SYNC_20261207 -->
