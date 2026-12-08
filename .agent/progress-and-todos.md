@@ -242,3 +242,18 @@
   1. Native Desktop GUI Media Player App (`FireflyPlayer.app`) Integrating Hardware `AVFoundation` + `CAMetalLayer` HDR10 ACES + `FireflyAudio` ES8388 A/V Sync.
   2. USB `RTL8821CU` Wi-Fi / Bluetooth Bring-Up on macOS Sequoia.
 <!-- PROBE_214_SYNC_20261207 -->
+
+<!-- PROBE_215_SYNC_20261208 -->
+## Completed Milestone: Probe 215 — Native macOS Sequoia Desktop Hardware 4K HDR10 A/V Media Player (`FireflyPlayer.app`) & `O_CLOEXEC` `firefly-adbd` (尽量不要我进行手动重启操作)
+- **Completed & Verified Live on Silicon (`sequoia-probe-215.img` `sha256=2f5fb8f8db404a0902e7a8dcd8c4c4d7ca6456357597dd85fd8d122b84145d28`, 30th Consecutive Hands-Free Flash, 0 Manual Resets)**:
+  - [1/6] Aqua Session & Silicon Discovery: `uid=501 appBundle=1 vtPreMain=1(inProc=1) gpu=NativeBridgeMetalDevice audioUID=46(rate=48000Hz)` (`/Applications/FireflyPlayer.app` + `/usr/local/bin/firefly-player`, `CDHash=28ec25e9ebf008c0320f4c759d0ec2641ccfda86`, `firefly-adbd` `O_CLOEXEC` `CDHash=8eca13e5e2a281eb6f422edc53ebceb342b768f9`).
+  - [2/6] Multi-Track 4K (`3840x2160 @ 24.0 fps`) Video + `48 kHz` Stereo LPCM `.mov` Authoring: `avc_lpcm.mov=491,554 B` (`hw_enc=16` on dual-core `VEPU580`), `hevc10_av.mov=258,084 B` (`16f + 32,000 aud`), `av1_10_av.mov=294,115 B` (`16f + 32,000 aud`).
+  - [3/6] Live Aqua `NSWindow` & `CAMetalLayer` Ready: `winNum=36/43`, `screen=(1920x1080@1x)`, `frame=(269,157 1382x806)`, `drawable=(1280x684)`.
+  - [4/6] Real-Time Hardware 4K A/V Sync Playback (3 Clips, `48` 4K frames = `16` 8-bit `'420v'` + `32` 10-bit `'x420'` HDR10, `96,000` stereo 48 kHz audio frames): **`mean_av_drift = 1.69 ms` (`max_av_drift = 9.39 ms` settled; `6.76 ms` cold-login)**, `underruns = 0`, `cametal = 48`.
+  - [5/6] Live `WindowServer` On-Screen Verification & `1920x1080@60Hz` Aqua Desktop Screenshot: `OK src=screencapture+cgwindow ws_onscreen=1(wins=10) win_valid=9,860/9,860 menu=0xff252529 win_px=[0xffe30000,0xfff579e3,0xff00ffff]`, archived at `inventory/firefly-player-4k-hdr10-aqua-desktop-probe215.png` (`103,321 B`, `sha256=328ff23cdaf5148c14e269f0313066a2cad5174cd7a98b0faa2429b4950f21c7`).
+  - [6/6] Sustained 4K HDR10 `'x420'` -> `CAMetalLayer` Aqua Window Throughput: **`111.9-112.8 FPS` (`8.86-8.94 ms`/frame, 64 frames)**, `0` GPU stalls on `WindowServer` (`c2095/0 d2095`) and `FireflyPlayer` (`c110/0 d110`).
+  - Passed all **15/15** full-SoC hardware accelerator regression suites (`PLAYER`, `AVF`, `HDR10VT`, `UHD4K`, `AV1D`, `VDEC`, `VENC`, `IEP`, `RGA2`, `DMA`, `JPEGD`, `VPU`, `RGA`, `NPU`, `MALI` all `EXIT=0`, `soc_mc = 48.1-49.0 C`, `throttle_steps = 0`) archived in `inventory/sequoia-probe-215-desktop-av-player-20261208.log`.
+- **Prioritized Future Roadmap (All with 0 Manual Resets / 尽量不要我进行手动重启操作)**:
+  1. USB `RTL8821CU` / `IO80211` Wi-Fi & Bluetooth Bring-Up on macOS Sequoia 15.8.3.
+  2. Unify standalone `build/sequoia-xnu/` + `build/sequoia-metal/` pipeline into `UniXNU-firefly/board.toml`.
+<!-- PROBE_215_SYNC_20261208 -->

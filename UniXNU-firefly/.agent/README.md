@@ -29,3 +29,9 @@ Board integration repository for **Firefly ROC-RK3588S-PC V12** targeting **macO
 - **Standing Directive (尽量不要我进行手动重启操作)**: Enforced across 16 consecutive hands-free flashes (0 manual physical resets); kernel `24H241-soft-pauth-apfs-v213.macho` (`Segment __TEXT == 1,622,016` exact) preserved untouched.
 - **Probe 214 Userspace Deliverables (`package/Rk3588Av1d/`)**: `FireflyVideoCodecPlugin.{h,mm}` (`libFireflyVideoToolbox.dylib` + `FireflyVideoCodec.bundle`), upgraded `FireflyVideoToolboxBridge.h` (`IsPreferredInternalPlugin`, `'hev1'`, `'x420'` encoder input, `av1C` `configOBUs` auto-injection, cold-boot `IOC_INFO` warm-up), `firefly-avf-pure-client.mm`, and `firefly-avfoundation-bench.mm` (all 7/7 stages & 14/14 full-SoC suites `EXIT=0` as `UID 501`).
 <!-- PROBE_214_SYNC_20261207 -->
+
+<!-- PROBE_215_SYNC_20261208 -->
+## Probe 215 Desktop A/V Media Player (`FireflyPlayer.app`) & `O_CLOEXEC` ADB Sync (尽量不要我进行手动重启操作)
+- **Standing Directive (尽量不要我进行手动重启操作)**: Enforced across **30 consecutive hands-free flashes** (`0` manual physical resets); kernel `24H241-soft-pauth-apfs-v213.macho` (`Segment __TEXT == 1,622,016` exact) preserved untouched.
+- **Probe 215 Userspace Packages**: `package/FireflyPlayer/` (`FireflyPlayer.mm`, `Info.plist`, `README.md` -> `/Applications/FireflyPlayer.app` + `/usr/local/bin/firefly-player`, `1.69 ms` mean 4K HDR10 A/V sync drift, `112.8 FPS` 4K `'x420'` ACES window throughput) and `package/Rk3588UsbAdb/firefly-adbd.c` (`O_RDWR | O_CLOEXEC`); all **15/15** full-SoC suites `EXIT=0`.
+<!-- PROBE_215_SYNC_20261208 -->

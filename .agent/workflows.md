@@ -99,3 +99,12 @@ Output: `uefi-firefly/out/launcher-sequoia-hdmi/uefi-launcher.img` (5,251,560 by
     - `/usr/local/bin/firefly-avfoundation-bench` — 7-stage non-root `UID 501` (`unixnu`) verification of `/Library/Video/Plug-Ins/FireflyVideoCodec.bundle` + `/usr/local/lib/libFireflyVideoToolbox.dylib`, stock `AVAssetWriter` 4K `.mp4`/`.mov` authoring (`VEPU580`), stock `AVURLAsset`+`AVAssetReader` 4K 8-bit (`56.06 / 57.62 dB`) & 10-bit HDR10 (`0 / 49,766,400` mismatches on `VDPU381` & `VPU981`) decode, file-to-file 4K HDR10 `AV1 .mp4 -> HEVC .mov` transcode (`63.52 dB`), zero-link pure client injection, and `90.3 FPS` zero-copy `'x420'` `Mali-G610` ACES presentation (`ALL_FIREFLY_AVFOUNDATION_SYSTEM_CODEC_CHECKS_PASSED`).
     - `DYLD_INSERT_LIBRARIES=/usr/local/lib/libFireflyVideoToolbox.dylib FIREFLY_VT_STATS_FILE=/tmp/vt.stats <app>` — zero-recompile hardware `AVFoundation` / `VideoToolbox` acceleration & telemetry for unmodified stock `arm64e` apps (`/usr/local/bin/firefly-avf-pure-client`).
 <!-- PROBE_214_SYNC_20261207 -->
+
+<!-- PROBE_215_SYNC_20261208 -->
+## Probe 215 Native Desktop 4K HDR10 A/V Player & `O_CLOEXEC` ADB Workflow
+- **Permanent Zero-Manual-Reset Policy (尽量不要我进行手动重启操作)**:
+  - Verified across **30 consecutive hands-free flashes** (`0` manual physical `RESET` presses or power cycles); Tier-1 6ms-paced UART `/sbin/reboot -n -q` + U-Boot Safe Linux RAM flash completes in **`42 s`** (`sequoia-probe-215.img` `sha256=2f5fb8f8db404a0902e7a8dcd8c4c4d7ca6456357597dd85fd8d122b84145d28`).
+  - **Immediate `WallpaperAgent` Freeze on Cold Login**: Always freeze `WallpaperAgent` (`killall -STOP WallpaperAgent && killall -9 WallpaperVideoExtension VTDecoderXPCService`) in a `0.5 s` poll loop as soon as `Finder` spawns so `WindowServer` sustains `0` GPU stalls during heavy 4K Metal workloads.
+  - **Desktop A/V Player Benchmark & Interactive Launch**:
+    - `/usr/local/bin/firefly-player --benchmark` (or `/Applications/FireflyPlayer.app/Contents/MacOS/FireflyPlayer --benchmark`) — auto-unlocks `UID 501` if needed, freezes `WallpaperAgent`, launches `FireflyPlayer.app` inside `gui/501`, runs all 6/6 stages (`AVAssetWriter` + `HEVC Main10` + `AV1 10-Bit` dual-track 4K `.mov` authoring, `24.0 fps` `ES8388` `48 kHz` A/V-synced playback, `1920x1080` live Aqua desktop PNG capture to `/tmp/firefly-player-aqua-desktop-hdmi0.png`, and `112.8 FPS` 4K `'x420'` ACES window throughput), and prints `ALL_FIREFLY_DESKTOP_AV_PLAYER_CHECKS_PASSED`.
+<!-- PROBE_215_SYNC_20261208 -->

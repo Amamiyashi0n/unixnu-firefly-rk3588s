@@ -459,7 +459,7 @@ int main(void) {
     if (!payload) return 1;
 
     for (;;) {
-        int fd = open("/dev/firefly_adb", O_RDWR);
+        int fd = open("/dev/firefly_adb", O_RDWR | O_CLOEXEC);
         if (fd < 0) {
             usleep(500000);
             continue;
