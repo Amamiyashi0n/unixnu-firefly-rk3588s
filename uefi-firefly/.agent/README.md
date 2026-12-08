@@ -50,3 +50,8 @@ OUT="$PWD/out/launcher-sequoia-hdmi" tools/stub/build.sh
 ## Probe 216 Hands-Free Boot & Low-4G `0x30d00000` Wireless DMA Carveout Continuity (尽量不要我进行手动重启操作)
 - **Standing Directive (`尽量不要我进行手动重启操作`)**: Verified across **33 consecutive hands-free UEFI/Safe-Linux flashes** with `0` manual physical resets (`sequoia-probe-216.img` `sha256=3c1cf3eb6a4295d565fe642744f069b30f52f37d9618321cfa6bd88de6e77f78`, `0x30d00000` `256 KiB` Low-4G WC DMA carveout for `OHCI1` `HcBulkHeadED`, zero UEFI flash changes required).
 <!-- PROBE_216_SYNC_20261208 -->
+
+<!-- PROBE_217_SYNC_20261208 -->
+## Probe 217 Hands-Free Boot & `144 MiB` `/boot` Budget Continuity (`尽量不要我进行手动重启操作`)
+- **Standing Directive (`尽量不要我进行手动重启操作`)**: Verified across **34 consecutive hands-free UEFI/Safe-Linux flashes** with `0` manual physical resets (`sequoia-probe-217.img` `150,994,944 B` / `144 MiB`, `sha256=a99cacb7a73cebd4e801855c8efaeb268b2766fbc76f8fb7983ee1485b66055e`, untouched kernel `24H241-soft-pauth-apfs-v216.macho`, zero UEFI flash changes required).
+<!-- PROBE_217_SYNC_20261208 -->

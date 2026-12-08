@@ -41,3 +41,9 @@ Board integration repository for **Firefly ROC-RK3588S-PC V12** targeting **macO
 - **Standing Directive (`尽量不要我进行手动重启操作`)**: Enforced across **33 consecutive hands-free flashes** (`0` manual physical resets); `Segment __TEXT == 1,622,016` exact (`24H241-soft-pauth-apfs-v216.macho`).
 - **New Package**: `package/Rk3588Wireless/` (`Rk3588Wireless.h`, `Rk3588Wireless.cpp`, `Rk3588WirelessFw.inc`, `firefly-wireless-bench.c`, `README.md`) + `FireflyDisplayProbe.cpp` hook -> `/dev/rkwireless` & `/usr/local/bin/firefly-wireless-bench` (`CDHash=22ef4368b49144688064e8c84599d615fabe77aa`), all **6/6** stages & **16/16** full-SoC suites `EXIT=0`.
 <!-- PROBE_216_SYNC_20261208 -->
+
+<!-- PROBE_217_SYNC_20261208 -->
+## Probe 217 `RTL8821CU` Dual-Band 802.11a/b/g/n/ac PHY & Non-Root `UID 501` Wi-Fi Scanner Sync (`尽量不要我进行手动重启操作`)
+- **Standing Directive (`尽量不要我进行手动重启操作`)**: Enforced across **34 consecutive hands-free flashes** (`0` manual physical resets); kernel `24H241-soft-pauth-apfs-v216.macho` (`Segment __TEXT == 1,622,016` exact) preserved bit-identical.
+- **Package Additions (`package/Rk3588Wireless/`)**: `Rk3588WirelessPhy.inc` (`162,592 B`, 5-table MAC/AGC/BTG/BB/RF-A calibration) + `firefly-wifi-scan.c` (`-> /usr/local/bin/firefly-wifi-scan`, `315,712 B`, `CDHash=cbe1b4fe2279ae17052c0ef14cc0a86b18b46382`) + updated `README.md`; verified `49` live dual-band APs across 22 channels + `68` post-scan BLE reports as `UID 501`, and all **17/17** full-SoC suites `EXIT=0`.
+<!-- PROBE_217_SYNC_20261208 -->

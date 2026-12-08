@@ -116,3 +116,11 @@ Output: `uefi-firefly/out/launcher-sequoia-hdmi/uefi-launcher.img` (5,251,560 by
   - `/usr/local/bin/firefly-wireless-bench` — runs all 6 hardware & RF OTA stages against `/dev/rkwireless` (`0666`), publishes live telemetry to `/usr/sbin/sysctl debug.firefly_wireless`, and prints `ALL_FIREFLY_RTL8821CU_WIFI_BT_CHECKS_PASSED` (`EXIT=0`).
   - Full cold-boot UART + **16/16** SoC regression capture archived at `inventory/sequoia-probe-216-rtl8821cu-wifi-bt-20261208.log`.
 <!-- PROBE_216_SYNC_20261208 -->
+
+<!-- PROBE_217_SYNC_20261208 -->
+## Probe 217 — Dual-Band 802.11a/b/g/n/ac Wi-Fi Active OTA Scan & 34th Hands-Free Flash Workflow (`尽量不要我进行手动重启操作`)
+- **Permanent Zero-Manual-Reset Policy (`尽量不要我进行手动重启操作`)**: Verified across **34 consecutive hands-free Tier-1 PSCI -> U-Boot -> Safe Linux RAM flashes** (`0` manual physical `RESET` button presses or power cycles; `package-probe.sh` keeps `144 MiB` = `150,994,944 B` image footprint within `/boot`'s `148 MiB` budget).
+- **Non-Root `UID 501` Dual-Band Wi-Fi Active OTA Scan & WL/BT Coexistence Verification**:
+  - `/usr/local/bin/firefly-wifi-scan --uid501 --benchmark` (or `--json` / `--dwell 65`) — auto-bootstraps BT EPATCH + `HCI_Reset` if cold-booted (`lmp_subver==0x8821`), boots `rtw8821c_fw.bin` (`v24.11`) to `0xc078`, calibrates all 5 MAC/AGC/BTG/BB/RF-A tables (`2,907` writes), transmits 44 IEEE 802.11 Probe Requests across 22 dual-band 2.4 GHz & 5 GHz channels (`45–49` live APs discovered, `crc_drop=0`), verifies post-scan Bluetooth 4.2 BLE advertising reception (`68` BLE reports), and prints `ALL_FIREFLY_RTL8821CU_DUALBAND_WIFI_SCAN_CHECKS_PASSED` (`EXIT=0`).
+  - Full cold-boot `UID 501` Wi-Fi scan + **17/17** SoC regression capture archived at `inventory/sequoia-probe-217-rtl8821cu-dualband-wifi-scan-20261208.log`.
+<!-- PROBE_217_SYNC_20261208 -->

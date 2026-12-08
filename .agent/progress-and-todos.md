@@ -265,3 +265,11 @@
 - [x] **Bluetooth 4.2 Firmware & Live 2.4 GHz OTA BLE Scan**: `rtl8821c_fw.bin` EPATCH active (`0x75b8/0xf098`), `BD_ADDR=40:80:e1:d8:55:2e`, `167` live OTA BLE advertising packets across `32` nearby devices (strongest `-44 dBm`).
 - [x] **802.11ac Wi-Fi Silicon Power-On, EFUSE & 3-Section DDMA MCU Boot**: `REG_SYS_CFG1=0x00494535` (cut 4), `efuse_id=0x8129`, `MAC=40:80:e1:d8:55:2d`, `rtw8821c_fw.bin` (`139,472 B`, `v24.11`) booted to `REG_MCUFW_CTRL=0xc078` (`FW_READY`) in `1,235 ms`, **16/16** full-SoC regression suites `EXIT=0`.
 <!-- PROBE_216_SYNC_20261208 -->
+
+<!-- PROBE_217_SYNC_20261208 -->
+## Completed Milestone — Probe 217: Full `RTL8821CU` Dual-Band (2.4 GHz & 5 GHz) 802.11a/b/g/n/ac Radio PHY, WL/BT PTA Coexistence & Non-Root `UID 501` Active OTA Wi-Fi Scanner (`尽量不要我进行手动重启操作`)
+- [x] **34 Consecutive Hands-Free Flashes (`0` Manual Physical Resets — `尽量不要我进行手动重启操作`)**: `sequoia-probe-217.img` (`150,994,944 B`, `sha256=a99cacb7a73cebd4e801855c8efaeb268b2766fbc76f8fb7983ee1485b66055e`), untouched prelinked kernel `24H241-soft-pauth-apfs-v216.macho` (`sha256=e013c2e4009a5c44689cc6cbd2f4d0ea1a9b1ca65c2f4b2993344e30679bc573`, `Segment __TEXT == 1,622,016` exact).
+- [x] **5-Table MAC/AGC/BTG/BB/RF-A PHY Calibration & Dual-Band Synthesizer**: `Rk3588WirelessPhy.inc` (`162,592 B`, `2,907` PHY/RF writes), verified `RF_0x00=0x3de40`, `BB_0x808=0x34028211`, `RF18(ch6)=0x03c06`, `RF18(ch36)=0x13d24`, `RF18(ch149)=0x53d95`.
+- [x] **Non-Root `UID 501` Active Probe Request TX & Live Dual-Band OTA AP Discovery (`/usr/local/bin/firefly-wifi-scan`)**: `CDHash=cbe1b4fe2279ae17052c0ef14cc0a86b18b46382`, swept 22 channels (2.4 GHz Ch 1–13 + 5 GHz Ch 36–48 & 149–165) with `44` active Probe Requests (`err=0`), discovered **`49` unique APs (`39` on 2.4 GHz + `10` on 5 GHz, `-5..-100 dBm`, Wi-Fi 6/5/4/11g, OPEN/WPA/WPA2/WPA3-SAE, `crc_drop=0`)**.
+- [x] **WL/BT Shared-Antenna PTA Coexistence Handback & 17/17 Full-SoC Regression**: Post-scan dynamic PTA restored (`bt_coex_rc=0`, `68` live BLE advertising reports, `-42 dBm`), all **17/17** full-SoC hardware suites `EXIT=0` (`17,123` cumulative USB transactions, `err=0`, `soc_mc=50.8 C`, `throttle_steps=0`).
+<!-- PROBE_217_SYNC_20261208 -->
