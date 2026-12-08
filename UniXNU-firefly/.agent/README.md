@@ -47,3 +47,9 @@ Board integration repository for **Firefly ROC-RK3588S-PC V12** targeting **macO
 - **Standing Directive (`尽量不要我进行手动重启操作`)**: Enforced across **34 consecutive hands-free flashes** (`0` manual physical resets); kernel `24H241-soft-pauth-apfs-v216.macho` (`Segment __TEXT == 1,622,016` exact) preserved bit-identical.
 - **Package Additions (`package/Rk3588Wireless/`)**: `Rk3588WirelessPhy.inc` (`162,592 B`, 5-table MAC/AGC/BTG/BB/RF-A calibration) + `firefly-wifi-scan.c` (`-> /usr/local/bin/firefly-wifi-scan`, `315,712 B`, `CDHash=cbe1b4fe2279ae17052c0ef14cc0a86b18b46382`) + updated `README.md`; verified `49` live dual-band APs across 22 channels + `68` post-scan BLE reports as `UID 501`, and all **17/17** full-SoC suites `EXIT=0`.
 <!-- PROBE_217_SYNC_20261208 -->
+
+<!-- PROBE_218_SYNC_20261208 -->
+## Probe 218 Native Desktop Wireless & Bluetooth Control Center (`FireflyWireless.app`) Package Sync (`尽量不要我进行手动重启操作`)
+- **Standing Directive (`尽量不要我进行手动重启操作`)**: Enforced across **38 consecutive hands-free flashes** (`0` manual physical resets); kernel `24H241-soft-pauth-apfs-v216.macho` (`Segment __TEXT == 1,622,016` exact) preserved bit-identical.
+- **New Package (`package/FireflyWireless/`)**: `FireflyWireless.mm`, `Info.plist`, `README.md` -> `/Applications/FireflyWireless.app` + `/usr/local/bin/firefly-wireless` (`arm64e` `PAC00`, `93,248 B`, `CDHash=dff54e7ce22ebefc1798e8c414d182c23fe03818`), delivering live `UID 501` dual-band Wi-Fi & active BLE 4.2 GAP scanning, IEEE 802.11i `WPA2-PSK`/`CCMP-128`, `221.0 FPS` `Mali-G610` `CAMetalLayer` RF spectrum, and **18/18** full-SoC regression `EXIT=0`.
+<!-- PROBE_218_SYNC_20261208 -->

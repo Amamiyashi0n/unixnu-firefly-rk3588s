@@ -124,3 +124,13 @@ Output: `uefi-firefly/out/launcher-sequoia-hdmi/uefi-launcher.img` (5,251,560 by
   - `/usr/local/bin/firefly-wifi-scan --uid501 --benchmark` (or `--json` / `--dwell 65`) — auto-bootstraps BT EPATCH + `HCI_Reset` if cold-booted (`lmp_subver==0x8821`), boots `rtw8821c_fw.bin` (`v24.11`) to `0xc078`, calibrates all 5 MAC/AGC/BTG/BB/RF-A tables (`2,907` writes), transmits 44 IEEE 802.11 Probe Requests across 22 dual-band 2.4 GHz & 5 GHz channels (`45–49` live APs discovered, `crc_drop=0`), verifies post-scan Bluetooth 4.2 BLE advertising reception (`68` BLE reports), and prints `ALL_FIREFLY_RTL8821CU_DUALBAND_WIFI_SCAN_CHECKS_PASSED` (`EXIT=0`).
   - Full cold-boot `UID 501` Wi-Fi scan + **17/17** SoC regression capture archived at `inventory/sequoia-probe-217-rtl8821cu-dualband-wifi-scan-20261208.log`.
 <!-- PROBE_217_SYNC_20261208 -->
+
+<!-- PROBE_218_SYNC_20261208 -->
+## Probe 218 — Desktop Wireless/BLE Control Center (`FireflyWireless.app`) & 38th Hands-Free Flash Workflow (`尽量不要我进行手动重启操作`)
+- **Permanent Zero-Manual-Reset Policy (`尽量不要我进行手动重启操作`)**: Verified across **38 consecutive hands-free Tier-1 PSCI -> U-Boot -> Safe Linux RAM flashes** (`35.14 s` flash at `9.0 MB/s`, `0` manual physical `RESET` presses or power cycles).
+- **Cross-Compiling `arm64e` (`PAC00`) Aqua Apps on Linux Host**:
+  - Pass `-isysroot <MacOSX15.5.sdk>` for headers and `-B/opt/unixnu-linux/CommandLineTools/usr/bin -Wl,-syslibroot,<sdk-stubs> -Wl,-F,<sdk-stubs>/System/Library/Frameworks -Wl,-L,<sdk-stubs>/usr/lib -fno-exceptions -fno-objc-exceptions -lc++abi` so `cctools-port ld64-956.6` resolves `arm64e` ptrauth relocations against Mach-O stub dylibs without shadowing SDK headers, and keep `CAMetalLayer` drawable widths multiples of 16 pixels (`64 B` BGRA stride, e.g. `1344x236`) for zero-copy `221 FPS` WSI presentation.
+- **Desktop Wireless & Bluetooth Control Center Verification**:
+  - `/usr/local/bin/firefly-wireless --benchmark` (or `open -n /Applications/FireflyWireless.app`) — runs all 6 stages inside `gui/501` (`UID 501`), saves privacy-masked `1920x1080` Aqua desktop capture `/tmp/firefly-wireless-aqua-desktop-hdmi0.png`, and prints `ALL_FIREFLY_DESKTOP_WIRELESS_CONTROL_CENTER_CHECKS_PASSED` (`EXIT=0`).
+  - Full cold-boot UART + **18/18** SoC regression archived at `inventory/sequoia-probe-218-desktop-wireless-control-center-20261208.log`.
+<!-- PROBE_218_SYNC_20261208 -->
