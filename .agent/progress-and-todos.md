@@ -257,3 +257,11 @@
   1. USB `RTL8821CU` / `IO80211` Wi-Fi & Bluetooth Bring-Up on macOS Sequoia 15.8.3.
   2. Unify standalone `build/sequoia-xnu/` + `build/sequoia-metal/` pipeline into `UniXNU-firefly/board.toml`.
 <!-- PROBE_215_SYNC_20261208 -->
+
+<!-- PROBE_216_SYNC_20261208 -->
+## Completed Milestone — Probe 216: Onboard Realtek `RTL8821CU` (`0bda:c820`) Dual-Band 802.11ac Wi-Fi + Bluetooth 4.2 Bring-Up (尽量不要我进行手动重启操作)
+- [x] **33 Consecutive Hands-Free Flashes (`0` Manual Physical Resets — `尽量不要我进行手动重启操作`)**: `sequoia-probe-216.img` (`150,994,944 B`, `sha256=3c1cf3eb6a4295d565fe642744f069b30f52f37d9618321cfa6bd88de6e77f78`), prelinked `24H241-soft-pauth-apfs-v216.macho` (`sha256=e013c2e4009a5c44689cc6cbd2f4d0ea1a9b1ca65c2f4b2993344e30679bc573`, `Segment __TEXT == 1,622,016` exact).
+- [x] **Kernel `/dev/rkwireless` + `sysctl debug.firefly_wireless`**: Lockless `OHCI1` `HcBulkHeadED` engine @ `0x30d00000` (`2,477` cold-boot USB transactions, `err=0`, concurrent with untouched `FireflyHid.late.o`).
+- [x] **Bluetooth 4.2 Firmware & Live 2.4 GHz OTA BLE Scan**: `rtl8821c_fw.bin` EPATCH active (`0x75b8/0xf098`), `BD_ADDR=40:80:e1:d8:55:2e`, `167` live OTA BLE advertising packets across `32` nearby devices (strongest `-44 dBm`).
+- [x] **802.11ac Wi-Fi Silicon Power-On, EFUSE & 3-Section DDMA MCU Boot**: `REG_SYS_CFG1=0x00494535` (cut 4), `efuse_id=0x8129`, `MAC=40:80:e1:d8:55:2d`, `rtw8821c_fw.bin` (`139,472 B`, `v24.11`) booted to `REG_MCUFW_CTRL=0xc078` (`FW_READY`) in `1,235 ms`, **16/16** full-SoC regression suites `EXIT=0`.
+<!-- PROBE_216_SYNC_20261208 -->

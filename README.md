@@ -44,7 +44,7 @@ Bare-metal **macOS Sequoia 15.8.3 (24H241)** porting workspace for the **Firefly
 | Directory | Description |
 | --- | --- |
 | `uefi-firefly/` | Firefly `edk2-rk3588` platform, ARM64 Image launcher, DarwinBoot Sequoia/entropy/PAuth patches, and local `Vop2Dxe` override |
-| `UniXNU-firefly/` | Firefly board definitions, `firefly.dts`, Sequoia kernel driver packages (`Rk3588Display`, `Rk3588VopDirect`, `Rk3588Hid`, `Rk3588Emmc`, `Rk3588UsbAdb`, `Rk3588Gmac1`, `Rk3588Audio`, `Rk3588Sensors`, `Rk3588Dvfs`, `Rk3588Trng`, `Rk3588UsbHost`, `Rk3588Npu`, `Rk3588Rga`, `Rk3588Vpu`, `Rk3588Jpegd`, `Rk3588Dma`, `Rk3588Rga2`, `Rk3588Iep`, `Rk3588Venc`, `Rk3588Vdec`, `Rk3588Av1d`, `FireflyPlayer`, `Mali`), and Sequoia root ADT injector |
+| `UniXNU-firefly/` | Firefly board definitions, `firefly.dts`, Sequoia kernel driver packages (`Rk3588Display`, `Rk3588VopDirect`, `Rk3588Hid`, `Rk3588Emmc`, `Rk3588UsbAdb`, `Rk3588Gmac1`, `Rk3588Audio`, `Rk3588Sensors`, `Rk3588Dvfs`, `Rk3588Trng`, `Rk3588UsbHost`, `Rk3588Npu`, `Rk3588Rga`, `Rk3588Vpu`, `Rk3588Jpegd`, `Rk3588Dma`, `Rk3588Rga2`, `Rk3588Iep`, `Rk3588Venc`, `Rk3588Vdec`, `Rk3588Av1d`, `Rk3588Wireless`, `FireflyPlayer`, `Mali`), and Sequoia root ADT injector |
 | `tools/` | UART2 (1.5 Mbps) board-control/staging scripts and QARMA5/PRF software PAuth implementation (`tools/pauth/`) |
 | `patches/` | Host toolchain compatibility patches |
 | `.agent/` | Agent handover docs covering architecture, operational workflows, safety rules, and progress/TODOs |

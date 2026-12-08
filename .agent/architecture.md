@@ -140,3 +140,11 @@ BootROM -> eMMC idblock (SPL v1.13 / BL31 v1.44 / OP-TEE v1.15 / DDR v1.15)
 - **Sub-2 ms Crystal-Locked 48 kHz A/V Synchronization**:
   - Dual-stack `CoreAudioHAL` (`FireflyRK3588SAudio_UID`, `AudioDeviceCreateIOProcID`) with automatic liveness failover to crystal-locked `Evb10CrystalI2S0` (`IOConnectMapMemory64(Evb10AudioMemoryOutput)` anchored to `24 MHz` `mach_absolute_time()` / `ticks_per_frame_q32`), paired with a 16-frame zero-copy `Mali-G610` ACES pre-tonemapped `BGRA8Unorm` `IOSurface` lookahead queue (`CALayer.contents = (__bridge id)IOSurfaceRef` + `[CATransaction flush]`), achieving **`1.69 ms` mean / `9.39 ms` max A/V sync drift** across 3 multi-track 4K `.mov` containers at `24.0 fps` with `0` audio underruns.
 <!-- PROBE_215_SYNC_20261208 -->
+
+<!-- PROBE_216_SYNC_20261208 -->
+## Probe 216 — Lockless `OHCI1` `HcBulkHeadED` USB Pipe Engine & Onboard `RTL8821CU` Architecture (尽量不要我进行手动重启操作)
+- **Standing Hardware Rule (`尽量不要我进行手动重启操作`)**: Preserves untouched `Rk3588Dwc3Adb.o` (`231,784 B`), `NativeEmmc.o` (`548,632 B`), `FireflyHid.late.o` (`289,792 B`), `NativeLegacyDisplay.late.o` (`527,384 B`), and `NativeEthernet.late.o` (`271,336 B`), keeping `Segment __TEXT == 1,622,016` exact (`24H241-soft-pauth-apfs-v216.macho` `sha256=e013c2e4009a5c44689cc6cbd2f4d0ea1a9b1ca65c2f4b2993344e30679bc573`).
+- **Bus Coexistence & Memory Layout**:
+  - `FireflyHid` polls `OHCI1 @ 0xfc8c0000` `HcControlHeadED` (`0x20`/`0x24`) every `8 ms` and writes `0x80 -> 0x90` to `HcControl` (`0x04`). `Rk3588Wireless` drives exclusively `HcBulkHeadED` (`0x28`/`0x2c`) from `0x30d00000` (`256 KiB` Low-4G WC carveout on `kernel_map`, `0` B in `g_io_map`, `kOffDataBuf = 0x4000` 16 KiB-aligned for single-TD `<= 8 KiB` transfers) and asserts `BLE` (`0x90 -> 0xb0`) only while a TD is in flight.
+  - `RTL8821C` LTE coexistence indirect MMIO uses `0x1700`/`0x1704`/`0x1708`; 64-byte `rtw_fw_hdr` maps `DMEM` (`0x20`/`0x24` -> `0x00200000`), `IMEM` (`0x3c`/`0x30` -> `0x00030000`), and `EMEM` (`0x38`/`0x34` -> `0x00100000`), uploaded via `QSEL_BEACON` (`0x10`) on Bulk OUT EP `0x05` -> `0x18780030` `IDDMA` -> `REG_MCUFW_CTRL == 0xc078`.
+<!-- PROBE_216_SYNC_20261208 -->

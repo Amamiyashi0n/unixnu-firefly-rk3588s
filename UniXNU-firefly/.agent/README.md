@@ -35,3 +35,9 @@ Board integration repository for **Firefly ROC-RK3588S-PC V12** targeting **macO
 - **Standing Directive (尽量不要我进行手动重启操作)**: Enforced across **30 consecutive hands-free flashes** (`0` manual physical resets); kernel `24H241-soft-pauth-apfs-v213.macho` (`Segment __TEXT == 1,622,016` exact) preserved untouched.
 - **Probe 215 Userspace Packages**: `package/FireflyPlayer/` (`FireflyPlayer.mm`, `Info.plist`, `README.md` -> `/Applications/FireflyPlayer.app` + `/usr/local/bin/firefly-player`, `1.69 ms` mean 4K HDR10 A/V sync drift, `112.8 FPS` 4K `'x420'` ACES window throughput) and `package/Rk3588UsbAdb/firefly-adbd.c` (`O_RDWR | O_CLOEXEC`); all **15/15** full-SoC suites `EXIT=0`.
 <!-- PROBE_215_SYNC_20261208 -->
+
+<!-- PROBE_216_SYNC_20261208 -->
+## Probe 216 Onboard `RTL8821CU` (`0bda:c820`) Wi-Fi + Bluetooth 4.2 Package Sync (尽量不要我进行手动重启操作)
+- **Standing Directive (`尽量不要我进行手动重启操作`)**: Enforced across **33 consecutive hands-free flashes** (`0` manual physical resets); `Segment __TEXT == 1,622,016` exact (`24H241-soft-pauth-apfs-v216.macho`).
+- **New Package**: `package/Rk3588Wireless/` (`Rk3588Wireless.h`, `Rk3588Wireless.cpp`, `Rk3588WirelessFw.inc`, `firefly-wireless-bench.c`, `README.md`) + `FireflyDisplayProbe.cpp` hook -> `/dev/rkwireless` & `/usr/local/bin/firefly-wireless-bench` (`CDHash=22ef4368b49144688064e8c84599d615fabe77aa`), all **6/6** stages & **16/16** full-SoC suites `EXIT=0`.
+<!-- PROBE_216_SYNC_20261208 -->

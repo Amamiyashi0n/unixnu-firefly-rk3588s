@@ -108,3 +108,11 @@ Output: `uefi-firefly/out/launcher-sequoia-hdmi/uefi-launcher.img` (5,251,560 by
   - **Desktop A/V Player Benchmark & Interactive Launch**:
     - `/usr/local/bin/firefly-player --benchmark` (or `/Applications/FireflyPlayer.app/Contents/MacOS/FireflyPlayer --benchmark`) — auto-unlocks `UID 501` if needed, freezes `WallpaperAgent`, launches `FireflyPlayer.app` inside `gui/501`, runs all 6/6 stages (`AVAssetWriter` + `HEVC Main10` + `AV1 10-Bit` dual-track 4K `.mov` authoring, `24.0 fps` `ES8388` `48 kHz` A/V-synced playback, `1920x1080` live Aqua desktop PNG capture to `/tmp/firefly-player-aqua-desktop-hdmi0.png`, and `112.8 FPS` 4K `'x420'` ACES window throughput), and prints `ALL_FIREFLY_DESKTOP_AV_PLAYER_CHECKS_PASSED`.
 <!-- PROBE_215_SYNC_20261208 -->
+
+<!-- PROBE_216_SYNC_20261208 -->
+## Probe 216 — Onboard Wireless/Bluetooth Verification & 33rd Hands-Free Flash Workflow (尽量不要我进行手动重启操作)
+- **Permanent Zero-Manual-Reset Policy (`尽量不要我进行手动重启操作`)**: Verified across **33 consecutive hands-free Tier-1 PSCI -> U-Boot -> Safe Linux RAM flashes** (`~34.4–39.6 s` per flash, `0` manual physical resets).
+- **Onboard `RTL8821CU` (`0bda:c820`) Wi-Fi + Bluetooth 4.2 Verification**:
+  - `/usr/local/bin/firefly-wireless-bench` — runs all 6 hardware & RF OTA stages against `/dev/rkwireless` (`0666`), publishes live telemetry to `/usr/sbin/sysctl debug.firefly_wireless`, and prints `ALL_FIREFLY_RTL8821CU_WIFI_BT_CHECKS_PASSED` (`EXIT=0`).
+  - Full cold-boot UART + **16/16** SoC regression capture archived at `inventory/sequoia-probe-216-rtl8821cu-wifi-bt-20261208.log`.
+<!-- PROBE_216_SYNC_20261208 -->

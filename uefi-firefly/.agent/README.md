@@ -45,3 +45,8 @@ OUT="$PWD/out/launcher-sequoia-hdmi" tools/stub/build.sh
 ## Probe 215 Hands-Free Boot & VOP2 Direct-Scanout Continuity (尽量不要我进行手动重启操作)
 - **Standing Directive (尽量不要我进行手动重启操作)**: Verified across **30 consecutive hands-free UEFI/Safe-Linux flashes** with `0` manual physical resets (`sequoia-probe-215.img` `sha256=2f5fb8f8db404a0902e7a8dcd8c4c4d7ca6456357597dd85fd8d122b84145d28`, `42 s` Tier-1 PSCI Safe Linux flash, zero UEFI firmware changes needed).
 <!-- PROBE_215_SYNC_20261208 -->
+
+<!-- PROBE_216_SYNC_20261208 -->
+## Probe 216 Hands-Free Boot & Low-4G `0x30d00000` Wireless DMA Carveout Continuity (尽量不要我进行手动重启操作)
+- **Standing Directive (`尽量不要我进行手动重启操作`)**: Verified across **33 consecutive hands-free UEFI/Safe-Linux flashes** with `0` manual physical resets (`sequoia-probe-216.img` `sha256=3c1cf3eb6a4295d565fe642744f069b30f52f37d9618321cfa6bd88de6e77f78`, `0x30d00000` `256 KiB` Low-4G WC DMA carveout for `OHCI1` `HcBulkHeadED`, zero UEFI flash changes required).
+<!-- PROBE_216_SYNC_20261208 -->
