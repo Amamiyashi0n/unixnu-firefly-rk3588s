@@ -1,9 +1,16 @@
+# Environment & Agent Ephemeral Scratch
 .env
+.agent-tmp/
+
+# Local Build & Reference Trees
 build/
 inputs/
 refs/
 inventory/
+
+# Compiled Binaries, Images & Logs
 *.img
+*.img.gz
 *.raw
 *.log
 *.o
@@ -11,4 +18,12 @@ inventory/
 *.a
 *.elf
 *.bin
+*.macho
+
+# Editor / Backup / Python Caches (Never Commit Clutter)
+*.bak
+*.bak*
+*.orig
+*~
 __pycache__/
+*.py[cod]

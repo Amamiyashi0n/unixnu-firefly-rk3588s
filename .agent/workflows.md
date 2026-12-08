@@ -134,3 +134,15 @@ Output: `uefi-firefly/out/launcher-sequoia-hdmi/uefi-launcher.img` (5,251,560 by
   - `/usr/local/bin/firefly-wireless --benchmark` (or `open -n /Applications/FireflyWireless.app`) — runs all 6 stages inside `gui/501` (`UID 501`), saves privacy-masked `1920x1080` Aqua desktop capture `/tmp/firefly-wireless-aqua-desktop-hdmi0.png`, and prints `ALL_FIREFLY_DESKTOP_WIRELESS_CONTROL_CENTER_CHECKS_PASSED` (`EXIT=0`).
   - Full cold-boot UART + **18/18** SoC regression archived at `inventory/sequoia-probe-218-desktop-wireless-control-center-20261208.log`.
 <!-- PROBE_218_SYNC_20261208 -->
+
+<!-- PROBE_219_SYNC_20261208 -->
+## Probe 219 — 仓库文件治理、20.89 GiB 冗余回收与模块化 `./firefly.sh` 自动化工具链 (2026-12-08)
+
+### 双重常驻最高工程铁律 (Permanent Dual Standing Directives)
+- **铁律一（零手动物理重启）**：**尽量不要我进行手动重启操作** —— 所有内核/用户态编译、镜像打包、在线热刷写（`adb` / Rockusb Loader / Maskrom / UEFI 软复位）与自动化回归测试必须 100% 远程闭环完成，严禁要求用户按物理 `RESET` 键或手动拔插电源（目前已连续 **38 次** 全自动免按键刷写与冷/热启动闭环，`0` 次手动物理重启）。
+- **铁律二（严格仓库文件治理）**：**注意进行仓库文件的管理，不要东西乱放** —— 严守根目录白名单（`ALLOWED_ROOT_ITEMS`），所有模块化工作流脚本统一归口至 `./firefly.sh`、`Makefile` 与 `scripts/`，构建产物与归档日志在 `build/sequoia-xnu/SHA256SUMS` 与 `inventory/SHA256SUMS` + `inventory/INDEX.md` 留存完整 SHA-256 账本后按配额滚动保留，临时文件仅允许写入 `.agent-tmp/run-XXXXXX` 并由 `EXIT` `trap` 自动销毁，严禁在仓库根目录、子模块或宿主机 `/tmp/` 遗留任何 `.bak*`、`__pycache__`、空日志或散落调试脚本。
+
+### Probe 219 核心治理与工具链成果
+- **20.89 GiB (`22,427,597,107 B`) 杂物与历史冗余无损回收**：清理根目录散落文件 3 项、各子目录 `*.bak*` 备份与 `__pycache__` 23 项、空日志与临时刷机残余 16 项、宿主机 `/tmp/` 散落 Firefly 调试文件 1,713 项与临时目录 29 个；在完整导出 79 个历史镜像与 73 个历史内核 Mach-O 的 `SHA256SUMS` 校验账本后，滚动保留最近 5 个 `sequoia-probe-214..218.img` 与冻结基线内核 `24H241-soft-pauth-apfs-v216.macho`（`Segment __TEXT == 1,622,016` 字节，原始 SHA-256 `e013c2e4009a5c44689cc6cbd2f4d0ea1a9b1ca65c2f4b2993344e30679bc573`）。
+- **统一模块化零残留工具链 (`./firefly.sh` + `Makefile` + `scripts/*`)**：提供 `doctor`（16 项工程卫生、双铁律、DTB 安全、工具链、冻结内核签名与在线设备体检）、`status`、`prune`、`build-userland`、`pack`、`flash`、`heal-adb`、`verify`（`--quick` / `--full` 18 项全 SoC 回归）及 `sync-git` 一体化入口。
+- **Linux 救援脚本 APFS 安全加固**：修正 `tools/rescue-linux.py` 与 `tools/rescue-to-linux.py` 统一使用 `/rk-kernel-no-userdata.dtb`（`:0x8c72ae`），彻底杜绝 Linux 救援模式误挂载擦除 macOS Sequoia APFS `userdata` 分区。

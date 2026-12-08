@@ -25,9 +25,9 @@ CMDS = [
     ('mmc dev 0', 3),
     ('mmc rescan', 3),
     ('load mmc 0:3 0x02080000 /Image-5.10.198', 15),
-    ('load mmc 0:3 0x0a100000 /rk-kernel.dtb', 5),
+    ('load mmc 0:3 0x0a100000 /rk-kernel-no-userdata.dtb', 5),
     ('load mmc 0:3 0x0c000000 /initrd-5.10.198', 15),
-    ('booti 0x02080000 0x0c000000:0x8c9d4e 0x0a100000', 3),
+    ('booti 0x02080000 0x0c000000:0x8c72ae 0x0a100000', 3),
 ]
 for cmd, wait in CMDS:
     p.write(cmd.encode() + b'\r'); p.flush()

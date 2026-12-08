@@ -15,9 +15,9 @@ while time.time() < end:
         inshell = True
         for cmd in ['mmc dev 0', 'mmc rescan',
                     'load mmc 0:3 0x02080000 /Image-5.10.198',
-                    'load mmc 0:3 0x0a100000 /rk-kernel.dtb',
+                    'load mmc 0:3 0x0a100000 /rk-kernel-no-userdata.dtb',
                     'load mmc 0:3 0x0c000000 /initrd-5.10.198',
-                    'booti 0x02080000 0x0c000000:0x8c9d4e 0x0a100000']:
+                    'booti 0x02080000 0x0c000000:0x8c72ae 0x0a100000']:
             p.write(cmd.encode() + b'\r'); p.flush()
             time.sleep(5)
         print('\n[BOOTED]', file=sys.stderr)
