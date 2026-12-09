@@ -24,14 +24,19 @@ is_running() {
 }
 
 start_gw() {
-  if is_running; then
-    echo "[net] Host SLIRP gateway already running (PID $(cat "$PID_FILE"))"
+  if is_running && adb forward --list 2>/dev/null | grep -q "$FIREFLY_ADB_SERIAL tcp:$NET_PORT"; then
+    echo "[net] Host SLIRP gateway already running (PID $(cat "$PID_FILE"), forward tcp:$NET_PORT active)"
   else
+    if is_running; then
+      kill "$(cat "$PID_FILE")" 2>/dev/null || true
+      sleep 0.3
+      rm -f "$PID_FILE"
+    fi
     "$REPO_ROOT/scripts/device-heal-adb.sh" >/dev/null
     adb -s "$FIREFLY_ADB_SERIAL" forward "tcp:$NET_PORT" "tcp:$NET_PORT" >/dev/null
     nohup python3 "$REPO_ROOT/scripts/net-gateway.py" >"$LOG_FILE" 2>&1 </dev/null &
     echo $! >"$PID_FILE"
-    sleep 1.2
+    sleep 2.8
     if is_running; then
       echo "[net] Started zero-sudo host SLIRP gateway (PID $(cat "$PID_FILE"), port $NET_PORT)"
     else

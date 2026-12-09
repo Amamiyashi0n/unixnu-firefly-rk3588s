@@ -221,3 +221,18 @@ BootROM -> eMMC idblock (SPL v1.13 / BL31 v1.44 / OP-TEE v1.15 / DDR v1.15)
   5. **3 核 `6-TOPS RKNPU`（`/dev/rknpu`）**：3 核并行 `INT8` 矩阵特征推理（`mask=0x7`，**`31.19–37.56 GOPS`**，加速比 **`1.74x–2.26x`**，**`mism=0`**）及 `8x8` 空间显著性注意力热力图与 32 阶亮度直方图提取；
   6. **`Mali-G610 MC4`（`CAMetalLayer` / PanVK 1.4.354）**：`1344x268` `64B` `IOSurface` 实时四联屏机器视觉着色器（硅片原图 + GPU `3x3` Sobel 边缘检测 + 3 核 NPU Turbo 显著性热力图 + 32 阶直方图频谱）达 **`187.0–219.7 FPS`（`4.55–5.35 ms/frame`）**，并通过原生 `screencapture` 实机采集 `1920x1080@60Hz` HDMI0 Aqua 桌面全屏截图（`2,054,219 B`）。
 - **21/21 全芯片硬件回归全通**：`ALL_21_OF_21_DONE FAILS=0`（`NET_STACK`、`WIRELESS_APP`、`WIFI_SCAN`、`WIRELESS_BT`、`MONITOR_APP`、`VISION_APP`、`PLAYER`、`AVF`、`HDR10VT`、`UHD4K`、`AV1D`、`VDEC`、`VENC`、`IEP`、`RGA2`、`DMA`、`JPEGD`、`VPU`、`RGA`、`NPU`、`MALI` 全部 `EXIT=0`，SoC 结温 `44.4 °C`，`throttle_steps=0`，USB `err=0`）。
+
+<!-- PROBE_223_SYNC_20261209 -->
+## Probe 223 — 原生 macOS Sequoia Aqua 桌面 CoreAudio `ES8388` `I2S0` 八复音调频合成、1024 点 FFT 频谱与 `Mali-G610` 声学工作站 (`FireflyAudioStudio.app` + 22/22 全芯片回归) (2026-12-09)
+
+### 双重常驻最高工程铁律持续执行记录
+- **尽量不要我进行手动重启操作**：为 `scripts/device-net.sh` 补齐 `adb forward --list` 存活自检与 2.8 秒隧道重连握手，为 `scripts/device-verify.sh` 加入 `pkill -9 -f` 单实例隔离、子套件间 `/usr/sbin/purge` 零 Swap 内存回收与 `grep -a` 二进制安全检索，并严格遵循禁止 `adb reconnect offline` 的 `SETCONFIGURATION(0)->(1)` 自愈规范，累计完成 **第 46 次连续全自动免按键在线刷写与冷启动**（`0` 次手动按物理 `RESET` 键或断电插拔）。
+- **注意进行仓库文件的管理，不要东西乱放**：新增应用包源码严格归口于 `UniXNU-firefly/package/FireflyAudioStudio/`（`FireflyAudioStudio.mm`、`Info.plist`、`README.md`），实机 48 kHz WAV 导出校验后即时自动清理，原生 `screencapture` 抓取的 `1920x1080` 桌面高清截图与脱敏 22/22 回归日志归档于 `inventory/` 并登记至 `inventory/INDEX.md` 与 `SHA256SUMS`，`build/sequoia-xnu/` 自动滚动保留最近 5 个镜像（`sequoia-probe-219..223.img`），板端 `/tmp`、仓库根目录与宿主机 `/tmp` 均维持零杂物残留并通过 `./firefly.sh doctor` **16/16** 全项体检。
+
+### Probe 223 实机验证关键指标
+- **冻结内核零改动基线**：继续严格复用 `24H241-soft-pauth-apfs-v216.macho`（`Segment __TEXT == 1,622,016` 字节，原始 SHA-256 `e013c2e4009a5c44689cc6cbd2f4d0ea1a9b1ca65c2f4b2993344e30679bc573`），打包镜像 `sequoia-probe-223.img`（`144 MiB`，`sha256=a5301d9236c3a9ebc7759eb7458d4aff5a65c3e9d074c090b2fdb24eb869a57c`）。
+- **原生 `arm64e` (`PAC00`) 桌面声学与图形工作站（`/Applications/FireflyAudioStudio.app` + `/usr/local/bin/firefly-audio-studio`，`92,960 B`，`CDHash=c77271d6045af114b63712c688493ffb40349d74`）**：在非特权 `UID 501`（`unixnu`）下端到端闭环：
+  1. **双设备 CoreAudio HAL 与 24 MHz 晶振锁定 `I2S0` 发现**：只读核验 `FireflyAudio.driver` 导出的 `Firefly RK3588S Audio`（48 kHz 立体声输出）与 `Firefly RK3588S Microphone`（48 kHz 单声道输入）双独立设备（零 `coreaudiod` 状态机干扰）及 `Evb10Audio` 硬件共享控制页（`ring=65,536`，`host_clk=24,000,000 Hz`）；
+  2. **8 复音 FM + 二阶 Chamberlin SVF 滤波合成与 1024 点 Radix-2 FFT**：合成 `96,000` 立体声帧（`L=-13.95 dBFS`，`R=-13.67 dBFS`，`Peak=-2.12 dBFS`，立体声相位相关度 `+0.750`，主频 `375.0 Hz`，谱质心 `898.5 Hz`，校验 `384,044 B` RIFF/WAVE 16-bit PCM 导出），并实时提取 32 段对数 `1/3` 倍频程 RTA 频谱；
+  3. **零欠载硬件 `ES8388` `I2S0` 实时推流与并发 `Mali-G610` 三联屏声学着色器**：通过 `Evb10CrystalI2S0` 环形队列向硬件 `I2S0_8CH` 实时推送 48 kHz 立体声流（硬件线峰值 `out_peak=25,684/32,767`，**`underruns=0`，`overruns=0`**），同时在 `Mali-G610` `CAMetalLayer`（`1344x268` `64B` `IOSurface`）并发渲染 32 段 RTA 频谱仪 + 双声道时域示波器 + X-Y 相位矢量仪与 VU 电平表，帧率达 **`170.1–172.5 FPS`（`5.80–5.88 ms/frame`）**，原生 `screencapture` 实机采集 `1920x1080@60Hz` HDMI0 桌面截图有效像素 **`13,280/13,280`**（`1,811,140 B`）。
+- **22/22 全芯片硬件回归全通**：`ALL_22_OF_22_DONE FAILS=0`（涵盖全部 5 款原生 Aqua 桌面应用 `WIRELESS_APP`、`MONITOR_APP`、`PLAYER`、`VISION_APP`、`AUDIO_STUDIO_APP` 及 17 项网络、无线、4K/HDR10 视频、2D/DMA、3 核 NPU 与 Mali-G610 Vulkan 基准全部 `EXIT=0`，SoC 结温 `46.2 °C`，`throttle_steps=0`，USB `err=0`）。
