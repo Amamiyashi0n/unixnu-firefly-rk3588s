@@ -11,7 +11,7 @@ adb_ser, uart_dev, baud = sys.argv[1], sys.argv[2], int(sys.argv[3])
 
 def check_adb():
     try:
-        r = subprocess.run(["adb", "-s", adb_ser, "shell", "echo ADB_OK"], capture_output=True, text=True, timeout=3)
+        r = subprocess.run(["adb", "-s", adb_ser, "shell", "echo ADB_OK"], capture_output=True, text=True, timeout=12)
         return r.returncode == 0 and "ADB_OK" in r.stdout
     except subprocess.TimeoutExpired:
         return False
