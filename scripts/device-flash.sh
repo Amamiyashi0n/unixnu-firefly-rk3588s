@@ -43,72 +43,83 @@ exp_sha = hashlib.sha256(img_path.read_bytes()).hexdigest()
 
 print(f"[flash] Hands-Free Flash -> {img_path.name} ({img_path.stat().st_size} B, sha256={exp_sha})", flush=True)
 t0 = time.time()
+already_linux = False
+try:
+    chk = subprocess.run(["adb", "-s", adb_ser, "shell", "uname -s"], capture_output=True, text=True, timeout=3)
+    if chk.returncode == 0 and chk.stdout.strip() == "Linux":
+        already_linux = True
+except subprocess.TimeoutExpired:
+    pass
+
 ser = serial.Serial(uart_dev, baud, timeout=0.08)
 ser.reset_input_buffer()
 
-subprocess.Popen(["adb", "-s", adb_ser, "shell", "/sbin/reboot -n -q"],
-                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+if not already_linux:
+    subprocess.Popen(["adb", "-s", adb_ser, "shell", "/sbin/reboot -n -q"],
+                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
-uboot_buf = bytearray()
-caught = False
-dl = time.time() + 25.0
-while time.time() < dl:
-    ser.write(b"\x03")
-    ser.flush()
-    c = ser.read(4096)
-    if c:
-        uboot_buf.extend(c)
-        if b"=>" in uboot_buf[-128:]:
-            caught = True
-            break
-    time.sleep(0.05)
-if not caught:
-    raise SystemExit("ERROR: Did not catch U-Boot '=>' prompt within 25s")
-
-time.sleep(0.25)
-while ser.read(4096):
-    pass
-ser.write(b"\r")
-ser.flush()
-time.sleep(0.15)
-ser.read(4096)
-
-def ucmd(cmd, wait_p=True):
-    b = bytearray()
-    ser.write(cmd.encode("ascii") + b"\r")
-    ser.flush()
-    if not wait_p:
-        time.sleep(0.4)
-        ser.read(8192)
-        return
-    end = time.time() + 15.0
-    while time.time() < end:
+    uboot_buf = bytearray()
+    caught = False
+    dl = time.time() + 25.0
+    while time.time() < dl:
+        ser.write(b"\x03")
+        ser.flush()
         c = ser.read(4096)
         if c:
-            b.extend(c)
-            if b"=>" in b:
-                return
-        time.sleep(0.04)
-    raise SystemExit(f"ERROR: U-Boot command timed out: {cmd}")
+            uboot_buf.extend(c)
+            if b"=>" in uboot_buf[-128:]:
+                caught = True
+                break
+        time.sleep(0.05)
+    if not caught:
+        raise SystemExit("ERROR: Did not catch U-Boot '=>' prompt within 25s")
 
-ucmd("mmc dev 0")
-ucmd("mmc rescan")
-ucmd("load mmc 0:3 0x02080000 /Image-5.10.198")
-ucmd("load mmc 0:3 0x0a100000 /rk-kernel-no-userdata.dtb")
-ucmd("load mmc 0:3 0x0c000000 /initrd-5.10.198")
-ucmd("booti 0x02080000 0x0c000000:0x8c72ae 0x0a100000", wait_p=False)
+    time.sleep(0.25)
+    while ser.read(4096):
+        pass
+    ser.write(b"\r")
+    ser.flush()
+    time.sleep(0.15)
+    ser.read(4096)
 
-linux_ok = False
-end = time.time() + 35.0
-while time.time() < end:
-    ser.read(8192)
-    r = subprocess.run(["adb", "-s", adb_ser, "shell", "uname -s"], capture_output=True, text=True, timeout=5)
-    if r.returncode == 0 and "Linux" in r.stdout:
-        linux_ok = True
-        break
-    time.sleep(0.6)
-if not linux_ok:
-    raise SystemExit("ERROR: Safe Linux ADB did not come online within 35s")
+    def ucmd(cmd, wait_p=True):
+        b = bytearray()
+        ser.write(cmd.encode("ascii") + b"\r")
+        ser.flush()
+        if not wait_p:
+            time.sleep(0.4)
+            ser.read(8192)
+            return
+        end = time.time() + 15.0
+        while time.time() < end:
+            c = ser.read(4096)
+            if c:
+                b.extend(c)
+                if b"=>" in b:
+                    return
+            time.sleep(0.04)
+        raise SystemExit(f"ERROR: U-Boot command timed out: {cmd}")
+
+    ucmd("mmc dev 0")
+    ucmd("mmc rescan")
+    ucmd("load mmc 0:3 0x02080000 /Image-5.10.198")
+    ucmd("load mmc 0:3 0x0a100000 /rk-kernel-no-userdata.dtb")
+    ucmd("load mmc 0:3 0x0c000000 /initrd-5.10.198")
+    ucmd("booti 0x02080000 0x0c000000:0x8c72ae 0x0a100000", wait_p=False)
+
+    linux_ok = False
+    end = time.time() + 35.0
+    while time.time() < end:
+        ser.read(8192)
+        r = subprocess.run(["adb", "-s", adb_ser, "shell", "uname -s"], capture_output=True, text=True, timeout=5)
+        if r.returncode == 0 and "Linux" in r.stdout:
+            linux_ok = True
+            break
+        time.sleep(0.6)
+    if not linux_ok:
+        raise SystemExit("ERROR: Safe Linux ADB did not come online within 35s")
+
+
 
 time.sleep(2.0)
 mnt = subprocess.check_output(["adb", "-s", adb_ser, "shell", "mount | grep mmcblk0p7 || echo SAFE_UNMOUNTED"],

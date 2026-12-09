@@ -1,11 +1,13 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: BSD-2-Clause-Patent
-# Live hardware verification (--quick non-destructive sysctl audit, or --full 20/20 SoC regression).
+# Live hardware verification (--quick non-destructive sysctl audit, or --full / --full-start / --full-poll 21/21 SoC regression).
 set -euo pipefail
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib/common.sh"
 
 MODE="${1:---quick}"
-"$REPO_ROOT/scripts/device-heal-adb.sh" >/dev/null
+if [ "$MODE" != "--full-poll" ]; then
+  "$REPO_ROOT/scripts/device-heal-adb.sh" >/dev/null
+fi
 
 if [ "$MODE" = "--quick" ]; then
   echo "=== Quick Live Hardware & Wireless/DVFS Telemetry Check ($FIREFLY_ADB_SERIAL) ==="
@@ -19,14 +21,31 @@ if [ "$MODE" = "--quick" ]; then
   exit 0
 fi
 
-if [ "$MODE" != "--full" ]; then
-  echo "Usage: ./firefly.sh verify [--quick|--full]" >&2
+if [ "$MODE" = "--full-poll" ]; then
+  for _ in $(seq 1 8); do
+    ST="$(timeout 4 adb -s "$FIREFLY_ADB_SERIAL" shell 'test -f /tmp/21of21.rc && echo DONE' 2>/dev/null | tr -d '\r\n' || true)"
+    [ "$ST" = "DONE" ] && break
+    sleep 4
+  done
+  timeout 6 adb -s "$FIREFLY_ADB_SERIAL" shell "grep -E '^--- START|EXIT=|ALL_21_OF_21' /tmp/21of21.log || true"
+  RC="$(timeout 4 adb -s "$FIREFLY_ADB_SERIAL" shell 'test -f /tmp/21of21.rc && cat /tmp/21of21.rc' 2>/dev/null | tr -d '\r\n' || true)"
+  if [ -z "$RC" ]; then
+    echo "[verify] STILL_RUNNING (re-run './firefly.sh verify --full-poll')"
+    exit 10
+  fi
+  adb -s "$FIREFLY_ADB_SERIAL" shell 'rm -f /tmp/run_21of21.sh /tmp/21of21.log /tmp/21of21.rc /tmp/firefly_wireless_gui.* /tmp/firefly-wireless-aqua-desktop-hdmi0.png /tmp/firefly_monitor_gui.* /tmp/firefly-monitor-aqua-desktop-hdmi0.png /tmp/firefly_vision_gui.* /tmp/firefly-vision-aqua-desktop-hdmi0.png /tmp/firefly-player-aqua-desktop-hdmi0.png /tmp/firefly_player_gui.*'
+  [ "$RC" = "0" ]
+  exit 0
+fi
+
+if [ "$MODE" != "--full" ] && [ "$MODE" != "--full-start" ]; then
+  echo "Usage: ./firefly.sh verify [--quick|--full|--full-start|--full-poll]" >&2
   exit 2
 fi
 
 "$REPO_ROOT/scripts/device-net.sh" --start >/dev/null
 init_scratch
-cat > "$FIREFLY_SCRATCH/run_20of20.sh" <<'EOF'
+cat > "$FIREFLY_SCRATCH/run_21of21.sh" <<'EOF'
 #!/bin/sh
 export PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
 FAILS=0
@@ -43,6 +62,7 @@ run_one WIRELESS_APP /usr/local/bin/firefly-wireless --benchmark
 run_one WIFI_SCAN /usr/local/bin/firefly-wifi-scan --uid501 --benchmark --dwell=45
 run_one WIRELESS_BT /usr/local/bin/firefly-wireless-bench
 run_one MONITOR_APP /usr/local/bin/firefly-monitor --benchmark
+run_one VISION_APP /usr/local/bin/firefly-vision --benchmark
 run_one PLAYER /usr/local/bin/firefly-player --benchmark
 run_one AVF /usr/local/bin/firefly-avfoundation-bench
 run_one HDR10VT /usr/local/bin/firefly-hdr10-vt-bench
@@ -59,23 +79,25 @@ run_one RGA /usr/local/bin/firefly-rga-bench
 run_one NPU /usr/local/bin/firefly-npu-bench
 run_one MALI /usr/local/bin/mali-vk-bench
 /usr/sbin/sysctl debug.firefly_wireless debug.firefly_sensors debug.firefly_dvfs debug.firefly_trng debug.firefly_usb
-[ "$FAILS" -eq 0 ] && echo "ALL_20_OF_20_DONE FAILS=0"
+[ "$FAILS" -eq 0 ] && echo "ALL_21_OF_21_DONE FAILS=0"
 exit "$FAILS"
 EOF
 
-adb -s "$FIREFLY_ADB_SERIAL" push "$FIREFLY_SCRATCH/run_20of20.sh" /tmp/run_20of20.sh >/dev/null
-adb -s "$FIREFLY_ADB_SERIAL" shell 'chmod 0755 /tmp/run_20of20.sh'
-
-adb -s "$FIREFLY_ADB_SERIAL" shell 'rm -f /tmp/20of20.log /tmp/20of20.rc; (/tmp/run_20of20.sh >/tmp/20of20.log 2>&1; echo $? >/tmp/20of20.rc) </dev/null >/dev/null 2>&1 &'
+adb -s "$FIREFLY_ADB_SERIAL" push "$FIREFLY_SCRATCH/run_21of21.sh" /tmp/run_21of21.sh >/dev/null
+adb -s "$FIREFLY_ADB_SERIAL" shell 'chmod 0755 /tmp/run_21of21.sh; rm -f /tmp/21of21.log /tmp/21of21.rc; (/tmp/run_21of21.sh >/tmp/21of21.log 2>&1; echo $? >/tmp/21of21.rc) </dev/null >/dev/null 2>&1 &'
+if [ "$MODE" = "--full-start" ]; then
+  echo "[verify] Launched detached 21/21 Full-SoC regression on $FIREFLY_ADB_SERIAL (poll via './firefly.sh verify --full-poll')"
+  exit 0
+fi
 
 for _ in $(seq 1 60); do
   sleep 4
-  if [ -n "$(adb -s "$FIREFLY_ADB_SERIAL" shell 'test -f /tmp/20of20.rc && cat /tmp/20of20.rc' 2>/dev/null | tr -d '\r\n')" ]; then
+  if [ "$(timeout 4 adb -s "$FIREFLY_ADB_SERIAL" shell 'test -f /tmp/21of21.rc && echo DONE' 2>/dev/null | tr -d '\r\n' || true)" = "DONE" ]; then
     break
   fi
 done
 "$REPO_ROOT/scripts/device-heal-adb.sh" >/dev/null
-RC="$(adb -s "$FIREFLY_ADB_SERIAL" shell 'cat /tmp/20of20.rc' | tr -d '\r\n')"
-adb -s "$FIREFLY_ADB_SERIAL" shell "grep -E '^--- START|EXIT=|ALL_20_OF_20' /tmp/20of20.log"
-adb -s "$FIREFLY_ADB_SERIAL" shell 'rm -f /tmp/run_20of20.sh /tmp/20of20.log /tmp/20of20.rc /tmp/firefly_wireless_gui.* /tmp/firefly-wireless-aqua-desktop-hdmi0.png /tmp/firefly_monitor_gui.* /tmp/firefly-monitor-aqua-desktop-hdmi0.png'
+RC="$(adb -s "$FIREFLY_ADB_SERIAL" shell 'cat /tmp/21of21.rc' | tr -d '\r\n')"
+adb -s "$FIREFLY_ADB_SERIAL" shell "grep -E '^--- START|EXIT=|ALL_21_OF_21' /tmp/21of21.log"
+adb -s "$FIREFLY_ADB_SERIAL" shell 'rm -f /tmp/run_21of21.sh /tmp/21of21.log /tmp/21of21.rc /tmp/firefly_wireless_gui.* /tmp/firefly-wireless-aqua-desktop-hdmi0.png /tmp/firefly_monitor_gui.* /tmp/firefly-monitor-aqua-desktop-hdmi0.png /tmp/firefly_vision_gui.* /tmp/firefly-vision-aqua-desktop-hdmi0.png /tmp/firefly-player-aqua-desktop-hdmi0.png /tmp/firefly_player_gui.*'
 [ "$RC" = "0" ]

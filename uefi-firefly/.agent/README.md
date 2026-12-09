@@ -97,3 +97,21 @@ OUT="$PWD/out/launcher-sequoia-hdmi" tools/stub/build.sh
 - **冻结内核零改动基线**：继续严格复用 `24H241-soft-pauth-apfs-v216.macho`（`Segment __TEXT == 1,622,016` 字节，原始 SHA-256 `e013c2e4009a5c44689cc6cbd2f4d0ea1a9b1ca65c2f4b2993344e30679bc573`），打包镜像 `sequoia-probe-221.img`（`144 MiB`，`sha256=1da0983473e632636137521d8e89fe8db84f3de61d789367774898fc5bb62f2a`）。
 - **原生 `arm64e` (`PAC00`) Aqua 桌面系统监控中心（`/Applications/FireflyMonitor.app` + `/usr/local/bin/firefly-monitor`，`93,600 B`，`CDHash=c0d56fe30a6b26af4bb06ff6cadabb56e28d6d45`）**：在非特权 `UID 501` 下实时聚合 7 温区 `TSADC` 芯片结温（`45.3..49.9 °C`）、8 通道 `SARADC` 模拟轨电压、三丛集 `DVFS` 频率/电压/动态功耗与 5 核 Mach CPU 负载、16 KiB 页表内存与 APFS 容量、3 核 `6-TOPS RKNPU` 并行 `INT8` 矩阵算力（**`34.52 GOPS`**，`mism=0`）、XNU `utun0` 实时 `NSURLSession` TLS 1.3 X.509 `https://www.apple.com` 探测（**`HTTP 200`**，`258,757 B`）以及 **`197.8 FPS` (`5.06 ms`/frame)** `Mali-G610` `CAMetalLayer` 四通道硬件示波器，并通过原生 `screencapture` 实机抓取 `1920x1080@60Hz` HDMI0 全屏桌面截图（`533,602 B`）。
 - **幂等 TCC 录屏授权加固与 20/20 全 SoC 硬件回归全通**：为 `FireflyMonitor.app`（`CDHash=c0d56fe30a6b26af4bb06ff6cadabb56e28d6d45`）与 `FireflyWireless.app`（`CDHash=d115678e9a72578a70e3e3c7eac096d5f5c3d33c`，频谱帧率提升至 `227.6 FPS`）统一加固幂等 `TCC.db` 检查与非黑窗口校验回退，**20/20 全芯片硬件回归全部 `EXIT=0`**（`ALL_20_OF_20_DONE FAILS=0`，SoC 结温 `46.2 °C`，`throttle_steps=0`，USB `err=0`）。
+
+<!-- PROBE_222_SYNC_20261209 -->
+## Probe 222 — 原生 macOS Sequoia Aqua 桌面 6 引擎异构硅片影像与 3 核 RKNPU 机器视觉工作站 (`FireflyVision.app` + 21/21 全芯片回归) (2026-12-09)
+
+### 双重常驻最高工程铁律持续执行记录
+- **尽量不要我进行手动重启操作**：升级 `scripts/device-flash.sh` 支持 Safe Linux 内存环境幂等直刷，并为 `scripts/device-verify.sh` 增加 `--full-start` / `--full-poll` 分段零超时轮询，累计完成 **第 44 次连续全自动免按键在线刷写与冷启动**（`0` 次手动按物理 `RESET` 键或断电插拔）。
+- **注意进行仓库文件的管理，不要东西乱放**：新增应用包源码严格归口于 `UniXNU-firefly/package/FireflyVision/`（`FireflyVision.mm`、`Info.plist`、`README.md`），实机 `1920x1080` 桌面高清截图与脱敏 21/21 回归日志归档于 `inventory/` 并登记至 `inventory/INDEX.md` 与 `SHA256SUMS`，`build/sequoia-xnu/` 自动滚动保留最近 5 个镜像（`sequoia-probe-218..222.img`），板端 `/tmp`、仓库根目录与宿主机 `/tmp` 均维持零杂物残留并通过 `./firefly.sh doctor` **16/16** 全项体检。
+
+### Probe 222 实机验证关键指标
+- **冻结内核零改动基线**：继续严格复用 `24H241-soft-pauth-apfs-v216.macho`（`Segment __TEXT == 1,622,016` 字节，原始 SHA-256 `e013c2e4009a5c44689cc6cbd2f4d0ea1a9b1ca65c2f4b2993344e30679bc573`），打包镜像 `sequoia-probe-222.img`（`144 MiB`，`sha256=8e408f06bba1334cadb6430d0e74bb394e9a6cdacad5a588f02811d9db43ecd0`）。
+- **原生 `arm64e` (`PAC00`) 6 引擎异构硅片视觉工作站（`/Applications/FireflyVision.app` + `/usr/local/bin/firefly-vision`，`92,208 B`，`CDHash=c736ff7056761fa423867f4fb714f820ea5274a8`）**：在非特权 `UID 501`（`unixnu`）下端到端串联 6 大 RK3588S 独立硬件引擎：
+  1. **4 核 `VEPU121`（`/dev/rkvpu`）**：4 核并行硬件 JFIF JPEG 编码达 **`7,590.6–7,643.6 FPS`（`497.5–500.9 MPix/s`）**，实时硬件编码 `5,658 B` Q92 样本流；
+  2. **`VDPU720`（`/dev/rkjpegd`）**：纯硬件直接解码 `VEPU121` JFIF 码流至 `98,304 B` `NV12`（单帧 **`91–92 us`**，`26,539` 周期），持续吞吐 **`8,946.0–9,233.2 FPS`（`586.3–605.1 MPix/s`）**；
+  3. **`IEPv2`（`/dev/rkiep`）**：硬件 `EEDI` 边缘导向增强（`57 us`，**`1,111.2–1,162.8 MPix/s`**）与 5 场 `I5O2 MEMC` 运动补偿（**`22,034.8–22,245.4 FPS`**）；
+  4. **`RGA2` + `24 MHz RKTIMER`（`/dev/rkrga2`）**：主模式 `NV12 -> BGRA8888` 硬件色彩空间转换（**`63.58–63.88 us`**，`1,526–1,533` 晶振 tick @ `23,950,151 Hz`，持续吞吐 **`1,045.8–1,061.1 MPix/s` / `5.75–5.84 GB/s`**），4 级纯硅片链路对比 Apple `ImageIO` 参考解码达 **`PSNR = 46.14 dB`**；
+  5. **3 核 `6-TOPS RKNPU`（`/dev/rknpu`）**：3 核并行 `INT8` 矩阵特征推理（`mask=0x7`，**`31.19–37.56 GOPS`**，加速比 **`1.74x–2.26x`**，**`mism=0`**）及 `8x8` 空间显著性注意力热力图与 32 阶亮度直方图提取；
+  6. **`Mali-G610 MC4`（`CAMetalLayer` / PanVK 1.4.354）**：`1344x268` `64B` `IOSurface` 实时四联屏机器视觉着色器（硅片原图 + GPU `3x3` Sobel 边缘检测 + 3 核 NPU Turbo 显著性热力图 + 32 阶直方图频谱）达 **`187.0–219.7 FPS`（`4.55–5.35 ms/frame`）**，并通过原生 `screencapture` 实机采集 `1920x1080@60Hz` HDMI0 Aqua 桌面全屏截图（`2,054,219 B`）。
+- **21/21 全芯片硬件回归全通**：`ALL_21_OF_21_DONE FAILS=0`（`NET_STACK`、`WIRELESS_APP`、`WIFI_SCAN`、`WIRELESS_BT`、`MONITOR_APP`、`VISION_APP`、`PLAYER`、`AVF`、`HDR10VT`、`UHD4K`、`AV1D`、`VDEC`、`VENC`、`IEP`、`RGA2`、`DMA`、`JPEGD`、`VPU`、`RGA`、`NPU`、`MALI` 全部 `EXIT=0`，SoC 结温 `44.4 °C`，`throttle_steps=0`，USB `err=0`）。
