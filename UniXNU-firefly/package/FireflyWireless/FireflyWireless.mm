@@ -1541,7 +1541,7 @@ static int runGuiWorker(bool interactiveLoop, const char *optSsid, const char *o
       _exit(127);
     }
     if (scPid > 0) { int scSt = 0; (void)waitpid(scPid, &scSt, 0); }
-    if (loadPngIntoBgra1080p("/tmp/firefly_wl_sc_raw.png", deskBgra)) {
+    if (loadPngIntoBgra1080p("/tmp/firefly_wl_sc_raw.png", deskBgra) && (((uint32_t *)deskBgra)[12 * 1920 + 100] & 0x00ffffffu) != 0u) {
       haveBase = true;
       capSrc = "screencapture-full";
     }
@@ -1587,10 +1587,15 @@ static int runGuiWorker(bool interactiveLoop, const char *optSsid, const char *o
         }
         NSRect wf = window.frame;
         CGImageRef selfWinImg = fnWinImg ? fnWinImg(CGRectNull, 8u, (uint32_t)window.windowNumber, 0u) : nullptr;
+        bool drewValidWin = false;
         if (selfWinImg && CGImageGetWidth(selfWinImg) >= 640u) {
           CGContextDrawImage(ctx, CGRectMake(wf.origin.x, wf.origin.y, wf.size.width, wf.size.height), selfWinImg);
-          capSrc = haveBase ? "screencapture+cgwindow" : "windowserver-cgwindow";
-        } else {
+          if ((px[520 * 1920 + 480] & 0x00ffffffu) != 0u) {
+            drewValidWin = true;
+            capSrc = haveBase ? "screencapture+cgwindow" : "windowserver-cgwindow";
+          }
+        }
+        if (!drewValidWin) {
           // Composite exact window content + macOS traffic-light titlebar onto live Aqua desktop base
           CGContextSaveGState(ctx);
           CGContextTranslateCTM(ctx, wf.origin.x, wf.origin.y);
@@ -1767,10 +1772,12 @@ static void authorizeTccScreenCaptureAsRoot(void) {
           "('kTCCServiceScreenCapture', '/usr/sbin/screencapture', 1, 2, 4, 1, 0, 'UNUSED', 0),"
           "('kTCCServiceScreenCapture', 'com.apple.screencapture', 0, 2, 4, 1, 0, 'UNUSED', 0);\n");
   fclose(sf);
-  system("/usr/bin/sqlite3 '/Library/Application Support/com.apple.TCC/TCC.db' < /tmp/firefly_wl_tcc_sc.sql 2>/dev/null; "
-         "rm -f /tmp/firefly_wl_tcc_sc.sql; "
-         "/usr/bin/killall -9 tccd 2>/dev/null || true");
-  usleep(500000);
+  int already = system("/usr/bin/sqlite3 '/Library/Application Support/com.apple.TCC/TCC.db' \"SELECT client FROM access WHERE service='kTCCServiceScreenCapture' AND client='org.firefly.FireflyWireless' AND auth_value=2;\" 2>/dev/null | /usr/bin/grep -q FireflyWireless");
+  system("/usr/bin/sqlite3 '/Library/Application Support/com.apple.TCC/TCC.db' < /tmp/firefly_wl_tcc_sc.sql 2>/dev/null; rm -f /tmp/firefly_wl_tcc_sc.sql");
+  if (already != 0) {
+    system("/usr/bin/killall -9 tccd 2>/dev/null || true");
+    sleep(2);
+  }
 }
 
 static int runRootCoordinatorBenchmark(const char *optSsid, const char *optPsk) {

@@ -11,6 +11,22 @@ init_scratch
 build_one() {
   local name="$1"
   case "$name" in
+    FireflyMonitor)
+      "$FIREFLY_LLVM_CLANG" --driver-mode=g++ \
+        -target arm64e-apple-macos15.0 -isysroot "$SDK_PATH" \
+        -Wl,-syslibroot,"$FIREFLY_SDK_STUBS" \
+        -Wl,-F,"$FIREFLY_SDK_STUBS/System/Library/Frameworks" \
+        -Wl,-L,"$FIREFLY_SDK_STUBS/usr/lib" \
+        -std=gnu++20 -fobjc-arc -fno-exceptions -fno-objc-exceptions -O2 -g0 \
+        -Wall -Wextra -Wno-deprecated-declarations \
+        -stdlib=libc++ -lc++abi -B"$FIREFLY_CLT_BIN" \
+        -Wl,-adhoc_codesign -Wl,-S -Wl,-x \
+        -framework AppKit -framework Foundation -framework CoreFoundation \
+        -framework Metal -framework QuartzCore -framework IOSurface \
+        -framework CoreGraphics -framework ImageIO -framework IOKit \
+        "$REPO_ROOT/UniXNU-firefly/package/FireflyMonitor/FireflyMonitor.mm" \
+        -o "$FIREFLY_SCRATCH/FireflyMonitor"
+      ;;
     FireflyWireless)
       "$FIREFLY_LLVM_CLANG" --driver-mode=g++ \
         -target arm64e-apple-macos15.0 -isysroot "$SDK_PATH" \
@@ -81,14 +97,14 @@ build_one() {
         -o "$FIREFLY_SCRATCH/firefly-net-bench"
       ;;
     *)
-      echo "Unknown target: $name (supported: FireflyWireless, firefly-wifi-scan, firefly-wireless-bench, firefly-adbd, firefly-netd, firefly-net-bench, all)" >&2
+      echo "Unknown target: $name (supported: FireflyMonitor, FireflyWireless, firefly-wifi-scan, firefly-wireless-bench, firefly-adbd, firefly-netd, firefly-net-bench, all)" >&2
       exit 2
       ;;
   esac
 }
 
 if [ "$TARGET" = "all" ]; then
-  TARGETS=(FireflyWireless firefly-wifi-scan firefly-wireless-bench firefly-adbd firefly-netd firefly-net-bench)
+  TARGETS=(FireflyMonitor FireflyWireless firefly-wifi-scan firefly-wireless-bench firefly-adbd firefly-netd firefly-net-bench)
 else
   TARGETS=("$TARGET")
 fi
@@ -140,7 +156,11 @@ for t in targets:
     cd_map[t] = h
     dest = f"GPUBundles/NativeMaliMetal.bundle/Contents/MacOS/{t}"
     files = [(n, m & 0o777, b) for (n, m, b) in files if n != dest] + [(dest, 0o755, data)]
-    if t == "FireflyWireless":
+    if t == "FireflyMonitor":
+        mplist_b = (root / "UniXNU-firefly/package/FireflyMonitor/Info.plist").read_bytes()
+        mpdest = "GPUBundles/NativeMaliMetal.bundle/Contents/Resources/FireflyMonitor-Info.plist"
+        files = [(n, m & 0o777, b) for (n, m, b) in files if n != mpdest] + [(mpdest, 0o644, mplist_b)]
+    elif t == "FireflyWireless":
         plist_b = (root / "UniXNU-firefly/package/FireflyWireless/Info.plist").read_bytes()
         pdest = "GPUBundles/NativeMaliMetal.bundle/Contents/Resources/FireflyWireless-Info.plist"
         files = [(n, m & 0o777, b) for (n, m, b) in files if n != pdest] + [(pdest, 0o644, plist_b)]
@@ -150,21 +170,29 @@ for t in targets:
         files = [(n, m & 0o777, b) for (n, m, b) in files if n != ldest] + [(ldest, 0o644, ld_b)]
     print(f"  [OK] {t}: {len(data)} B, CDHash={h}")
 
-# Ensure desktop/setup.sh installs firefly-netd, firefly-net-bench & org.unixnu.firefly.netd.plist idempotently
 setup_map = dict((n, (m & 0o777, b)) for (n, m, b) in files)
 if "desktop/setup.sh" in setup_map:
     s_mode, s_bytes = setup_map["desktop/setup.sh"]
-    s_txt = s_bytes.decode("utf-8").replace("/bin/cp -f /Library/GPUBundles/NativeMaliMetal.bundle/Contents/MacOS/firefly-adbd", "/bin/cp -X -f /Library/GPUBundles/NativeMaliMetal.bundle/Contents/MacOS/firefly-adbd")
+    s_txt = s_bytes.decode("utf-8").replace(
+        "/bin/cp -f /Library/GPUBundles/NativeMaliMetal.bundle/Contents/MacOS/firefly-adbd",
+        "/bin/cp -X -f /Library/GPUBundles/NativeMaliMetal.bundle/Contents/MacOS/firefly-adbd"
+    )
     net_marker = "# --- FIREFLY_PROBE_220_NET_STACK ---"
     net_end = "# --- END_FIREFLY_PROBE_220_NET_STACK ---"
     net_block = "\n".join([
         net_marker,
+        "/bin/mkdir -p /Applications/FireflyMonitor.app/Contents/MacOS 2>/dev/null || true",
+        "/bin/cp -X -f /Library/GPUBundles/NativeMaliMetal.bundle/Contents/MacOS/FireflyMonitor /Applications/FireflyMonitor.app/Contents/MacOS/FireflyMonitor 2>/dev/null || true",
+        "/bin/chmod 0755 /Applications/FireflyMonitor.app/Contents/MacOS/FireflyMonitor 2>/dev/null || true",
+        "/bin/cp -X -f /Library/GPUBundles/NativeMaliMetal.bundle/Contents/Resources/FireflyMonitor-Info.plist /Applications/FireflyMonitor.app/Contents/Info.plist 2>/dev/null || true",
+        "/bin/chmod 0644 /Applications/FireflyMonitor.app/Contents/Info.plist 2>/dev/null || true",
+        "/bin/ln -sf /Applications/FireflyMonitor.app/Contents/MacOS/FireflyMonitor /usr/local/bin/firefly-monitor",
         "/bin/ln -sf /Library/GPUBundles/NativeMaliMetal.bundle/Contents/MacOS/firefly-netd /usr/local/bin/firefly-netd",
         "/bin/ln -sf /Library/GPUBundles/NativeMaliMetal.bundle/Contents/MacOS/firefly-net-bench /usr/local/bin/firefly-net-bench",
         "/bin/cp -X -f /Library/GPUBundles/NativeMaliMetal.bundle/Contents/Resources/org.unixnu.firefly.netd.plist /Library/LaunchDaemons/org.unixnu.firefly.netd.plist 2>/dev/null || true",
         "/usr/sbin/chown root:wheel /Library/LaunchDaemons/org.unixnu.firefly.netd.plist 2>/dev/null || true",
         "/bin/chmod 0644 /Library/LaunchDaemons/org.unixnu.firefly.netd.plist 2>/dev/null || true",
-        "if ! /bin/ps ax -o comm= | /usr/bin/grep -q 'firefly-netd$'; then",
+        "if ! /bin/ps ax -o comm= | /usr/bin/grep -q 'firefly-netd'; then",
         "  /Library/GPUBundles/NativeMaliMetal.bundle/Contents/MacOS/firefly-netd >/private/var/tmp/firefly-netd.log 2>&1 </dev/null &",
         "fi",
         net_end

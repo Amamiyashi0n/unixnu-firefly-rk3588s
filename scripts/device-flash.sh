@@ -1,14 +1,36 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 # 100% Hands-Free (0 Manual Physical Resets) Tier-1 ARM PSCI -> U-Boot -> Safe Linux RAM Flash.
+# Supports: ./firefly.sh flash [IMG] | ./firefly.sh flash --flash-only [IMG] | ./firefly.sh flash --wait-boot
 set -euo pipefail
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib/common.sh"
+
+MODE="full"
+if [ "${1:-}" = "--flash-only" ]; then
+  MODE="flash-only"
+  shift
+elif [ "${1:-}" = "--wait-boot" ]; then
+  MODE="wait-boot"
+  shift
+fi
+
+if [ "$MODE" = "wait-boot" ]; then
+  for i in $(seq 1 20); do
+    if [ "$(timeout 3 adb -s "$FIREFLY_ADB_SERIAL" shell "grep -q DESKTOP_ADMIN_OK /private/var/tmp/firefly-setup.log && test -f /private/var/run/firefly-netd.json && echo READY" 2>/dev/null | tr -d "\r\n")" = "READY" ]; then
+      echo "[flash] Cold-booted macOS Sequoia 15.8.3 & desktop/netd ready (iter=$i, 0 manual resets)"
+      exit 0
+    fi
+    sleep 2
+  done
+  echo "[flash] Still booting macOS Sequoia (re-run '--wait-boot' to finish waiting)" >&2
+  exit 1
+fi
 
 IMG_ARG="${1:-$REPO_ROOT/build/sequoia-xnu/sequoia-probe.img}"
 [ -f "$IMG_ARG" ] || { echo "Image not found: $IMG_ARG" >&2; exit 2; }
 init_scratch
 
-python3 - "$IMG_ARG" "$FIREFLY_ADB_SERIAL" "$FIREFLY_UART_DEV" "$FIREFLY_UART_BAUD" "$FIREFLY_SCRATCH" <<'PY'
+python3 - "$IMG_ARG" "$FIREFLY_ADB_SERIAL" "$FIREFLY_UART_DEV" "$FIREFLY_UART_BAUD" "$MODE" <<'PY'
 import hashlib, serial, subprocess, sys, time
 from pathlib import Path
 
@@ -16,7 +38,7 @@ img_path = Path(sys.argv[1])
 adb_ser = sys.argv[2]
 uart_dev = sys.argv[3]
 baud = int(sys.argv[4])
-scratch = Path(sys.argv[5])
+mode = sys.argv[5]
 exp_sha = hashlib.sha256(img_path.read_bytes()).hexdigest()
 
 print(f"[flash] Hands-Free Flash -> {img_path.name} ({img_path.stat().st_size} B, sha256={exp_sha})", flush=True)
@@ -88,7 +110,7 @@ while time.time() < end:
 if not linux_ok:
     raise SystemExit("ERROR: Safe Linux ADB did not come online within 35s")
 
-time.sleep(2.5)
+time.sleep(2.0)
 mnt = subprocess.check_output(["adb", "-s", adb_ser, "shell", "mount | grep mmcblk0p7 || echo SAFE_UNMOUNTED"],
                               text=True, timeout=10).strip()
 assert mnt == "SAFE_UNMOUNTED", f"APFS mmcblk0p7 unsafe mount state: {mnt}"
@@ -103,7 +125,13 @@ print(f"[flash] Installed /boot/sequoia-probe.img verified ({time.time()-t0:.2f}
 ser.reset_input_buffer()
 subprocess.Popen(["adb", "-s", adb_ser, "shell", "sync; /sbin/reboot -f"],
                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+time.sleep(0.5)
+ser.close()
+if mode == "flash-only":
+    print("[flash] Triggered Darwin cold-boot (--flash-only complete, 0 manual resets)", flush=True)
+    raise SystemExit(0)
 
+ser = serial.Serial(uart_dev, baud, timeout=0.08)
 tb = time.time()
 darwin_ok = False
 last_p = 0.0
