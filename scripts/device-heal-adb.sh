@@ -8,8 +8,12 @@ python3 - "$FIREFLY_ADB_SERIAL" "$FIREFLY_UART_DEV" "$FIREFLY_UART_BAUD" <<'PY'
 import fcntl, glob, os, serial, struct, subprocess, sys, time
 
 adb_ser, uart_dev, baud = sys.argv[1], sys.argv[2], int(sys.argv[3])
-r = subprocess.run(["adb", "-s", adb_ser, "shell", "echo ADB_OK"], capture_output=True, text=True, timeout=5)
-if r.returncode == 0 and "ADB_OK" in r.stdout:
+try:
+    r = subprocess.run(["adb", "-s", adb_ser, "shell", "echo ADB_OK"], capture_output=True, text=True, timeout=4)
+    ok0 = (r.returncode == 0 and "ADB_OK" in r.stdout)
+except subprocess.TimeoutExpired:
+    ok0 = False
+if ok0:
     print(f"[heal-adb] {adb_ser} already healthy and online.")
     raise SystemExit(0)
 
@@ -25,8 +29,12 @@ ser.read(16384)
 ser.close()
 
 for _ in range(6):
-    r = subprocess.run(["adb", "-s", adb_ser, "shell", "echo ADB_HEALED_OK"], capture_output=True, text=True, timeout=5)
-    if r.returncode == 0 and "ADB_HEALED_OK" in r.stdout:
+    try:
+        r = subprocess.run(["adb", "-s", adb_ser, "shell", "echo ADB_HEALED_OK"], capture_output=True, text=True, timeout=4)
+        ok1 = (r.returncode == 0 and "ADB_HEALED_OK" in r.stdout)
+    except subprocess.TimeoutExpired:
+        ok1 = False
+    if ok1:
         print(f"[heal-adb] {adb_ser} restored via UART2 soft-reconnect (0 reboots).")
         raise SystemExit(0)
     time.sleep(1.0)

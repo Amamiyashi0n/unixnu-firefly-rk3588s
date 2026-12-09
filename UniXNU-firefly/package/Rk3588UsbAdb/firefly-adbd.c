@@ -1,19 +1,27 @@
 // Minimal native macOS ARM64 ADB daemon over /dev/firefly_adb
-// Supports CNXN, shell: (interactive PTY & command), sync: (STAT/SEND/RECV/LIST), reboot:
+// Supports CNXN, shell: (interactive PTY & command with strict FD_CLOEXEC),
+// sync: (STAT/SEND/RECV/LIST), tcp:<port> (USB High-Speed port forwarding), reboot:
 
+#include <arpa/inet.h>
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
-#include <sys/ioctl.h>
 #include <string.h>
+#include <sys/ioctl.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/time.h>
 #include <sys/wait.h>
+#include <mach/mach.h>
+#include <mach/task_special_ports.h>
+#include <sys/sysctl.h>
 #include <unistd.h>
 #include <util.h>
 
@@ -54,7 +62,7 @@ typedef struct {
     uint32_t local_id;
     uint32_t remote_id;
     int in_fd;      // write incoming WRTE data here
-    int out_fd;     // read outgoing data from here (for shell)
+    int out_fd;     // read outgoing data from here (for shell/tcp)
     pid_t pid;
     pthread_mutex_t mu;
     pthread_cond_t cv;
@@ -67,6 +75,42 @@ static pthread_mutex_t g_tx_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t g_streams_mu = PTHREAD_MUTEX_INITIALIZER;
 static stream_t g_streams[MAX_STREAMS];
 static uint32_t g_next_id = 1;
+
+static void attach_system_bootstrap_if_available(void) {
+    int mib[4] = { CTL_KERN, KERN_PROC, KERN_PROC_ALL, 0 };
+    size_t len = 0;
+    if (sysctl(mib, 3, NULL, &len, NULL, 0) != 0 || len == 0) return;
+    struct kinfo_proc *procs = (struct kinfo_proc *)malloc(len);
+    if (!procs) return;
+    pid_t donor = 0;
+    if (sysctl(mib, 3, procs, &len, NULL, 0) == 0) {
+        size_t cnt = len / sizeof(struct kinfo_proc);
+        for (size_t i = 0; i < cnt; i++) {
+            if (strcmp(procs[i].kp_proc.p_comm, "configd") == 0) {
+                donor = procs[i].kp_proc.p_pid;
+                break;
+            }
+        }
+    }
+    free(procs);
+    if (donor <= 0) return;
+    mach_port_t dtask = MACH_PORT_NULL, dbs = MACH_PORT_NULL;
+    if (task_for_pid(mach_task_self(), donor, &dtask) == KERN_SUCCESS) {
+        if (task_get_special_port(dtask, TASK_BOOTSTRAP_PORT, &dbs) == KERN_SUCCESS && dbs != MACH_PORT_NULL) {
+            task_set_special_port(mach_task_self(), TASK_BOOTSTRAP_PORT, dbs);
+            unsetenv("XPC_NULL_BOOTSTRAP");
+            unsetenv("XPC_SERVICES_UNAVAILABLE");
+        }
+        mach_port_deallocate(mach_task_self(), dtask);
+    }
+}
+
+static void set_cloexec(int fd) {
+    if (fd >= 0) {
+        int fl = fcntl(fd, F_GETFD);
+        if (fl >= 0) fcntl(fd, F_SETFD, fl | FD_CLOEXEC);
+    }
+}
 
 static uint32_t adb_checksum(const void *buf, uint32_t len) {
     const uint8_t *p = (const uint8_t *)buf;
@@ -161,15 +205,25 @@ static void close_stream_locked(stream_t *s) {
     pthread_mutex_lock(&s->mu);
     s->closed = 1;
     pthread_cond_broadcast(&s->cv);
-    if (s->in_fd >= 0) { close(s->in_fd); s->in_fd = -1; }
-    if (s->out_fd >= 0 && s->out_fd != s->in_fd) { close(s->out_fd); s->out_fd = -1; }
+    int infd = s->in_fd;
+    int outfd = s->out_fd;
+    s->in_fd = -1;
+    s->out_fd = -1;
+    if (infd >= 0) {
+        shutdown(infd, SHUT_RDWR);
+        close(infd);
+    }
+    if (outfd >= 0 && outfd != infd) {
+        shutdown(outfd, SHUT_RDWR);
+        close(outfd);
+    }
     if (s->pid > 0) { kill(s->pid, SIGHUP); }
     pthread_mutex_unlock(&s->mu);
 }
 
 static void *shell_thread(void *arg) {
     stream_t *s = (stream_t *)arg;
-    uint8_t buf[8192];
+    uint8_t buf[16384];
     for (;;) {
         int fd = s->out_fd;
         if (fd < 0) break;
@@ -257,7 +311,7 @@ static void *sync_thread(void *arg) {
                 *comma = '\0';
                 mode = (mode_t)strtoul(comma + 1, NULL, 10);
             }
-            int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, mode & 0777);
+            int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, mode & 0777);
             int err = (fd < 0) ? errno : 0;
             uint32_t mtime = 0;
             for (;;) {
@@ -296,7 +350,7 @@ static void *sync_thread(void *arg) {
                 if (stream_send_wrte(s, ok, sizeof(ok)) < 0) break;
             }
         } else if (id == ID_RECV) {
-            int fd = open(path, O_RDONLY);
+            int fd = open(path, O_RDONLY | O_CLOEXEC);
             if (fd < 0) {
                 sync_send_fail(s, strerror(errno));
                 continue;
@@ -379,16 +433,19 @@ static void handle_open(uint32_t remote_id, const char *service) {
         if (*cmd == '\0') {
             int master = -1, slave = -1;
             if (openpty(&master, &slave, NULL, NULL, NULL) < 0) goto fail;
+            set_cloexec(master);
+            set_cloexec(slave);
             pid_t pid = fork();
             if (pid < 0) { close(master); close(slave); goto fail; }
             if (pid == 0) {
                 setsid();
                 ioctl(slave, TIOCSCTTY, 0);
                 dup2(slave, 0); dup2(slave, 1); dup2(slave, 2);
-                close(master); close(slave);
+                for (int xfd = 3; xfd < 256; xfd++) close(xfd);
                 setenv("PATH", "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin", 1);
                 setenv("HOME", "/var/root", 1);
                 setenv("TERM", "xterm-256color", 1);
+                attach_system_bootstrap_if_available();
                 execl("/bin/sh", "sh", "-i", (char *)NULL);
                 _exit(127);
             }
@@ -400,6 +457,8 @@ static void handle_open(uint32_t remote_id, const char *service) {
             int p_in[2], p_out[2];
             if (pipe(p_in) < 0) goto fail;
             if (pipe(p_out) < 0) { close(p_in[0]); close(p_in[1]); goto fail; }
+            set_cloexec(p_in[0]); set_cloexec(p_in[1]);
+            set_cloexec(p_out[0]); set_cloexec(p_out[1]);
             pid_t pid = fork();
             if (pid < 0) {
                 close(p_in[0]); close(p_in[1]); close(p_out[0]); close(p_out[1]);
@@ -409,10 +468,10 @@ static void handle_open(uint32_t remote_id, const char *service) {
                 dup2(p_in[0], 0);
                 dup2(p_out[1], 1);
                 dup2(p_out[1], 2);
-                close(p_in[0]); close(p_in[1]);
-                close(p_out[0]); close(p_out[1]);
+                for (int xfd = 3; xfd < 256; xfd++) close(xfd);
                 setenv("PATH", "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin", 1);
                 setenv("HOME", "/var/root", 1);
+                attach_system_bootstrap_if_available();
                 execl("/bin/sh", "sh", "-c", cmd, (char *)NULL);
                 _exit(127);
             }
@@ -432,11 +491,41 @@ static void handle_open(uint32_t remote_id, const char *service) {
     } else if (strncmp(service, "sync:", 5) == 0) {
         int p[2];
         if (pipe(p) < 0) goto fail;
+        set_cloexec(p[0]);
+        set_cloexec(p[1]);
         s->out_fd = p[0];
         s->in_fd = p[1];
         usb_send_msg(A_OKAY, lid, remote_id, NULL, 0);
         pthread_t th;
         if (pthread_create(&th, NULL, sync_thread, s) == 0) {
+            pthread_detach(th);
+            return;
+        }
+        goto fail;
+    } else if (strncmp(service, "tcp:", 4) == 0) {
+        int port = atoi(service + 4);
+        if (port <= 0 || port > 65535) goto fail;
+        int sock = socket(AF_INET, SOCK_STREAM, 0);
+        if (sock < 0) goto fail;
+        set_cloexec(sock);
+        int one = 1;
+        setsockopt(sock, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+        struct sockaddr_in sin;
+        memset(&sin, 0, sizeof(sin));
+        sin.sin_len = sizeof(sin);
+        sin.sin_family = AF_INET;
+        sin.sin_port = htons((uint16_t)port);
+        sin.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        if (connect(sock, (struct sockaddr *)&sin, sizeof(sin)) < 0) {
+            close(sock);
+            goto fail;
+        }
+        s->in_fd = sock;
+        s->out_fd = sock;
+        s->pid = -1;
+        usb_send_msg(A_OKAY, lid, remote_id, NULL, 0);
+        pthread_t th;
+        if (pthread_create(&th, NULL, shell_thread, s) == 0) {
             pthread_detach(th);
             return;
         }

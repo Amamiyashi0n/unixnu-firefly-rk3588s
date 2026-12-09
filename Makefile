@@ -1,11 +1,11 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 # Firefly ROC-RK3588S-PC — Bare-Metal macOS Sequoia 15.8.3 (24H241) Modular Toolkit
 # Standing Rules:
-# 1. Zero Manual Physical Resets (尽量不要我进行手动重启操作)
-# 2. Strict Repository File Hygiene (注意进行仓库文件的管理，不要东西乱放)
+#   1. Zero Manual Physical Resets (尽量不要我进行手动重启操作)
+#   2. Strict Repository File Hygiene (注意进行仓库文件的管理，不要东西乱放)
 
 SHELL := /usr/bin/env bash
-.PHONY: help doctor status build-userland pack flash heal-adb verify verify-full prune clean sync-check
+.PHONY: help doctor status build-userland pack flash heal-adb net-start net-bench verify verify-full prune clean sync-check
 
 help:
 	@./firefly.sh help
@@ -27,6 +27,12 @@ flash:
 
 heal-adb:
 	@./firefly.sh heal-adb
+
+net-start:
+	@./firefly.sh net --start
+
+net-bench:
+	@./firefly.sh net --bench
 
 verify:
 	@./firefly.sh verify --quick

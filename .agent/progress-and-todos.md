@@ -292,3 +292,16 @@
 - **20.89 GiB (`22,427,597,107 B`) 杂物与历史冗余无损回收**：清理根目录散落文件 3 项、各子目录 `*.bak*` 备份与 `__pycache__` 23 项、空日志与临时刷机残余 16 项、宿主机 `/tmp/` 散落 Firefly 调试文件 1,713 项与临时目录 29 个；在完整导出 79 个历史镜像与 73 个历史内核 Mach-O 的 `SHA256SUMS` 校验账本后，滚动保留最近 5 个 `sequoia-probe-214..218.img` 与冻结基线内核 `24H241-soft-pauth-apfs-v216.macho`（`Segment __TEXT == 1,622,016` 字节，原始 SHA-256 `e013c2e4009a5c44689cc6cbd2f4d0ea1a9b1ca65c2f4b2993344e30679bc573`）。
 - **统一模块化零残留工具链 (`./firefly.sh` + `Makefile` + `scripts/*`)**：提供 `doctor`（16 项工程卫生、双铁律、DTB 安全、工具链、冻结内核签名与在线设备体检）、`status`、`prune`、`build-userland`、`pack`、`flash`、`heal-adb`、`verify`（`--quick` / `--full` 18 项全 SoC 回归）及 `sync-git` 一体化入口。
 - **Linux 救援脚本 APFS 安全加固**：修正 `tools/rescue-linux.py` 与 `tools/rescue-to-linux.py` 统一使用 `/rk-kernel-no-userdata.dtb`（`:0x8c72ae`），彻底杜绝 Linux 救援模式误挂载擦除 macOS Sequoia APFS `userdata` 分区。
+
+<!-- PROBE_220_SYNC_20261209 -->
+## Probe 220 — 零内核改动全系统原生 IPv4/TCP/UDP/DNS 与 TLS 1.3 网络栈 (`firefly-netd` XNU `utun0` + 零 `sudo` 宿主机 SLIRP 网关 + 19/19 全芯片回归) (2026-12-09)
+
+### 双重常驻最高工程铁律持续执行记录
+- **尽量不要我进行手动重启操作**：全程依托 `./firefly.sh` 模块化工具链完成编译、打包与 **第 40 次连续全自动免按键在线刷写及冷启动**（`0` 次手动按物理 `RESET` 键或断电插拔）。
+- **注意进行仓库文件的管理，不要东西乱放**：新源码统一归口于 `UniXNU-firefly/package/Rk3588Net/` 与 `UniXNU-firefly/package/Rk3588UsbAdb/`，宿主机零特权网关归口于 `scripts/net-gateway.py` 与 `scripts/device-net.sh`（运行态 PID/日志收纳于 `~/.cache/firefly-rk3588/`），`build/sequoia-xnu/` 自动滚动保留最近 5 个镜像（`sequoia-probe-216..220.img`）并更新 `SHA256SUMS` 账本，全仓与宿主机 `/tmp` 维持零杂物残留。
+
+### Probe 220 实机验证关键指标
+- **冻结内核零改动基线**：继续严格复用 `24H241-soft-pauth-apfs-v216.macho`（`Segment __TEXT == 1,622,016` 字节，原始 SHA-256 `e013c2e4009a5c44689cc6cbd2f4d0ea1a9b1ca65c2f4b2993344e30679bc573`），打包镜像 `sequoia-probe-220.img`（`144 MiB`，`sha256=7a66e375f222fbab36f292fd515220dc83e58cef074f29779e0606736b83b26c`）。
+- **原生 XNU `utun0` + `SCDynamicStore` 全局 DNS + `firefly-adbd` `tcp:<port>` 高速转发**：`firefly-adbd`（`52,816 B`，`CDHash=cb1ab2674800099eb987fc52b6af64db7ea043f6`）新增 `tcp:<port>` 转发、`FD_CLOEXEC` 描述符隔离与 `configd` Mach `TASK_BOOTSTRAP_PORT` 挂载；`firefly-netd`（`36,336 B`，`CDHash=5a2b33fe94c25290fcb923018a075e5e879c8e39`）在动态链接初始化前自举挂载 `configd` 引导端口，自动创建 `utun0`（`10.241.0.2 -> 10.241.0.1`，`MTU 1500`）、写入系统默认路由并激活 `State:/Network/Global/{IPv4,DNS}`（`scutil --dns` 状态 `Reachable`，`sc_dns_ok=1`）。
+- **非特权 `UID 501` 六阶段原生网络与 TLS 1.3 HTTPS 全通（`firefly-net-bench`，`CDHash=42f85af454a1beed13b64fe1959fb21ac7f516a9`）**：网关 `10.241.0.1` 与公网 `1.1.1.1` ICMP `0%` 丢包、`mDNSResponder` `getaddrinfo(www.apple.com)` `20.31 ms` 解析、`4 MiB` 逐字节校验 BSD TCP 流吞吐达 **`59.50 Mbps`**（`bad_bytes=0`）、系统自带 `/usr/bin/curl` 访问 `https://www.apple.com` 返回 **`HTTP/2 200`**（`612.8 ms`）、原生 `arm64e` (`PAC00`) `Foundation` `NSURLSession` + `trustd` X.509 校验拉取 `https://www.apple.com` 返回 **`HTTP 200`**（`258,757 B`，`580.0 ms`）。
+- **19/19 全 SoC 硬件回归全通**：`ALL_19_OF_19_DONE FAILS=0`（累计隧道流量 `54.44 MB` / `45,640` 包，无线 USB `17,735` 次事务 `err=0`，SoC 温度 `49.9 °C`，`throttle_steps=0`）。

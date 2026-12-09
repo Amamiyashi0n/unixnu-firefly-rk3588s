@@ -28,6 +28,9 @@ case "$cmd" in
   heal|heal-adb)
     exec "$REPO_ROOT/scripts/device-heal-adb.sh" "$@"
     ;;
+  net|network)
+    exec "$REPO_ROOT/scripts/device-net.sh" "$@"
+    ;;
   verify|test)
     exec "$REPO_ROOT/scripts/device-verify.sh" "$@"
     ;;
@@ -42,15 +45,16 @@ case "$cmd" in
 Usage: ./firefly.sh <command> [options]
 
 Commands:
-  doctor                        Run 16-point repository hygiene, directive & toolchain audit
-  status                        Show live RK3588S macOS Sequoia hardware & artifact telemetry
-  build-userland [target|all]   Cross-compile userspace apps/suites cleanly via ephemeral .agent-tmp
-  pack [PROBE_ID]               Rebuild TrustCache + NGPUADD2 & pack 144 MiB sequoia-probe-<ID>.img
-  flash [IMAGE_PATH]            100% hands-free (0 manual resets) Tier-1 PSCI -> Safe Linux RAM flash
-  heal-adb                      Zero-reboot UART2 firefly-adbd soft-reconnect & USB self-heal
-  verify [--quick|--full]       Run live non-destructive sysctl check or full 18/18 SoC regression
-  prune [--keep N] [--dry-run]  Record SHA256SUMS, prune old images/backups & clean stray /tmp clutter
-  sync-git [--check|--push MSG] Audit 6-file .agent/ rules + zero-leak diff & sync clean git push clone
+  doctor                          Run 16-point repository hygiene, directive & toolchain audit
+  status                          Show live RK3588S macOS Sequoia hardware & artifact telemetry
+  build-userland [target|all]     Cross-compile userspace apps/daemons cleanly via .agent-tmp
+  pack [PROBE_ID]                 Rebuild TrustCache + NGPUADD2 & pack 144 MiB sequoia-probe-<ID>.img
+  flash [IMAGE_PATH]              100% hands-free (0 manual resets) Tier-1 PSCI -> Safe Linux RAM flash
+  heal-adb                        Zero-reboot UART2 firefly-adbd soft-reconnect & USB self-heal
+  net [--start|--stop|--bench]    Manage zero-sudo host SLIRP gateway & run UID 501 HTTPS/DNS bench
+  verify [--quick|--full]         Run live non-destructive sysctl check or full 19/19 SoC regression
+  prune [--keep N] [--dry-run]    Record SHA256SUMS, prune old images/backups & clean stray /tmp clutter
+  sync-git [--check|--push MSG]   Audit 6-file .agent/ rules + zero-leak diff & sync clean git push clone
 EOF
     ;;
   *)

@@ -21,3 +21,4 @@ Synopsys DWC3 USB 2.0 High-Speed (480 Mbps) peripheral driver and zero-dependenc
 
 - `firefly_usb_adb_is_alive()` checks `userspaceOpen && configured && !sessionDisconnected` together with the `usbPollThread` heartbeat.
 - `NativeEmmc` `wdtKicker()` feeds unconditionally during the initial `wdt-kick` grace window (default 1800 s) and then holds the watchdog indefinitely as long as ADB remains alive; 3 consecutive dead checks (15 s) release the watchdog so the board still auto-recovers on hangs.
+- **Probe 220 Upgrade**: Added native `tcp:<port>` (`adb forward`) high-speed loopback socket forwarding (`TCP_NODELAY` + `shutdown(SHUT_RDWR)`), strict `FD_CLOEXEC` + child descriptor hygiene, and automatic `configd` Mach `TASK_BOOTSTRAP_PORT` attachment for spawned `shell:` sessions.
