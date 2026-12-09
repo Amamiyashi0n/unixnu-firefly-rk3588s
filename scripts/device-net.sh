@@ -36,7 +36,11 @@ start_gw() {
     adb -s "$FIREFLY_ADB_SERIAL" forward "tcp:$NET_PORT" "tcp:$NET_PORT" >/dev/null
     nohup python3 "$REPO_ROOT/scripts/net-gateway.py" >"$LOG_FILE" 2>&1 </dev/null &
     echo $! >"$PID_FILE"
-    sleep 2.8
+    for _ in $(seq 1 12); do
+      grep -q "Connected to firefly-netd" "$LOG_FILE" 2>/dev/null && break
+      sleep 0.5
+    done
+    sleep 0.5
     if is_running; then
       echo "[net] Started zero-sudo host SLIRP gateway (PID $(cat "$PID_FILE"), port $NET_PORT)"
     else

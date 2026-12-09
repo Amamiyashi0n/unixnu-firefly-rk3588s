@@ -1,0 +1,8 @@
+# FireflyControlDeck (`FireflyControlDeck.app` / `firefly-control-deck`)
+
+Native `arm64e` (`PAC00`) macOS Sequoia 15.8.3 (`24H241`) Aqua Menu-Bar (`NSStatusItem`) & All-Silicon Mission-Control Command Deck for **Firefly ROC-RK3588S-PC V12**:
+
+- **Hardware `TRNGv1` (`/dev/hwrandom`, `0xfe378000`) & Non-Secure `OTPC` (`0xfecc0000`) Security Audit (`UID 501`)**: Harvests 64 KiB of physical 256-bit ring-oscillator entropy, runs a live 20,000-bit FIPS-140-2 statistical suite (Monobit, 4-bit Poker $X_3$, Runs, Long-Run), benchmarks hardware-seeded `CommonCrypto` `HMAC-SHA256` key derivation, and audits RK3588S `rev 0x08` OTP factory leakage, `HYM8563` RTC, 8-channel `SARADCv2`, 7-zone `TSADC`, and `IOPMrootDomain` Always-On state.
+- **12-Device Accelerator Fabric, 3-Core `RKNPU`, 5-Island `PVTM` & `XNU utun0` Readiness Matrix**: Verifies non-root `UID 501` access across all 12 `/dev/hwrandom` & `/dev/rk*` nodes, dispatches a live 3-core `RKNPU` (`mask=0x7`) INT8 verification pass (`mism=0`), samples 5-island `PVTM`, and verifies `VideoToolbox`, `CoreAudio` HAL, `RTL8821CU` Wi-Fi/BT, and `utun0` (`10.241.0.2`) readiness.
+- **Aqua `NSStatusBar` Menu-Bar Extra & `7/7` Native App Bundle Mach-O / `PAC00` / `CodeDirectory` Audit**: Publishes a live macOS Sequoia top menu-bar item (`NSStatusItem`) and inspects all 7 installed `/Applications/Firefly*.app` bundles on disk.
+- **`Mali-G610 MC4` (`CAMetalLayer` / PanVK 1.4.354) 4-Panel Mission-Control Shader**: Renders the 8nm RK3588S die-floorplan thermal/PVTM heatmap, live `/dev/hwrandom` `64x64` `R8Unorm` entropy matrix, 8-channel `SARADCv2` + `DVFS` rail scope, and 24-subsystem readiness matrix.

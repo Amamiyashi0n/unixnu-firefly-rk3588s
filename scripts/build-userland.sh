@@ -11,6 +11,22 @@ init_scratch
 build_one() {
   local name="$1"
   case "$name" in
+    FireflyControlDeck)
+      "$FIREFLY_LLVM_CLANG" --driver-mode=g++ \
+        -target arm64e-apple-macos15.0 -isysroot "$SDK_PATH" \
+        -Wl,-syslibroot,"$FIREFLY_SDK_STUBS" \
+        -Wl,-F,"$FIREFLY_SDK_STUBS/System/Library/Frameworks" \
+        -Wl,-L,"$FIREFLY_SDK_STUBS/usr/lib" \
+        -std=gnu++20 -fobjc-arc -fno-exceptions -fno-objc-exceptions -O2 -g0 \
+        -Wall -Wextra -Wno-deprecated-declarations \
+        -stdlib=libc++ -lc++abi -B"$FIREFLY_CLT_BIN" \
+        -Wl,-adhoc_codesign -Wl,-S -Wl,-x \
+        -framework AppKit -framework Foundation -framework CoreFoundation \
+        -framework Metal -framework QuartzCore -framework IOSurface \
+        -framework CoreGraphics -framework ImageIO -framework IOKit \
+        "$REPO_ROOT/UniXNU-firefly/package/FireflyControlDeck/FireflyControlDeck.mm" \
+        -o "$FIREFLY_SCRATCH/FireflyControlDeck"
+      ;;
     FireflyMediaForge)
       "$FIREFLY_LLVM_CLANG" --driver-mode=g++ \
         -target arm64e-apple-macos15.0 -isysroot "$SDK_PATH" \
@@ -145,14 +161,14 @@ build_one() {
         -o "$FIREFLY_SCRATCH/firefly-net-bench"
       ;;
     *)
-      echo "Unknown target: $name (supported: FireflyMediaForge, FireflyAudioStudio, FireflyVision, FireflyMonitor, FireflyWireless, firefly-wifi-scan, firefly-wireless-bench, firefly-adbd, firefly-netd, firefly-net-bench, all)" >&2
+      echo "Unknown target: $name (supported: FireflyControlDeck, FireflyMediaForge, FireflyAudioStudio, FireflyVision, FireflyMonitor, FireflyWireless, firefly-wifi-scan, firefly-wireless-bench, firefly-adbd, firefly-netd, firefly-net-bench, all)" >&2
       exit 2
       ;;
   esac
 }
 
 if [ "$TARGET" = "all" ]; then
-  TARGETS=(FireflyMediaForge FireflyAudioStudio FireflyVision FireflyMonitor FireflyWireless firefly-wifi-scan firefly-wireless-bench firefly-adbd firefly-netd firefly-net-bench)
+  TARGETS=(FireflyControlDeck FireflyMediaForge FireflyAudioStudio FireflyVision FireflyMonitor FireflyWireless firefly-wifi-scan firefly-wireless-bench firefly-adbd firefly-netd firefly-net-bench)
 else
   TARGETS=("$TARGET")
 fi
@@ -204,7 +220,11 @@ for t in targets:
     cd_map[t] = h
     dest = f"GPUBundles/NativeMaliMetal.bundle/Contents/MacOS/{t}"
     files = [(n, m & 0o777, b) for (n, m, b) in files if n != dest] + [(dest, 0o755, data)]
-    if t == "FireflyMediaForge":
+    if t == "FireflyControlDeck":
+        cplist_b = (root / "UniXNU-firefly/package/FireflyControlDeck/Info.plist").read_bytes()
+        cpdest = "GPUBundles/NativeMaliMetal.bundle/Contents/Resources/FireflyControlDeck-Info.plist"
+        files = [(n, m & 0o777, b) for (n, m, b) in files if n != cpdest] + [(cpdest, 0o644, cplist_b)]
+    elif t == "FireflyMediaForge":
         fplist_b = (root / "UniXNU-firefly/package/FireflyMediaForge/Info.plist").read_bytes()
         fpdest = "GPUBundles/NativeMaliMetal.bundle/Contents/Resources/FireflyMediaForge-Info.plist"
         files = [(n, m & 0o777, b) for (n, m, b) in files if n != fpdest] + [(fpdest, 0o644, fplist_b)]
@@ -241,6 +261,12 @@ if "desktop/setup.sh" in setup_map:
     net_end = "# --- END_FIREFLY_PROBE_220_NET_STACK ---"
     net_block = "\n".join([
         net_marker,
+        "/bin/mkdir -p /Applications/FireflyControlDeck.app/Contents/MacOS 2>/dev/null || true",
+        "/bin/cp -X -f /Library/GPUBundles/NativeMaliMetal.bundle/Contents/MacOS/FireflyControlDeck /Applications/FireflyControlDeck.app/Contents/MacOS/FireflyControlDeck 2>/dev/null || true",
+        "/bin/chmod 0755 /Applications/FireflyControlDeck.app/Contents/MacOS/FireflyControlDeck 2>/dev/null || true",
+        "/bin/cp -X -f /Library/GPUBundles/NativeMaliMetal.bundle/Contents/Resources/FireflyControlDeck-Info.plist /Applications/FireflyControlDeck.app/Contents/Info.plist 2>/dev/null || true",
+        "/bin/chmod 0644 /Applications/FireflyControlDeck.app/Contents/Info.plist 2>/dev/null || true",
+        "/bin/ln -sf /Applications/FireflyControlDeck.app/Contents/MacOS/FireflyControlDeck /usr/local/bin/firefly-control-deck",
         "/bin/mkdir -p /Applications/FireflyMediaForge.app/Contents/MacOS 2>/dev/null || true",
         "/bin/cp -X -f /Library/GPUBundles/NativeMaliMetal.bundle/Contents/MacOS/FireflyMediaForge /Applications/FireflyMediaForge.app/Contents/MacOS/FireflyMediaForge 2>/dev/null || true",
         "/bin/chmod 0755 /Applications/FireflyMediaForge.app/Contents/MacOS/FireflyMediaForge 2>/dev/null || true",
