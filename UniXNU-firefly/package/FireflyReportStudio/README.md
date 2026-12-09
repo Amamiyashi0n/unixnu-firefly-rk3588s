@@ -1,0 +1,7 @@
+# FireflyReportStudio (`FireflyReportStudio.app` / `firefly-report-studio`)
+
+Native `arm64e` (`PAC00`) macOS Sequoia 15.8.3 (`24H241`) Aqua Multi-Page Vector PDF Hardware Certification Publisher, `Mali-G610` 2D `512x512` GPGPU Convolution/Unsharp-Mask Compute Engine, 4-Core `VEPU121` Hardware Figure Embedder & `TRNGv1` `SHA-256` Cryptographic Attestation Studio for **Firefly ROC-RK3588S-PC V12**:
+
+- **All-Silicon Hardware Certification & `10/10` Native App Ecosystem Audit (`UID 501`)**: Sweeps `TRNGv1` (`/dev/hwrandom`), 3-Core `6-TOPS RKNPU` (`0x7`), Dual-Core `RGA3`, Dual `PL330` 16-Channel DMA + 5-Island `PVTM`, 4-Core `VEPU121` -> `VDPU720` hardware JPEG figure encode/decode, and verifies all 10 installed `/Applications/Firefly*.app` bundles (`arm64e PAC00` & SHA-256 `CodeDirectory`).
+- **`Mali-G610 MC4` (`MTLComputeCommandEncoder` / PanVK 1.4.354) 2D `512x512` GPGPU Image Filter Kernel**: Dispatches `waferUnsharp2d` across `262,144` pixels (`3x3` stencil + unsharp mask) verified against ARM64 CPU reference (`mism=0`).
+- **`CoreGraphics` 2-Page Vector PDF Certification Dossier (`CGPDFContext`), `CGPDFDocument` Live Page Rasterization (`CGContextDrawPDFPage`) & `SHA-256` Seal**: Authors a 2-page vector PDF embedding both the GPU-computed interferogram and hardware-encoded `VEPU121` JPEG figure, verifies readback via `CGPDFDocument`, renders live Page 1 & Page 2 previews in Aqua, and auto-cleans ephemeral files (`zero_clutter=1`).
