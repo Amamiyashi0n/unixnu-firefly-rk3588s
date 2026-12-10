@@ -1,0 +1,3 @@
+# FireflySpatialStudio.app (Probe 235)
+
+Native arm64e (PAC00) macOS Sequoia 15.8.3 Aqua 3D Volumetric CAD/CSG Voxelizer (`ModelIO.framework`), `SceneKit.framework` 3D SceneGraph Bridge, `GameplayKit.framework` Multi-Octave Perlin Terrain & Optimal A* Graph Pathfinding, `ColorSync.framework` Wide-Gamut Display-P3/sRGB ICC Verification, `Mali-G610` 256x256 128-Step 2D Acoustic Wave-Equation FDTD Compute Solver (`mism=0/65536`), 5-Engine Hardware Co-Processor Fabric (3C `RKNPU` + Dual `RGA3` + 16-Ch `PL330 DMA`/`HWSpinlock`/`PVTM` + `VEPU121->VDPU720` JPEGD + `TRNGv1`), 17/17 App Attestation & `CAMetalLayer` 4-Panel Live Spatial Physics Studio.

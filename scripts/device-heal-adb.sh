@@ -1,77 +1,80 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: BSD-2-Clause-Patent
-# Zero-reboot, zero-manual-reset ADB soft-reconnect (.agent/workflows.md: NEVER call adb reconnect offline).
+# Zero-reboot, zero-manual-reset 1.0s single-step USB SETCONFIGURATION(0) ADB soft-reconnect.
 set -euo pipefail
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib/common.sh"
 
-python3 - "$FIREFLY_ADB_SERIAL" "$FIREFLY_UART_DEV" "$FIREFLY_UART_BAUD" <<'PY'
-import fcntl, glob, os, serial, struct, subprocess, sys, time
+python3 - "$FIREFLY_ADB_SERIAL" <<'PY'
+import fcntl, glob, os, struct, subprocess, sys, time
 
-adb_ser, uart_dev, baud = sys.argv[1], sys.argv[2], int(sys.argv[3])
+adb_ser = sys.argv[1]
 
 def check_adb():
     try:
-        r = subprocess.run(["adb", "-s", adb_ser, "shell", "echo ADB_OK"], capture_output=True, text=True, timeout=4)
+        r = subprocess.run(["adb", "-s", adb_ser, "shell", "echo ADB_OK"], capture_output=True, text=True, timeout=3)
         return r.returncode == 0 and "ADB_OK" in r.stdout
     except subprocess.TimeoutExpired:
         return False
 
-def usb_reconfig():
-    subprocess.run(["adb", "kill-server"], check=False, timeout=5)
-    time.sleep(0.8)
+def find_rk_usb():
     for d in glob.glob("/sys/bus/usb/devices/*"):
-        vp, pp = os.path.join(d, "idVendor"), os.path.join(d, "idProduct")
-        if os.path.isfile(vp) and os.path.isfile(pp):
-            if open(vp).read().strip() == "2207" and open(pp).read().strip() == "0006":
-                bus = int(open(os.path.join(d, "busnum")).read().strip())
-                dev = int(open(os.path.join(d, "devnum")).read().strip())
-                fd = os.open(f"/dev/bus/usb/{bus:03d}/{dev:03d}", os.O_RDWR)
-                try:
-                    fcntl.ioctl(fd, 0x80045505, struct.pack("i", 0))
-                except OSError:
-                    pass
-                os.close(fd)
-                time.sleep(2.5)
-                dev2 = int(open(os.path.join(d, "devnum")).read().strip())
-                fd = os.open(f"/dev/bus/usb/{bus:03d}/{dev2:03d}", os.O_RDWR)
-                try:
-                    fcntl.ioctl(fd, 0x80045505, struct.pack("i", 1))
-                except OSError:
-                    pass
-                os.close(fd)
-                break
-    time.sleep(3.5)
-    subprocess.run(["adb", "start-server"], check=True, timeout=5)
-
-def uart_kick_adbd():
-    ser = serial.Serial(uart_dev, baud, timeout=0.15)
-    ser.reset_input_buffer()
-    for ch in b"\x03\n/usr/bin/killall -9 firefly-adbd 2>/dev/null || true\n":
-        ser.write(bytes([ch]))
-        ser.flush()
-        time.sleep(0.006)
-    time.sleep(10.5)
-    ser.read(16384)
-    ser.close()
+        try:
+            vp, pp = os.path.join(d, "idVendor"), os.path.join(d, "idProduct")
+            if os.path.isfile(vp) and os.path.isfile(pp):
+                if open(vp).read().strip() == "2207" and open(pp).read().strip() == "0006":
+                    bus = int(open(os.path.join(d, "busnum")).read().strip())
+                    dev = int(open(os.path.join(d, "devnum")).read().strip())
+                    cfg = open(os.path.join(d, "bConfigurationValue")).read().strip()
+                    return bus, dev, cfg
+        except OSError:
+            continue
+    return None
 
 if check_adb():
     print(f"[heal-adb] {adb_ser} already healthy and online.")
     raise SystemExit(0)
 
-print("[heal-adb] Stage 1: Non-destructive USB SETCONFIGURATION(0)->(1) + adb start-server...", flush=True)
-usb_reconfig()
-for _ in range(2):
-    if check_adb():
-        print(f"[heal-adb] {adb_ser} restored non-destructively via USB SETCONFIGURATION(0)->(1) (0 reboots).")
-        raise SystemExit(0)
-    time.sleep(1.0)
+# Stage 0: Clean host adb server re-handshake (zero USB disturbance)
+subprocess.run(["adb", "kill-server"], check=False, timeout=5)
+time.sleep(0.5)
+subprocess.run(["adb", "start-server"], check=False, timeout=5)
+time.sleep(1.5)
+if check_adb():
+    print(f"[heal-adb] {adb_ser} restored via clean host adb re-handshake (0 USB resets, 0 reboots).")
+    raise SystemExit(0)
 
-print("[heal-adb] Stage 2: UART firefly-adbd restart BEFORE USB SETCONFIGURATION(0)->(1)...", flush=True)
-uart_kick_adbd()
-usb_reconfig()
-for _ in range(14):
+# Stage 1: Unbind composite interface + single-step SETCONFIGURATION(0) -> wait for DWC3 soft re-enumeration (do NOT write 1 back-to-back)
+print("[heal-adb] Stage 1: Single-step USB SETCONFIGURATION(0) soft re-enumeration...", flush=True)
+subprocess.run(["adb", "kill-server"], check=False, timeout=5)
+time.sleep(0.5)
+loc = find_rk_usb()
+if loc is not None:
+    bus, dev0, _ = loc
+    try:
+        fd = os.open(f"/dev/bus/usb/{bus:03d}/{dev0:03d}", os.O_RDWR)
+        for ifno in range(4):
+            try:
+                fcntl.ioctl(fd, 0xc0105512, struct.pack("iiP", ifno, 0x5516, 0))
+            except OSError:
+                pass
+        try:
+            fcntl.ioctl(fd, 0x80045505, struct.pack("i", 0))
+        except OSError:
+            pass
+        os.close(fd)
+    except OSError:
+        pass
+    t0 = time.time()
+    while time.time() - t0 < 10.0:
+        cur = find_rk_usb()
+        if cur is not None and cur[1] != dev0 and cur[2] == "1":
+            break
+        time.sleep(0.2)
+time.sleep(1.5)
+subprocess.run(["adb", "start-server"], check=True, timeout=5)
+for _ in range(8):
     if check_adb():
-        print(f"[heal-adb] {adb_ser} restored via UART kick + USB SETCONFIGURATION(0)->(1) (0 reboots).")
+        print(f"[heal-adb] {adb_ser} restored non-destructively via single-step SETCONFIGURATION(0) (0 reboots).")
         raise SystemExit(0)
     time.sleep(1.0)
 
