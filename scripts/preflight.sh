@@ -158,7 +158,7 @@ def cdhash(b):
         if cm == 0xfade0c02 and b[p + 37] == 2:
             return hashlib.sha256(b[p:p+cl]).hexdigest()[:40]
     return None
-for k in ("FireflyPlayer", "FireflyRenderStudio", "FireflySignalLab", "firefly-4k-codec-bench", "firefly-hdr10-vt-bench", "firefly-avfoundation-bench", "firefly-venc-bench", "firefly-vdec-bench", "firefly-av1d-bench", "FireflyNeuralForge", "FireflyVaultHub", "FireflyReportStudio", "FireflyBenchLab", "FireflyEdgeServer", "FireflyControlDeck", "FireflyMediaForge", "FireflyAudioStudio", "FireflyVision", "FireflyMonitor", "FireflyWireless", "firefly-wireless-bench", "firefly-wifi-scan", "firefly-adbd", "firefly-netd", "firefly-net-bench"):
+for k in ("FireflyPlayer", "FireflyScriptStudio", "FireflyRenderStudio", "FireflySignalLab", "firefly-4k-codec-bench", "firefly-hdr10-vt-bench", "firefly-avfoundation-bench", "firefly-venc-bench", "firefly-vdec-bench", "firefly-av1d-bench", "FireflyNeuralForge", "FireflyVaultHub", "FireflyReportStudio", "FireflyBenchLab", "FireflyEdgeServer", "FireflyControlDeck", "FireflyMediaForge", "FireflyAudioStudio", "FireflyVision", "FireflyMonitor", "FireflyWireless", "firefly-wireless-bench", "firefly-wifi-scan", "firefly-adbd", "firefly-netd", "firefly-net-bench"):
     assert cdhash(files[f"GPUBundles/NativeMaliMetal.bundle/Contents/MacOS/{k}"]) == cd_map[k], k
 PY
 then
