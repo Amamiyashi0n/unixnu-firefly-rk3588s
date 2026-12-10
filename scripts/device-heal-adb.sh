@@ -11,7 +11,7 @@ adb_ser, uart_dev, baud = sys.argv[1], sys.argv[2], int(sys.argv[3])
 
 def check_adb():
     try:
-        r = subprocess.run(["adb", "-s", adb_ser, "shell", "echo ADB_OK"], capture_output=True, text=True, timeout=12)
+        r = subprocess.run(["adb", "-s", adb_ser, "shell", "echo ADB_OK"], capture_output=True, text=True, timeout=4)
         return r.returncode == 0 and "ADB_OK" in r.stdout
     except subprocess.TimeoutExpired:
         return False
@@ -50,7 +50,7 @@ def uart_kick_adbd():
         ser.write(bytes([ch]))
         ser.flush()
         time.sleep(0.006)
-    time.sleep(3.5)
+    time.sleep(10.5)
     ser.read(16384)
     ser.close()
 
@@ -60,7 +60,7 @@ if check_adb():
 
 print("[heal-adb] Stage 1: Non-destructive USB SETCONFIGURATION(0)->(1) + adb start-server...", flush=True)
 usb_reconfig()
-for _ in range(6):
+for _ in range(2):
     if check_adb():
         print(f"[heal-adb] {adb_ser} restored non-destructively via USB SETCONFIGURATION(0)->(1) (0 reboots).")
         raise SystemExit(0)
@@ -69,7 +69,7 @@ for _ in range(6):
 print("[heal-adb] Stage 2: UART firefly-adbd restart BEFORE USB SETCONFIGURATION(0)->(1)...", flush=True)
 uart_kick_adbd()
 usb_reconfig()
-for _ in range(10):
+for _ in range(7):
     if check_adb():
         print(f"[heal-adb] {adb_ser} restored via UART kick + USB SETCONFIGURATION(0)->(1) (0 reboots).")
         raise SystemExit(0)
