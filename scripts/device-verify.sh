@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: BSD-2-Clause-Patent
-# Live hardware verification (--quick non-destructive sysctl audit, or --full / --full-start / --full-poll 30/30 SoC regression).
+# Live hardware verification (--quick non-destructive sysctl audit, or --full / --full-start / --full-poll 31/31 SoC regression).
 set -euo pipefail
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib/common.sh"
 
@@ -22,8 +22,8 @@ if [ "$MODE" = "--quick" ]; then
 fi
 
 if [ "$MODE" = "--full-poll" ]; then
-  timeout 8 adb -s "$FIREFLY_ADB_SERIAL" shell "grep -a -E '^--- START|EXIT=|ALL_30_OF_30' /tmp/30of30.log 2>/dev/null || true" || true
-  RC="$(timeout 6 adb -s "$FIREFLY_ADB_SERIAL" shell 'test -f /tmp/30of30.rc && cat /tmp/30of30.rc' 2>/dev/null | tr -d '\r\n' || true)"
+  timeout 8 adb -s "$FIREFLY_ADB_SERIAL" shell "grep -a -E '^--- START|EXIT=|ALL_31_OF_31' /tmp/31of31.log 2>/dev/null || true" || true
+  RC="$(timeout 6 adb -s "$FIREFLY_ADB_SERIAL" shell 'test -f /tmp/31of31.rc && cat /tmp/31of31.rc' 2>/dev/null | tr -d '\r\n' || true)"
   if [ -z "$RC" ]; then
     echo "[verify] STILL_RUNNING (re-run './firefly.sh verify --full-poll')"
     exit 10
@@ -39,7 +39,7 @@ fi
 
 "$REPO_ROOT/scripts/device-net.sh" --start >/dev/null
 init_scratch
-cat > "$FIREFLY_SCRATCH/run_30of30.sh" <<'EOF'
+cat > "$FIREFLY_SCRATCH/run_31of31.sh" <<'EOF'
 #!/bin/sh
 export PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
 FAILS=0
@@ -74,6 +74,7 @@ run_one REPORT_STUDIO_APP /usr/local/bin/firefly-report-studio --benchmark
 run_one VAULT_HUB_APP /usr/local/bin/firefly-vault-hub --benchmark
 run_one NEURAL_FORGE_APP /usr/local/bin/firefly-neural-forge --benchmark
 run_one SIGNAL_LAB_APP /usr/local/bin/firefly-signal-lab --benchmark
+run_one RENDER_STUDIO_APP /usr/local/bin/firefly-render-studio --benchmark
 run_one AVF /usr/local/bin/firefly-avfoundation-bench
 run_one HDR10VT /usr/local/bin/firefly-hdr10-vt-bench
 run_one UHD4K /usr/local/bin/firefly-4k-codec-bench
@@ -89,25 +90,25 @@ run_one RGA /usr/local/bin/firefly-rga-bench
 run_one NPU /usr/local/bin/firefly-npu-bench
 run_one MALI /usr/local/bin/mali-vk-bench
 /usr/sbin/sysctl debug.firefly_wireless debug.firefly_sensors debug.firefly_dvfs debug.firefly_trng debug.firefly_usb
-[ "$FAILS" -eq 0 ] && echo "ALL_30_OF_30_DONE FAILS=0"
+[ "$FAILS" -eq 0 ] && echo "ALL_31_OF_31_DONE FAILS=0"
 exit "$FAILS"
 EOF
 
-adb -s "$FIREFLY_ADB_SERIAL" push "$FIREFLY_SCRATCH/run_30of30.sh" /tmp/run_30of30.sh >/dev/null
-adb -s "$FIREFLY_ADB_SERIAL" shell 'pkill -9 -f /tmp/run_30of30.sh 2>/dev/null || true; chmod 0755 /tmp/run_30of30.sh; rm -f /tmp/30of30.log /tmp/30of30.rc; (/tmp/run_30of30.sh >/tmp/30of30.log 2>&1; echo $? >/tmp/30of30.rc) </dev/null >/dev/null 2>&1 &'
+adb -s "$FIREFLY_ADB_SERIAL" push "$FIREFLY_SCRATCH/run_31of31.sh" /tmp/run_31of31.sh >/dev/null
+adb -s "$FIREFLY_ADB_SERIAL" shell 'pkill -9 -f /tmp/run_31of31.sh 2>/dev/null || true; chmod 0755 /tmp/run_31of31.sh; rm -f /tmp/31of31.log /tmp/31of31.rc; (/tmp/run_31of31.sh >/tmp/31of31.log 2>&1; echo $? >/tmp/31of31.rc) </dev/null >/dev/null 2>&1 &'
 if [ "$MODE" = "--full-start" ]; then
-  echo "[verify] Launched detached 30/30 Full-SoC regression on $FIREFLY_ADB_SERIAL (poll via './firefly.sh verify --full-poll')"
+  echo "[verify] Launched detached 31/31 Full-SoC regression on $FIREFLY_ADB_SERIAL (poll via './firefly.sh verify --full-poll')"
   exit 0
 fi
 
 for _ in $(seq 1 60); do
   sleep 4
-  if [ "$(timeout 4 adb -s "$FIREFLY_ADB_SERIAL" shell 'test -f /tmp/30of30.rc && echo DONE' 2>/dev/null | tr -d '\r\n' || true)" = "DONE" ]; then
+  if [ "$(timeout 4 adb -s "$FIREFLY_ADB_SERIAL" shell 'test -f /tmp/31of31.rc && echo DONE' 2>/dev/null | tr -d '\r\n' || true)" = "DONE" ]; then
     break
   fi
 done
 "$REPO_ROOT/scripts/device-heal-adb.sh" >/dev/null
-RC="$(adb -s "$FIREFLY_ADB_SERIAL" shell 'cat /tmp/30of30.rc' | tr -d '\r\n')"
-adb -s "$FIREFLY_ADB_SERIAL" shell "grep -a -E '^--- START|EXIT=|ALL_30_OF_30' /tmp/30of30.log"
-adb -s "$FIREFLY_ADB_SERIAL" shell 'rm -f /tmp/run_30of30.sh /tmp/30of30.log /tmp/30of30.rc /tmp/firefly_wireless_gui.* /tmp/firefly-wireless-aqua-desktop-hdmi0.png /tmp/firefly_monitor_gui.* /tmp/firefly-monitor-aqua-desktop-hdmi0.png /tmp/firefly_vision_gui.* /tmp/firefly-vision-aqua-desktop-hdmi0.png /tmp/firefly-player-aqua-desktop-hdmi0.png /tmp/firefly_player_gui.* /tmp/firefly_audio_studio_gui.* /tmp/firefly-audio-studio-aqua-desktop-hdmi0.png /tmp/firefly_media_forge_gui.* /tmp/firefly-media-forge-aqua-desktop-hdmi0.png /tmp/firefly_control_deck_gui.* /tmp/firefly-control-deck-aqua-desktop-hdmi0.png'
+RC="$(adb -s "$FIREFLY_ADB_SERIAL" shell 'cat /tmp/31of31.rc' | tr -d '\r\n')"
+adb -s "$FIREFLY_ADB_SERIAL" shell "grep -a -E '^--- START|EXIT=|ALL_31_OF_31' /tmp/31of31.log"
+adb -s "$FIREFLY_ADB_SERIAL" shell 'rm -f /tmp/run_31of31.sh /tmp/31of31.log /tmp/31of31.rc /tmp/firefly_wireless_gui.* /tmp/firefly-wireless-aqua-desktop-hdmi0.png /tmp/firefly_monitor_gui.* /tmp/firefly-monitor-aqua-desktop-hdmi0.png /tmp/firefly_vision_gui.* /tmp/firefly-vision-aqua-desktop-hdmi0.png /tmp/firefly-player-aqua-desktop-hdmi0.png /tmp/firefly_player_gui.* /tmp/firefly_audio_studio_gui.* /tmp/firefly-audio-studio-aqua-desktop-hdmi0.png /tmp/firefly_media_forge_gui.* /tmp/firefly-media-forge-aqua-desktop-hdmi0.png /tmp/firefly_control_deck_gui.* /tmp/firefly-control-deck-aqua-desktop-hdmi0.png /tmp/firefly_signal_lab_gui.* /tmp/firefly-signal-lab-aqua-desktop-hdmi0.png /tmp/firefly_render_studio_gui.* /tmp/firefly-render-studio-aqua-desktop-hdmi0.png'
 [ "$RC" = "0" ]

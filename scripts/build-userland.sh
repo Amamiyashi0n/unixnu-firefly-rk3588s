@@ -11,6 +11,22 @@ init_scratch
 build_one() {
   local name="$1"
   case "$name" in
+    FireflyRenderStudio)
+      "$FIREFLY_LLVM_CLANG" --driver-mode=g++ \
+        -target arm64e-apple-macos15.0 -isysroot "$SDK_PATH" \
+        -Wl,-syslibroot,"$FIREFLY_SDK_STUBS" \
+        -Wl,-F,"$FIREFLY_SDK_STUBS/System/Library/Frameworks" \
+        -Wl,-L,"$FIREFLY_SDK_STUBS/usr/lib" \
+        -std=gnu++20 -fobjc-arc -fno-exceptions -fno-objc-exceptions -Os -g0 \
+        -Wall -Wextra -Wno-deprecated-declarations \
+        -stdlib=libc++ -lc++abi -B"$FIREFLY_CLT_BIN" \
+        -Wl,-dead_strip -Wl,-adhoc_codesign -Wl,-S -Wl,-x \
+        -framework AppKit -framework Foundation -framework CoreFoundation \
+        -framework Metal -framework QuartzCore -framework IOSurface \
+        -framework CoreGraphics -framework ImageIO -framework IOKit \
+        "$REPO_ROOT/UniXNU-firefly/package/FireflyRenderStudio/FireflyRenderStudio.mm" \
+        -o "$FIREFLY_SCRATCH/FireflyRenderStudio"
+      ;;
     FireflySignalLab)
       "$FIREFLY_LLVM_CLANG" --driver-mode=g++ \
         -target arm64e-apple-macos15.0 -isysroot "$SDK_PATH" \
@@ -257,14 +273,14 @@ build_one() {
         -o "$FIREFLY_SCRATCH/firefly-net-bench"
       ;;
     *)
-      echo "Unknown target: $name (supported: FireflySignalLab, FireflyNeuralForge, FireflyVaultHub, FireflyReportStudio, FireflyBenchLab, FireflyEdgeServer, FireflyControlDeck, FireflyMediaForge, FireflyAudioStudio, FireflyVision, FireflyMonitor, FireflyWireless, firefly-wifi-scan, firefly-wireless-bench, firefly-adbd, firefly-netd, firefly-net-bench, all)" >&2
+      echo "Unknown target: $name (supported: FireflyRenderStudio, FireflySignalLab, FireflyNeuralForge, FireflyVaultHub, FireflyReportStudio, FireflyBenchLab, FireflyEdgeServer, FireflyControlDeck, FireflyMediaForge, FireflyAudioStudio, FireflyVision, FireflyMonitor, FireflyWireless, firefly-wifi-scan, firefly-wireless-bench, firefly-adbd, firefly-netd, firefly-net-bench, all)" >&2
       exit 2
       ;;
   esac
 }
 
 if [ "$TARGET" = "all" ]; then
-  TARGETS=(FireflySignalLab FireflyNeuralForge FireflyVaultHub FireflyReportStudio FireflyBenchLab FireflyEdgeServer FireflyControlDeck FireflyMediaForge FireflyAudioStudio FireflyVision FireflyMonitor FireflyWireless firefly-wifi-scan firefly-wireless-bench firefly-adbd firefly-netd firefly-net-bench)
+  TARGETS=(FireflyRenderStudio FireflySignalLab FireflyNeuralForge FireflyVaultHub FireflyReportStudio FireflyBenchLab FireflyEdgeServer FireflyControlDeck FireflyMediaForge FireflyAudioStudio FireflyVision FireflyMonitor FireflyWireless firefly-wifi-scan firefly-wireless-bench firefly-adbd firefly-netd firefly-net-bench)
 else
   TARGETS=("$TARGET")
 fi
@@ -316,7 +332,11 @@ for t in targets:
     cd_map[t] = h
     dest = f"GPUBundles/NativeMaliMetal.bundle/Contents/MacOS/{t}"
     files = [(n, m & 0o777, b) for (n, m, b) in files if n != dest] + [(dest, 0o755, data)]
-    if t == "FireflySignalLab":
+    if t == "FireflyRenderStudio":
+        rsplist_b = (root / "UniXNU-firefly/package/FireflyRenderStudio/Info.plist").read_bytes()
+        rspdest = "GPUBundles/NativeMaliMetal.bundle/Contents/Resources/FireflyRenderStudio-Info.plist"
+        files = [(n, m & 0o777, b) for (n, m, b) in files if n != rspdest] + [(rspdest, 0o644, rsplist_b)]
+    elif t == "FireflySignalLab":
         slplist_b = (root / "UniXNU-firefly/package/FireflySignalLab/Info.plist").read_bytes()
         slpdest = "GPUBundles/NativeMaliMetal.bundle/Contents/Resources/FireflySignalLab-Info.plist"
         files = [(n, m & 0o777, b) for (n, m, b) in files if n != slpdest] + [(slpdest, 0o644, slplist_b)]
@@ -381,6 +401,12 @@ if "desktop/setup.sh" in setup_map:
     net_end = "# --- END_FIREFLY_PROBE_220_NET_STACK ---"
     net_block = "\n".join([
         net_marker,
+        "/bin/mkdir -p /Applications/FireflyRenderStudio.app/Contents/MacOS 2>/dev/null || true",
+        "/bin/cp -X -f /Library/GPUBundles/NativeMaliMetal.bundle/Contents/MacOS/FireflyRenderStudio /Applications/FireflyRenderStudio.app/Contents/MacOS/FireflyRenderStudio 2>/dev/null || true",
+        "/bin/chmod 0755 /Applications/FireflyRenderStudio.app/Contents/MacOS/FireflyRenderStudio 2>/dev/null || true",
+        "/bin/cp -X -f /Library/GPUBundles/NativeMaliMetal.bundle/Contents/Resources/FireflyRenderStudio-Info.plist /Applications/FireflyRenderStudio.app/Contents/Info.plist 2>/dev/null || true",
+        "/bin/chmod 0644 /Applications/FireflyRenderStudio.app/Contents/Info.plist 2>/dev/null || true",
+        "/bin/ln -sf /Applications/FireflyRenderStudio.app/Contents/MacOS/FireflyRenderStudio /usr/local/bin/firefly-render-studio",
         "/bin/mkdir -p /Applications/FireflySignalLab.app/Contents/MacOS 2>/dev/null || true",
         "/bin/cp -X -f /Library/GPUBundles/NativeMaliMetal.bundle/Contents/MacOS/FireflySignalLab /Applications/FireflySignalLab.app/Contents/MacOS/FireflySignalLab 2>/dev/null || true",
         "/bin/chmod 0755 /Applications/FireflySignalLab.app/Contents/MacOS/FireflySignalLab 2>/dev/null || true",
@@ -464,6 +490,60 @@ if "desktop/setup.sh" in setup_map:
     else:
         s_txt = s_txt.replace("echo DESKTOP_ADMIN_OK", net_block + "\necho DESKTOP_ADMIN_OK")
     files = [(n, m & 0o777, b) for (n, m, b) in files if n != "desktop/setup.sh"] + [("desktop/setup.sh", s_mode, s_txt.encode("utf-8"))]
+
+
+import subprocess as _sp
+_clt = Path("/opt/unixnu-linux/CommandLineTools/usr/bin")
+def _parse_cs_meta(b: bytes):
+    cpusub, ft, nc = struct.unpack_from("<III", b, 8)
+    off = 32; cs_off = 0; cs_sz = 0; t_off = 0; t_sz = 0
+    for _ in range(nc):
+        cmd, sz = struct.unpack_from("<II", b, off)
+        if cmd == 0x19 and b[off+8:off+24].split(bytes([0]), 1)[0] == b"__TEXT":
+            t_off, t_sz = struct.unpack_from("<QQ", b, off + 40)
+        elif cmd == 0x1d:
+            cs_off, cs_sz = struct.unpack_from("<II", b, off + 8)
+        off += sz
+    return cpusub, ft, t_off, t_sz, cs_off, cs_sz
+
+def _build_ld64_adhoc_cs(code_b: bytes, ident: str, exec_base: int, exec_lim: int, exec_flags: int, alloc_sz: int) -> bytes:
+    clim = len(code_b)
+    nslots = (clim + 4095) // 4096
+    idb = ident.encode("utf-8") + bytes([0])
+    idoff = 88
+    hoff = idoff + len(idb)
+    cdlen = hoff + nslots * 32
+    sblen = 20 + cdlen
+    assert sblen <= alloc_sz
+    hashes = b"".join(hashlib.sha256(code_b[i*4096:min((i+1)*4096, clim)]).digest() for i in range(nslots))
+    sb = struct.pack(">IIIII", 0xfade0cc0, sblen, 1, 0, 20)
+    cd = struct.pack(">IIIIIIIIIBBBBIIIIQQQQ", 0xfade0c02, cdlen, 0x20400, 0x20002, hoff, idoff, 0, nslots, clim, 32, 2, 0, 12, 0, 0, 0, 0, 0, exec_base, exec_lim, exec_flags)
+    raw = sb + cd + idb + hashes
+    return raw + bytes(alloc_sz - len(raw))
+
+_fmap = {n: (m, b) for (n, m, b) in files}
+for _bk in ("FireflyPlayer", "firefly-4k-codec-bench", "firefly-hdr10-vt-bench", "firefly-avfoundation-bench", "firefly-venc-bench", "firefly-vdec-bench", "firefly-av1d-bench"):
+    _dest = f"GPUBundles/NativeMaliMetal.bundle/Contents/MacOS/{_bk}"
+    if _dest not in _fmap:
+        continue
+    _m, _orig = _fmap[_dest]
+    _csub, _, _, _, _, _ = _parse_cs_meta(_orig)
+    _arch = "arm64e" if (_csub & 0xff) == 2 else "arm64"
+    _pin = scratch / f"{_bk}.orig"; _pst = scratch / f"{_bk}.st"; _pal = scratch / f"{_bk}.al"
+    _pin.write_bytes(_orig)
+    _sp.check_call([str(_clt / "strip"), "-S", "-x", "-o", str(_pst), str(_pin)], stderr=_sp.DEVNULL)
+    _st_len = _pst.stat().st_size
+    _est = (_st_len + 4095) // 4096 + 2
+    _asz = ((20 + 88 + len(_bk) + 1 + _est * 32) + 15) & ~15
+    _sp.check_call([str(_clt / "codesign_allocate"), "-i", str(_pst), "-a", _arch, str(_asz), "-o", str(_pal)], stderr=_sp.DEVNULL)
+    _alb = _pal.read_bytes()
+    _, _ft2, _to2, _ts2, _cso2, _css2 = _parse_cs_meta(_alb)
+    _signed = _alb[:_cso2] + _build_ld64_adhoc_cs(_alb[:_cso2], _bk, _to2, _ts2, 1 if _ft2 == 2 else 0, _css2)
+    if len(_signed) + 4096 < len(_orig):
+        _nh = calc_cdhash(_signed)
+        cd_map[_bk] = _nh
+        files = [(n, m & 0o777, b) for (n, m, b) in files if n != _dest] + [(_dest, 0o755, _signed)]
+        print(f"[build-userland] Stripped LC_SYMTAB & re-signed {_bk}: {len(_orig)} -> {len(_signed)} B (saved {len(_orig)-len(_signed)} B, cdhash={_nh[:12]}...)")
 
 cd_path.write_text(json.dumps(cd_map, indent=2) + "\n")
 aad.write(str(addon_path), files)
