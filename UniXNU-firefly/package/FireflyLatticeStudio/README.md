@@ -1,0 +1,3 @@
+# FireflyLatticeStudio.app (Probe 237)
+
+Native arm64e (PAC00) macOS Sequoia 15.8.3 Aqua In-Memory Relational Object-Graph Persistence (`CoreData.framework` `NSInMemoryStoreType`), Offline 2-Band Parametric Biquad Audio DSP (`AVFAudio.framework` `AVAudioEngine` + `AVAudioUnitEQ`), SVD Latent Semantic Silicon Domain Classifier (`LatentSemanticMapping.framework`), Ephemeral NIST P-256 `ECDSA-SHA256` Hardware Attestation (`Security.framework`), `Mali-G610` `256x256` 64-Step 2D `D2Q9` Lattice-Boltzmann (`LBM`) Navier-Stokes Karman Vortex Street Fluid Compute Engine (`mism=0/65536`), 5-Engine Hardware Co-Processors, 19/19 App Attestation & `CAMetalLayer` 4-Panel Live Lattice Studio.
