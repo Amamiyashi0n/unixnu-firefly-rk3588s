@@ -1,0 +1,3 @@
+# FireflyDynamicsStudio.app (Probe 236)
+
+Native arm64e (PAC00) macOS Sequoia 15.8.3 Aqua 2D Rigid-Body Force-Field Physics & Spatial Raycast Engine (`SpriteKit.framework`), Sub-Pixel 2D FFT Translational & 3x3 Homographic Image Registration Computer Vision (`Vision.framework`), In-Memory 48 kHz Stereo PCM Audio Codec (`AudioToolbox.framework`), System Type Ontology (`UniformTypeIdentifiers.framework`), `Mali-G610` 512-Body 64-Step Symplectic 3D Gravitational N-Body Galaxy Compute Engine (`mism=0/512`), 5-Engine Hardware Co-Processors, 18/18 App Attestation & `CAMetalLayer` 4-Panel Live Dynamics Studio.

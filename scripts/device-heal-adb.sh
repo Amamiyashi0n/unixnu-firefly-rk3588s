@@ -11,7 +11,7 @@ adb_ser = sys.argv[1]
 
 def check_adb():
     try:
-        r = subprocess.run(["adb", "-s", adb_ser, "shell", "echo ADB_OK"], capture_output=True, text=True, timeout=3)
+        r = subprocess.run(["adb", "-s", adb_ser, "shell", "echo ADB_OK"], capture_output=True, text=True, timeout=10)
         return r.returncode == 0 and "ADB_OK" in r.stdout
     except subprocess.TimeoutExpired:
         return False
@@ -65,7 +65,7 @@ if loc is not None:
     except OSError:
         pass
     t0 = time.time()
-    while time.time() - t0 < 10.0:
+    while time.time() - t0 < 22.0:
         cur = find_rk_usb()
         if cur is not None and cur[1] != dev0 and cur[2] == "1":
             break
