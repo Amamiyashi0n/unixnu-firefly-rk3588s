@@ -69,7 +69,7 @@ for _ in range(2):
 print("[heal-adb] Stage 2: UART firefly-adbd restart BEFORE USB SETCONFIGURATION(0)->(1)...", flush=True)
 uart_kick_adbd()
 usb_reconfig()
-for _ in range(7):
+for _ in range(14):
     if check_adb():
         print(f"[heal-adb] {adb_ser} restored via UART kick + USB SETCONFIGURATION(0)->(1) (0 reboots).")
         raise SystemExit(0)
