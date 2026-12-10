@@ -11,6 +11,22 @@ init_scratch
 build_one() {
   local name="$1"
   case "$name" in
+    FireflyVaultHub)
+      "$FIREFLY_LLVM_CLANG" --driver-mode=g++ \
+        -target arm64e-apple-macos15.0 -isysroot "$SDK_PATH" \
+        -Wl,-syslibroot,"$FIREFLY_SDK_STUBS" \
+        -Wl,-F,"$FIREFLY_SDK_STUBS/System/Library/Frameworks" \
+        -Wl,-L,"$FIREFLY_SDK_STUBS/usr/lib" \
+        -std=gnu++20 -fobjc-arc -fno-exceptions -fno-objc-exceptions -O2 -g0 \
+        -Wall -Wextra -Wno-deprecated-declarations \
+        -stdlib=libc++ -lc++abi -B"$FIREFLY_CLT_BIN" \
+        -Wl,-adhoc_codesign -Wl,-S -Wl,-x \
+        -framework AppKit -framework Foundation -framework CoreFoundation \
+        -framework Metal -framework QuartzCore -framework IOSurface \
+        -framework CoreGraphics -framework ImageIO -framework IOKit \
+        "$REPO_ROOT/UniXNU-firefly/package/FireflyVaultHub/FireflyVaultHub.mm" \
+        -o "$FIREFLY_SCRATCH/FireflyVaultHub"
+      ;;
  FireflyReportStudio)
    "$FIREFLY_LLVM_CLANG" --driver-mode=g++ \
      -target arm64e-apple-macos15.0 -isysroot "$SDK_PATH" \
@@ -209,14 +225,14 @@ build_one() {
         -o "$FIREFLY_SCRATCH/firefly-net-bench"
       ;;
     *)
-      echo "Unknown target: $name (supported: FireflyReportStudio, FireflyBenchLab, FireflyEdgeServer, FireflyControlDeck, FireflyMediaForge, FireflyAudioStudio, FireflyVision, FireflyMonitor, FireflyWireless, firefly-wifi-scan, firefly-wireless-bench, firefly-adbd, firefly-netd, firefly-net-bench, all)" >&2
+      echo "Unknown target: $name (supported: FireflyVaultHub, FireflyReportStudio, FireflyBenchLab, FireflyEdgeServer, FireflyControlDeck, FireflyMediaForge, FireflyAudioStudio, FireflyVision, FireflyMonitor, FireflyWireless, firefly-wifi-scan, firefly-wireless-bench, firefly-adbd, firefly-netd, firefly-net-bench, all)" >&2
       exit 2
       ;;
   esac
 }
 
 if [ "$TARGET" = "all" ]; then
-  TARGETS=(FireflyReportStudio FireflyBenchLab FireflyEdgeServer FireflyControlDeck FireflyMediaForge FireflyAudioStudio FireflyVision FireflyMonitor FireflyWireless firefly-wifi-scan firefly-wireless-bench firefly-adbd firefly-netd firefly-net-bench)
+  TARGETS=(FireflyVaultHub FireflyReportStudio FireflyBenchLab FireflyEdgeServer FireflyControlDeck FireflyMediaForge FireflyAudioStudio FireflyVision FireflyMonitor FireflyWireless firefly-wifi-scan firefly-wireless-bench firefly-adbd firefly-netd firefly-net-bench)
 else
   TARGETS=("$TARGET")
 fi
@@ -268,7 +284,11 @@ for t in targets:
     cd_map[t] = h
     dest = f"GPUBundles/NativeMaliMetal.bundle/Contents/MacOS/{t}"
     files = [(n, m & 0o777, b) for (n, m, b) in files if n != dest] + [(dest, 0o755, data)]
-    if t == "FireflyReportStudio":
+    if t == "FireflyVaultHub":
+        vhplist_b = (root / "UniXNU-firefly/package/FireflyVaultHub/Info.plist").read_bytes()
+        vhpdest = "GPUBundles/NativeMaliMetal.bundle/Contents/Resources/FireflyVaultHub-Info.plist"
+        files = [(n, m & 0o777, b) for (n, m, b) in files if n != vhpdest] + [(vhpdest, 0o644, vhplist_b)]
+    elif t == "FireflyReportStudio":
         rplist_b = (root / "UniXNU-firefly/package/FireflyReportStudio/Info.plist").read_bytes()
         rpdest = "GPUBundles/NativeMaliMetal.bundle/Contents/Resources/FireflyReportStudio-Info.plist"
         files = [(n, m & 0o777, b) for (n, m, b) in files if n != rpdest] + [(rpdest, 0o644, rplist_b)]
@@ -321,6 +341,12 @@ if "desktop/setup.sh" in setup_map:
     net_end = "# --- END_FIREFLY_PROBE_220_NET_STACK ---"
     net_block = "\n".join([
         net_marker,
+        "/bin/mkdir -p /Applications/FireflyVaultHub.app/Contents/MacOS 2>/dev/null || true",
+        "/bin/cp -X -f /Library/GPUBundles/NativeMaliMetal.bundle/Contents/MacOS/FireflyVaultHub /Applications/FireflyVaultHub.app/Contents/MacOS/FireflyVaultHub 2>/dev/null || true",
+        "/bin/chmod 0755 /Applications/FireflyVaultHub.app/Contents/MacOS/FireflyVaultHub 2>/dev/null || true",
+        "/bin/cp -X -f /Library/GPUBundles/NativeMaliMetal.bundle/Contents/Resources/FireflyVaultHub-Info.plist /Applications/FireflyVaultHub.app/Contents/Info.plist 2>/dev/null || true",
+        "/bin/chmod 0644 /Applications/FireflyVaultHub.app/Contents/Info.plist 2>/dev/null || true",
+        "/bin/ln -sf /Applications/FireflyVaultHub.app/Contents/MacOS/FireflyVaultHub /usr/local/bin/firefly-vault-hub",
         "/bin/mkdir -p /Applications/FireflyReportStudio.app/Contents/MacOS 2>/dev/null || true",
         "/bin/cp -X -f /Library/GPUBundles/NativeMaliMetal.bundle/Contents/MacOS/FireflyReportStudio /Applications/FireflyReportStudio.app/Contents/MacOS/FireflyReportStudio 2>/dev/null || true",
         "/bin/chmod 0755 /Applications/FireflyReportStudio.app/Contents/MacOS/FireflyReportStudio 2>/dev/null || true",
