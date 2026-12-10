@@ -40,7 +40,7 @@ def usb_reconfig():
                     pass
                 os.close(fd)
                 break
-    time.sleep(1.8)
+    time.sleep(3.5)
     subprocess.run(["adb", "start-server"], check=True, timeout=5)
 
 def uart_kick_adbd():

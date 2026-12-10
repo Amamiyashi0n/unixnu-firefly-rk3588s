@@ -52,7 +52,7 @@ Commands:
   flash [IMAGE_PATH]              100% hands-free (0 manual resets) Tier-1 PSCI -> Safe Linux RAM flash
   heal-adb                        Zero-reboot UART2 firefly-adbd soft-reconnect & USB self-heal
   net [--start|--stop|--bench]    Manage zero-sudo host SLIRP gateway & run UID 501 HTTPS/DNS bench
-  verify [--quick|--full]         Run live non-destructive sysctl check or full 29/29 SoC regression
+  verify [--quick|--full]         Run live non-destructive sysctl check or full 30/30 SoC regression
   prune [--keep N] [--dry-run]    Record SHA256SUMS, prune old images/backups & clean stray /tmp clutter
   sync-git [--check|--push MSG]   Audit 6-file .agent/ rules + zero-leak diff & sync clean git push clone
 EOF

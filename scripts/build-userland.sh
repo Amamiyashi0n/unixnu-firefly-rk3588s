@@ -11,16 +11,32 @@ init_scratch
 build_one() {
   local name="$1"
   case "$name" in
+    FireflySignalLab)
+      "$FIREFLY_LLVM_CLANG" --driver-mode=g++ \
+        -target arm64e-apple-macos15.0 -isysroot "$SDK_PATH" \
+        -Wl,-syslibroot,"$FIREFLY_SDK_STUBS" \
+        -Wl,-F,"$FIREFLY_SDK_STUBS/System/Library/Frameworks" \
+        -Wl,-L,"$FIREFLY_SDK_STUBS/usr/lib" \
+        -std=gnu++20 -fobjc-arc -fno-exceptions -fno-objc-exceptions -Os -g0 \
+        -Wall -Wextra -Wno-deprecated-declarations \
+        -stdlib=libc++ -lc++abi -lpthread -B"$FIREFLY_CLT_BIN" \
+        -Wl,-dead_strip -Wl,-adhoc_codesign -Wl,-S -Wl,-x \
+        -framework AppKit -framework CoreAudio -framework Foundation -framework CoreFoundation \
+        -framework Metal -framework QuartzCore -framework IOSurface \
+        -framework CoreGraphics -framework ImageIO -framework IOKit \
+        "$REPO_ROOT/UniXNU-firefly/package/FireflySignalLab/FireflySignalLab.mm" \
+        -o "$FIREFLY_SCRATCH/FireflySignalLab"
+      ;;
     FireflyNeuralForge)
       "$FIREFLY_LLVM_CLANG" --driver-mode=g++ \
         -target arm64e-apple-macos15.0 -isysroot "$SDK_PATH" \
         -Wl,-syslibroot,"$FIREFLY_SDK_STUBS" \
         -Wl,-F,"$FIREFLY_SDK_STUBS/System/Library/Frameworks" \
         -Wl,-L,"$FIREFLY_SDK_STUBS/usr/lib" \
-        -std=gnu++20 -fobjc-arc -fno-exceptions -fno-objc-exceptions -O2 -g0 \
+        -std=gnu++20 -fobjc-arc -fno-exceptions -fno-objc-exceptions -Os -g0 \
         -Wall -Wextra -Wno-deprecated-declarations \
         -stdlib=libc++ -lc++abi -B"$FIREFLY_CLT_BIN" \
-        -Wl,-adhoc_codesign -Wl,-S -Wl,-x \
+        -Wl,-dead_strip -Wl,-adhoc_codesign -Wl,-S -Wl,-x \
         -framework AppKit -framework Foundation -framework CoreFoundation \
         -framework Metal -framework QuartzCore -framework IOSurface \
         -framework CoreGraphics -framework ImageIO -framework IOKit \
@@ -33,10 +49,10 @@ build_one() {
         -Wl,-syslibroot,"$FIREFLY_SDK_STUBS" \
         -Wl,-F,"$FIREFLY_SDK_STUBS/System/Library/Frameworks" \
         -Wl,-L,"$FIREFLY_SDK_STUBS/usr/lib" \
-        -std=gnu++20 -fobjc-arc -fno-exceptions -fno-objc-exceptions -O2 -g0 \
+        -std=gnu++20 -fobjc-arc -fno-exceptions -fno-objc-exceptions -Os -g0 \
         -Wall -Wextra -Wno-deprecated-declarations \
         -stdlib=libc++ -lc++abi -B"$FIREFLY_CLT_BIN" \
-        -Wl,-adhoc_codesign -Wl,-S -Wl,-x \
+        -Wl,-dead_strip -Wl,-adhoc_codesign -Wl,-S -Wl,-x \
         -framework AppKit -framework Foundation -framework CoreFoundation \
         -framework Metal -framework QuartzCore -framework IOSurface \
         -framework CoreGraphics -framework ImageIO -framework IOKit \
@@ -49,10 +65,10 @@ build_one() {
      -Wl,-syslibroot,"$FIREFLY_SDK_STUBS" \
      -Wl,-F,"$FIREFLY_SDK_STUBS/System/Library/Frameworks" \
      -Wl,-L,"$FIREFLY_SDK_STUBS/usr/lib" \
-     -std=gnu++20 -fobjc-arc -fno-exceptions -fno-objc-exceptions -O2 -g0 \
+     -std=gnu++20 -fobjc-arc -fno-exceptions -fno-objc-exceptions -Os -g0 \
      -Wall -Wextra -Wno-deprecated-declarations \
      -stdlib=libc++ -lc++abi -B"$FIREFLY_CLT_BIN" \
-     -Wl,-adhoc_codesign -Wl,-S -Wl,-x \
+     -Wl,-dead_strip -Wl,-adhoc_codesign -Wl,-S -Wl,-x \
      -framework AppKit -framework Foundation -framework CoreFoundation \
      -framework Metal -framework QuartzCore -framework IOSurface \
      -framework CoreGraphics -framework ImageIO -framework IOKit \
@@ -65,10 +81,10 @@ build_one() {
      -Wl,-syslibroot,"$FIREFLY_SDK_STUBS" \
      -Wl,-F,"$FIREFLY_SDK_STUBS/System/Library/Frameworks" \
      -Wl,-L,"$FIREFLY_SDK_STUBS/usr/lib" \
-     -std=gnu++20 -fobjc-arc -fno-exceptions -fno-objc-exceptions -O2 -g0 \
+     -std=gnu++20 -fobjc-arc -fno-exceptions -fno-objc-exceptions -Os -g0 \
      -Wall -Wextra -Wno-deprecated-declarations \
      -stdlib=libc++ -lc++abi -B"$FIREFLY_CLT_BIN" \
-     -Wl,-adhoc_codesign -Wl,-S -Wl,-x \
+     -Wl,-dead_strip -Wl,-adhoc_codesign -Wl,-S -Wl,-x \
      -framework AppKit -framework Foundation -framework CoreFoundation \
      -framework Metal -framework QuartzCore -framework IOSurface \
      -framework CoreGraphics -framework ImageIO -framework IOKit \
@@ -81,10 +97,10 @@ build_one() {
  -Wl,-syslibroot,"$FIREFLY_SDK_STUBS" \
  -Wl,-F,"$FIREFLY_SDK_STUBS/System/Library/Frameworks" \
  -Wl,-L,"$FIREFLY_SDK_STUBS/usr/lib" \
- -std=gnu++20 -fobjc-arc -fno-exceptions -fno-objc-exceptions -O2 -g0 \
+ -std=gnu++20 -fobjc-arc -fno-exceptions -fno-objc-exceptions -Os -g0 \
  -Wall -Wextra -Wno-deprecated-declarations \
  -stdlib=libc++ -lc++abi -lpthread -B"$FIREFLY_CLT_BIN" \
- -Wl,-adhoc_codesign -Wl,-S -Wl,-x \
+ -Wl,-dead_strip -Wl,-adhoc_codesign -Wl,-S -Wl,-x \
  -framework AppKit -framework Foundation -framework CoreFoundation \
  -framework Metal -framework QuartzCore -framework IOSurface \
  -framework CoreGraphics -framework ImageIO -framework IOKit \
@@ -97,10 +113,10 @@ build_one() {
         -Wl,-syslibroot,"$FIREFLY_SDK_STUBS" \
         -Wl,-F,"$FIREFLY_SDK_STUBS/System/Library/Frameworks" \
         -Wl,-L,"$FIREFLY_SDK_STUBS/usr/lib" \
-        -std=gnu++20 -fobjc-arc -fno-exceptions -fno-objc-exceptions -O2 -g0 \
+        -std=gnu++20 -fobjc-arc -fno-exceptions -fno-objc-exceptions -Os -g0 \
         -Wall -Wextra -Wno-deprecated-declarations \
         -stdlib=libc++ -lc++abi -B"$FIREFLY_CLT_BIN" \
-        -Wl,-adhoc_codesign -Wl,-S -Wl,-x \
+        -Wl,-dead_strip -Wl,-adhoc_codesign -Wl,-S -Wl,-x \
         -framework AppKit -framework Foundation -framework CoreFoundation \
         -framework Metal -framework QuartzCore -framework IOSurface \
         -framework CoreGraphics -framework ImageIO -framework IOKit \
@@ -113,10 +129,10 @@ build_one() {
         -Wl,-syslibroot,"$FIREFLY_SDK_STUBS" \
         -Wl,-F,"$FIREFLY_SDK_STUBS/System/Library/Frameworks" \
         -Wl,-L,"$FIREFLY_SDK_STUBS/usr/lib" \
-        -std=gnu++20 -fobjc-arc -fno-exceptions -fno-objc-exceptions -O2 -g0 \
+        -std=gnu++20 -fobjc-arc -fno-exceptions -fno-objc-exceptions -Os -g0 \
         -Wall -Wextra -Wno-deprecated-declarations \
         -stdlib=libc++ -lc++abi -B"$FIREFLY_CLT_BIN" \
-        -Wl,-adhoc_codesign -Wl,-S -Wl,-x \
+        -Wl,-dead_strip -Wl,-adhoc_codesign -Wl,-S -Wl,-x \
         -framework AppKit -framework Foundation -framework CoreFoundation \
         -framework Metal -framework QuartzCore -framework IOSurface \
         -framework CoreGraphics -framework ImageIO -framework IOKit \
@@ -129,10 +145,10 @@ build_one() {
         -Wl,-syslibroot,"$FIREFLY_SDK_STUBS" \
         -Wl,-F,"$FIREFLY_SDK_STUBS/System/Library/Frameworks" \
         -Wl,-L,"$FIREFLY_SDK_STUBS/usr/lib" \
-        -std=gnu++20 -fobjc-arc -fno-exceptions -fno-objc-exceptions -O2 -g0 \
+        -std=gnu++20 -fobjc-arc -fno-exceptions -fno-objc-exceptions -Os -g0 \
         -Wall -Wextra -Wno-deprecated-declarations \
         -stdlib=libc++ -lc++abi -lpthread -B"$FIREFLY_CLT_BIN" \
-        -Wl,-adhoc_codesign -Wl,-S -Wl,-x \
+        -Wl,-dead_strip -Wl,-adhoc_codesign -Wl,-S -Wl,-x \
         -framework AppKit -framework CoreAudio -framework Foundation -framework CoreFoundation \
         -framework Metal -framework QuartzCore -framework IOSurface \
         -framework CoreGraphics -framework ImageIO -framework IOKit \
@@ -145,10 +161,10 @@ build_one() {
         -Wl,-syslibroot,"$FIREFLY_SDK_STUBS" \
         -Wl,-F,"$FIREFLY_SDK_STUBS/System/Library/Frameworks" \
         -Wl,-L,"$FIREFLY_SDK_STUBS/usr/lib" \
-        -std=gnu++20 -fobjc-arc -fno-exceptions -fno-objc-exceptions -O2 -g0 \
+        -std=gnu++20 -fobjc-arc -fno-exceptions -fno-objc-exceptions -Os -g0 \
         -Wall -Wextra -Wno-deprecated-declarations \
         -stdlib=libc++ -lc++abi -B"$FIREFLY_CLT_BIN" \
-        -Wl,-adhoc_codesign -Wl,-S -Wl,-x \
+        -Wl,-dead_strip -Wl,-adhoc_codesign -Wl,-S -Wl,-x \
         -framework AppKit -framework Foundation -framework CoreFoundation \
         -framework Metal -framework QuartzCore -framework IOSurface \
         -framework CoreGraphics -framework ImageIO -framework IOKit \
@@ -161,10 +177,10 @@ build_one() {
         -Wl,-syslibroot,"$FIREFLY_SDK_STUBS" \
         -Wl,-F,"$FIREFLY_SDK_STUBS/System/Library/Frameworks" \
         -Wl,-L,"$FIREFLY_SDK_STUBS/usr/lib" \
-        -std=gnu++20 -fobjc-arc -fno-exceptions -fno-objc-exceptions -O2 -g0 \
+        -std=gnu++20 -fobjc-arc -fno-exceptions -fno-objc-exceptions -Os -g0 \
         -Wall -Wextra -Wno-deprecated-declarations \
         -stdlib=libc++ -lc++abi -B"$FIREFLY_CLT_BIN" \
-        -Wl,-adhoc_codesign -Wl,-S -Wl,-x \
+        -Wl,-dead_strip -Wl,-adhoc_codesign -Wl,-S -Wl,-x \
         -framework AppKit -framework Foundation -framework CoreFoundation \
         -framework Metal -framework QuartzCore -framework IOSurface \
         -framework CoreGraphics -framework ImageIO -framework IOKit \
@@ -177,10 +193,10 @@ build_one() {
         -Wl,-syslibroot,"$FIREFLY_SDK_STUBS" \
         -Wl,-F,"$FIREFLY_SDK_STUBS/System/Library/Frameworks" \
         -Wl,-L,"$FIREFLY_SDK_STUBS/usr/lib" \
-        -std=gnu++20 -fobjc-arc -fno-exceptions -fno-objc-exceptions -O2 -g0 \
+        -std=gnu++20 -fobjc-arc -fno-exceptions -fno-objc-exceptions -Os -g0 \
         -Wall -Wextra -Wno-deprecated-declarations \
         -stdlib=libc++ -lc++abi -B"$FIREFLY_CLT_BIN" \
-        -Wl,-adhoc_codesign -Wl,-S -Wl,-x \
+        -Wl,-dead_strip -Wl,-adhoc_codesign -Wl,-S -Wl,-x \
         -framework AppKit -framework Foundation -framework CoreFoundation \
         -framework Metal -framework QuartzCore -framework IOSurface \
         -framework CoreGraphics -framework ImageIO -framework IOKit \
@@ -191,8 +207,8 @@ build_one() {
       "$FIREFLY_LLVM_CLANG" \
         -target arm64-apple-macos15.0 -isysroot "$SDK_PATH" \
         -Wl,-syslibroot,"$FIREFLY_SDK_STUBS" -Wl,-L,"$FIREFLY_SDK_STUBS/usr/lib" \
-        -std=gnu11 -O2 -g0 -Wall -Wextra -B"$FIREFLY_CLT_BIN" \
-        -Wl,-adhoc_codesign -Wl,-S -Wl,-x \
+        -std=gnu11 -Os -g0 -Wall -Wextra -B"$FIREFLY_CLT_BIN" \
+        -Wl,-dead_strip -Wl,-adhoc_codesign -Wl,-S -Wl,-x \
         "$REPO_ROOT/UniXNU-firefly/package/Rk3588Wireless/firefly-wifi-scan.c" \
         -o "$FIREFLY_SCRATCH/firefly-wifi-scan"
       ;;
@@ -200,8 +216,8 @@ build_one() {
       "$FIREFLY_LLVM_CLANG" \
         -target arm64-apple-macos15.0 -isysroot "$SDK_PATH" \
         -Wl,-syslibroot,"$FIREFLY_SDK_STUBS" -Wl,-L,"$FIREFLY_SDK_STUBS/usr/lib" \
-        -std=gnu11 -O2 -g0 -Wall -Wextra -B"$FIREFLY_CLT_BIN" \
-        -Wl,-adhoc_codesign -Wl,-S -Wl,-x \
+        -std=gnu11 -Os -g0 -Wall -Wextra -B"$FIREFLY_CLT_BIN" \
+        -Wl,-dead_strip -Wl,-adhoc_codesign -Wl,-S -Wl,-x \
         "$REPO_ROOT/UniXNU-firefly/package/Rk3588Wireless/firefly-wireless-bench.c" \
         -o "$FIREFLY_SCRATCH/firefly-wireless-bench"
       ;;
@@ -209,8 +225,8 @@ build_one() {
       "$FIREFLY_LLVM_CLANG" \
         -target arm64-apple-macos15.0 -isysroot "$SDK_PATH" \
         -Wl,-syslibroot,"$FIREFLY_SDK_STUBS" -Wl,-L,"$FIREFLY_SDK_STUBS/usr/lib" \
-        -std=gnu11 -O2 -g0 -Wall -Wextra -B"$FIREFLY_CLT_BIN" \
-        -Wl,-adhoc_codesign -Wl,-S -Wl,-x \
+        -std=gnu11 -Os -g0 -Wall -Wextra -B"$FIREFLY_CLT_BIN" \
+        -Wl,-dead_strip -Wl,-adhoc_codesign -Wl,-S -Wl,-x \
         "$REPO_ROOT/UniXNU-firefly/package/Rk3588UsbAdb/firefly-adbd.c" \
         -o "$FIREFLY_SCRATCH/firefly-adbd"
       ;;
@@ -220,8 +236,8 @@ build_one() {
         -Wl,-syslibroot,"$FIREFLY_SDK_STUBS" \
         -Wl,-F,"$FIREFLY_SDK_STUBS/System/Library/Frameworks" \
         -Wl,-L,"$FIREFLY_SDK_STUBS/usr/lib" \
-        -std=gnu11 -O2 -g0 -Wall -Wextra -B"$FIREFLY_CLT_BIN" \
-        -Wl,-adhoc_codesign -Wl,-S -Wl,-x \
+        -std=gnu11 -Os -g0 -Wall -Wextra -B"$FIREFLY_CLT_BIN" \
+        -Wl,-dead_strip -Wl,-adhoc_codesign -Wl,-S -Wl,-x \
         -framework CoreFoundation \
         "$REPO_ROOT/UniXNU-firefly/package/Rk3588Net/firefly-netd.c" \
         -o "$FIREFLY_SCRATCH/firefly-netd"
@@ -232,23 +248,23 @@ build_one() {
         -Wl,-syslibroot,"$FIREFLY_SDK_STUBS" \
         -Wl,-F,"$FIREFLY_SDK_STUBS/System/Library/Frameworks" \
         -Wl,-L,"$FIREFLY_SDK_STUBS/usr/lib" \
-        -std=gnu++20 -fobjc-arc -fno-exceptions -fno-objc-exceptions -O2 -g0 \
+        -std=gnu++20 -fobjc-arc -fno-exceptions -fno-objc-exceptions -Os -g0 \
         -Wall -Wextra -Wno-deprecated-declarations \
         -stdlib=libc++ -lc++abi -B"$FIREFLY_CLT_BIN" \
-        -Wl,-adhoc_codesign -Wl,-S -Wl,-x \
+        -Wl,-dead_strip -Wl,-adhoc_codesign -Wl,-S -Wl,-x \
         -framework Foundation -framework CoreFoundation \
         "$REPO_ROOT/UniXNU-firefly/package/Rk3588Net/firefly-net-bench.mm" \
         -o "$FIREFLY_SCRATCH/firefly-net-bench"
       ;;
     *)
-      echo "Unknown target: $name (supported: FireflyNeuralForge, FireflyVaultHub, FireflyReportStudio, FireflyBenchLab, FireflyEdgeServer, FireflyControlDeck, FireflyMediaForge, FireflyAudioStudio, FireflyVision, FireflyMonitor, FireflyWireless, firefly-wifi-scan, firefly-wireless-bench, firefly-adbd, firefly-netd, firefly-net-bench, all)" >&2
+      echo "Unknown target: $name (supported: FireflySignalLab, FireflyNeuralForge, FireflyVaultHub, FireflyReportStudio, FireflyBenchLab, FireflyEdgeServer, FireflyControlDeck, FireflyMediaForge, FireflyAudioStudio, FireflyVision, FireflyMonitor, FireflyWireless, firefly-wifi-scan, firefly-wireless-bench, firefly-adbd, firefly-netd, firefly-net-bench, all)" >&2
       exit 2
       ;;
   esac
 }
 
 if [ "$TARGET" = "all" ]; then
-  TARGETS=(FireflyNeuralForge FireflyVaultHub FireflyReportStudio FireflyBenchLab FireflyEdgeServer FireflyControlDeck FireflyMediaForge FireflyAudioStudio FireflyVision FireflyMonitor FireflyWireless firefly-wifi-scan firefly-wireless-bench firefly-adbd firefly-netd firefly-net-bench)
+  TARGETS=(FireflySignalLab FireflyNeuralForge FireflyVaultHub FireflyReportStudio FireflyBenchLab FireflyEdgeServer FireflyControlDeck FireflyMediaForge FireflyAudioStudio FireflyVision FireflyMonitor FireflyWireless firefly-wifi-scan firefly-wireless-bench firefly-adbd firefly-netd firefly-net-bench)
 else
   TARGETS=("$TARGET")
 fi
@@ -300,7 +316,11 @@ for t in targets:
     cd_map[t] = h
     dest = f"GPUBundles/NativeMaliMetal.bundle/Contents/MacOS/{t}"
     files = [(n, m & 0o777, b) for (n, m, b) in files if n != dest] + [(dest, 0o755, data)]
-    if t == "FireflyNeuralForge":
+    if t == "FireflySignalLab":
+        slplist_b = (root / "UniXNU-firefly/package/FireflySignalLab/Info.plist").read_bytes()
+        slpdest = "GPUBundles/NativeMaliMetal.bundle/Contents/Resources/FireflySignalLab-Info.plist"
+        files = [(n, m & 0o777, b) for (n, m, b) in files if n != slpdest] + [(slpdest, 0o644, slplist_b)]
+    elif t == "FireflyNeuralForge":
         nfplist_b = (root / "UniXNU-firefly/package/FireflyNeuralForge/Info.plist").read_bytes()
         nfpdest = "GPUBundles/NativeMaliMetal.bundle/Contents/Resources/FireflyNeuralForge-Info.plist"
         files = [(n, m & 0o777, b) for (n, m, b) in files if n != nfpdest] + [(nfpdest, 0o644, nfplist_b)]
@@ -361,6 +381,12 @@ if "desktop/setup.sh" in setup_map:
     net_end = "# --- END_FIREFLY_PROBE_220_NET_STACK ---"
     net_block = "\n".join([
         net_marker,
+        "/bin/mkdir -p /Applications/FireflySignalLab.app/Contents/MacOS 2>/dev/null || true",
+        "/bin/cp -X -f /Library/GPUBundles/NativeMaliMetal.bundle/Contents/MacOS/FireflySignalLab /Applications/FireflySignalLab.app/Contents/MacOS/FireflySignalLab 2>/dev/null || true",
+        "/bin/chmod 0755 /Applications/FireflySignalLab.app/Contents/MacOS/FireflySignalLab 2>/dev/null || true",
+        "/bin/cp -X -f /Library/GPUBundles/NativeMaliMetal.bundle/Contents/Resources/FireflySignalLab-Info.plist /Applications/FireflySignalLab.app/Contents/Info.plist 2>/dev/null || true",
+        "/bin/chmod 0644 /Applications/FireflySignalLab.app/Contents/Info.plist 2>/dev/null || true",
+        "/bin/ln -sf /Applications/FireflySignalLab.app/Contents/MacOS/FireflySignalLab /usr/local/bin/firefly-signal-lab",
         "/bin/mkdir -p /Applications/FireflyNeuralForge.app/Contents/MacOS 2>/dev/null || true",
         "/bin/cp -X -f /Library/GPUBundles/NativeMaliMetal.bundle/Contents/MacOS/FireflyNeuralForge /Applications/FireflyNeuralForge.app/Contents/MacOS/FireflyNeuralForge 2>/dev/null || true",
         "/bin/chmod 0755 /Applications/FireflyNeuralForge.app/Contents/MacOS/FireflyNeuralForge 2>/dev/null || true",
