@@ -55,7 +55,10 @@ ser = serial.Serial(uart_dev, baud, timeout=0.06)
 ser.reset_input_buffer()
 
 if not already_linux:
-    usb_sysfs = "/sys/bus/usb/devices/1-4"
+    usb_sysfs = next((d for d in sorted(os.listdir("/sys/bus/usb/devices"))
+                      if os.path.isfile(f"/sys/bus/usb/devices/{d}/idVendor")
+                      and open(f"/sys/bus/usb/devices/{d}/idVendor").read().strip() == "2207"), "")
+    usb_sysfs = f"/sys/bus/usb/devices/{usb_sysfs}" if usb_sysfs else "/sys/bus/usb/devices/1-4"
     if os.path.exists(usb_sysfs):
         subprocess.Popen(["adb", "-s", adb_ser, "shell", "/sbin/reboot -n -q"],
                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
