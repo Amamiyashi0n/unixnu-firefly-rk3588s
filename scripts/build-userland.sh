@@ -11,6 +11,22 @@ init_scratch
 build_one() {
   local name="$1"
   case "$name" in
+    FireflyBioChemStudio)
+      "$FIREFLY_LLVM_CLANG" --driver-mode=g++ \
+        -target arm64e-apple-macos15.0 -isysroot "$SDK_PATH" \
+        -Wl,-syslibroot,"$FIREFLY_SDK_STUBS" \
+        -Wl,-F,"$FIREFLY_SDK_STUBS/System/Library/Frameworks" \
+        -Wl,-L,"$FIREFLY_SDK_STUBS/usr/lib" \
+        -std=gnu++20 -fobjc-arc -fno-exceptions -fno-objc-exceptions -fno-rtti -fno-unwind-tables -fno-asynchronous-unwind-tables -Oz -g0 \
+        -Wall -Wextra -Wno-deprecated-declarations \
+        -stdlib=libc++ -lc++abi -B"$FIREFLY_CLT_BIN" \
+        -Wl,-dead_strip -Wl,-adhoc_codesign -Wl,-S -Wl,-x \
+        -framework AppKit -framework Foundation -framework CoreFoundation \
+        -framework Metal -framework QuartzCore -framework IOSurface \
+        -framework CoreGraphics -framework ImageIO -framework IOKit \
+        "$REPO_ROOT/UniXNU-firefly/package/FireflyBioChemStudio/FireflyBioChemStudio.mm" \
+        -o "$FIREFLY_SCRATCH/FireflyBioChemStudio"
+      ;;
     FireflyOrbitStudio)
       "$FIREFLY_LLVM_CLANG" --driver-mode=g++ \
         -target arm64e-apple-macos15.0 -isysroot "$SDK_PATH" \
@@ -450,14 +466,14 @@ build_one() {
         -o "$FIREFLY_SCRATCH/firefly-net-bench"
       ;;
     *)
-      echo "Unknown target: $name (supported: FireflyOrbitStudio, FireflySeismicStudio, FireflyAcousticStudio, FireflyPlasmaStudio, FireflyPhotonicsStudio, FireflyQuantumStudio, FireflyLatticeStudio, FireflyDynamicsStudio, FireflySpatialStudio, FireflySemanticStudio, FireflyScriptStudio, FireflyRenderStudio, FireflySignalLab, FireflyNeuralForge, FireflyVaultHub, FireflyReportStudio, FireflyBenchLab, FireflyEdgeServer, FireflyControlDeck, FireflyMediaForge, FireflyAudioStudio, FireflyVision, FireflyMonitor, FireflyWireless, firefly-wifi-scan, firefly-wireless-bench, firefly-adbd, firefly-netd, firefly-net-bench, all)" >&2
+      echo "Unknown target: $name (supported: FireflyBioChemStudio, FireflyOrbitStudio, FireflySeismicStudio, FireflyAcousticStudio, FireflyPlasmaStudio, FireflyPhotonicsStudio, FireflyQuantumStudio, FireflyLatticeStudio, FireflyDynamicsStudio, FireflySpatialStudio, FireflySemanticStudio, FireflyScriptStudio, FireflyRenderStudio, FireflySignalLab, FireflyNeuralForge, FireflyVaultHub, FireflyReportStudio, FireflyBenchLab, FireflyEdgeServer, FireflyControlDeck, FireflyMediaForge, FireflyAudioStudio, FireflyVision, FireflyMonitor, FireflyWireless, firefly-wifi-scan, firefly-wireless-bench, firefly-adbd, firefly-netd, firefly-net-bench, all)" >&2
       exit 2
       ;;
   esac
 }
 
 if [ "$TARGET" = "all" ]; then
-  TARGETS=(FireflyOrbitStudio FireflySeismicStudio FireflyAcousticStudio FireflyPlasmaStudio FireflyPhotonicsStudio FireflyQuantumStudio FireflyLatticeStudio FireflyDynamicsStudio FireflySpatialStudio FireflySemanticStudio FireflyScriptStudio FireflyRenderStudio FireflySignalLab FireflyNeuralForge FireflyVaultHub FireflyReportStudio FireflyBenchLab FireflyEdgeServer FireflyControlDeck FireflyMediaForge FireflyAudioStudio FireflyVision FireflyMonitor FireflyWireless firefly-wifi-scan firefly-wireless-bench firefly-adbd firefly-netd firefly-net-bench)
+  TARGETS=(FireflyBioChemStudio FireflyOrbitStudio FireflySeismicStudio FireflyAcousticStudio FireflyPlasmaStudio FireflyPhotonicsStudio FireflyQuantumStudio FireflyLatticeStudio FireflyDynamicsStudio FireflySpatialStudio FireflySemanticStudio FireflyScriptStudio FireflyRenderStudio FireflySignalLab FireflyNeuralForge FireflyVaultHub FireflyReportStudio FireflyBenchLab FireflyEdgeServer FireflyControlDeck FireflyMediaForge FireflyAudioStudio FireflyVision FireflyMonitor FireflyWireless firefly-wifi-scan firefly-wireless-bench firefly-adbd firefly-netd firefly-net-bench)
 else
   TARGETS=("$TARGET")
 fi
@@ -509,7 +525,11 @@ for t in targets:
     cd_map[t] = h
     dest = f"GPUBundles/NativeMaliMetal.bundle/Contents/MacOS/{t}"
     files = [(n, m & 0o777, b) for (n, m, b) in files if n != dest] + [(dest, 0o755, data)]
-    if t == "FireflyOrbitStudio":
+    if t == "FireflyBioChemStudio":
+        bcplist_b = (root / "UniXNU-firefly/package/FireflyBioChemStudio/Info.plist").read_bytes()
+        bcpdest = "GPUBundles/NativeMaliMetal.bundle/Contents/Resources/FireflyBioChemStudio-Info.plist"
+        files = [(n, m & 0o777, b) for (n, m, b) in files if n != bcpdest] + [(bcpdest, 0o644, bcplist_b)]
+    elif t == "FireflyOrbitStudio":
         orplist_b = (root / "UniXNU-firefly/package/FireflyOrbitStudio/Info.plist").read_bytes()
         orpdest = "GPUBundles/NativeMaliMetal.bundle/Contents/Resources/FireflyOrbitStudio-Info.plist"
         files = [(n, m & 0o777, b) for (n, m, b) in files if n != orpdest] + [(orpdest, 0o644, orplist_b)]
@@ -622,6 +642,12 @@ if "desktop/setup.sh" in setup_map:
     net_end = "# --- END_FIREFLY_PROBE_220_NET_STACK ---"
     net_block = "\n".join([
         net_marker,
+        "/bin/mkdir -p /Applications/FireflyBioChemStudio.app/Contents/MacOS 2>/dev/null || true",
+        "/bin/cp -X -f /Library/GPUBundles/NativeMaliMetal.bundle/Contents/MacOS/FireflyBioChemStudio /Applications/FireflyBioChemStudio.app/Contents/MacOS/FireflyBioChemStudio 2>/dev/null || true",
+        "/bin/chmod 0755 /Applications/FireflyBioChemStudio.app/Contents/MacOS/FireflyBioChemStudio 2>/dev/null || true",
+        "/bin/cp -X -f /Library/GPUBundles/NativeMaliMetal.bundle/Contents/Resources/FireflyBioChemStudio-Info.plist /Applications/FireflyBioChemStudio.app/Contents/Info.plist 2>/dev/null || true",
+        "/bin/chmod 0644 /Applications/FireflyBioChemStudio.app/Contents/Info.plist 2>/dev/null || true",
+        "/bin/ln -sf /Applications/FireflyBioChemStudio.app/Contents/MacOS/FireflyBioChemStudio /usr/local/bin/firefly-biochem-studio",
         "/bin/mkdir -p /Applications/FireflyOrbitStudio.app/Contents/MacOS 2>/dev/null || true",
         "/bin/cp -X -f /Library/GPUBundles/NativeMaliMetal.bundle/Contents/MacOS/FireflyOrbitStudio /Applications/FireflyOrbitStudio.app/Contents/MacOS/FireflyOrbitStudio 2>/dev/null || true",
         "/bin/chmod 0755 /Applications/FireflyOrbitStudio.app/Contents/MacOS/FireflyOrbitStudio 2>/dev/null || true",

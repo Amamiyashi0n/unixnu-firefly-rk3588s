@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: BSD-2-Clause-Patent
-# Live hardware verification (--quick non-destructive sysctl audit, or --full / --full-start / --full-poll 42/42 SoC regression).
+# Live hardware verification (--quick non-destructive sysctl audit, or --full / --full-start / --full-poll 43/43 SoC regression).
 set -euo pipefail
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib/common.sh"
 
@@ -22,8 +22,8 @@ if [ "$MODE" = "--quick" ]; then
 fi
 
 if [ "$MODE" = "--full-poll" ]; then
-  timeout 8 adb -s "$FIREFLY_ADB_SERIAL" shell "grep -a -E '^--- START|EXIT=|ALL_42_OF_42' /private/var/tmp/42of42.log 2>/dev/null || true" || true
-  RC="$(timeout 6 adb -s "$FIREFLY_ADB_SERIAL" shell 'test -f /private/var/tmp/42of42.rc && cat /private/var/tmp/42of42.rc' 2>/dev/null | tr -d '\r\n' || true)"
+  timeout 8 adb -s "$FIREFLY_ADB_SERIAL" shell "grep -a -E '^--- START|EXIT=|ALL_43_OF_43' /private/var/tmp/43of43.log 2>/dev/null || true" || true
+  RC="$(timeout 6 adb -s "$FIREFLY_ADB_SERIAL" shell 'test -f /private/var/tmp/43of43.rc && cat /private/var/tmp/43of43.rc' 2>/dev/null | tr -d '\r\n' || true)"
   if [ -z "$RC" ]; then
     echo "[verify] STILL_RUNNING (re-run './firefly.sh verify --full-poll')"
     exit 10
@@ -39,12 +39,12 @@ fi
 
 "$REPO_ROOT/scripts/device-net.sh" --start >/dev/null
 init_scratch
-cat > "$FIREFLY_SCRATCH/run_42of42.sh" <<'EOF'
+cat > "$FIREFLY_SCRATCH/run_43of43.sh" <<'EOF'
 #!/bin/sh
 export PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
 FAILS=0
 reclaim_mem() {
-  /usr/bin/killall -9 FireflyWireless FireflyMonitor FireflyPlayer FireflyVision FireflyAudioStudio FireflyMediaForge FireflyControlDeck FireflyEdgeServer FireflyBenchLab FireflyReportStudio FireflyVaultHub FireflyNeuralForge FireflySignalLab FireflyRenderStudio FireflyScriptStudio FireflySemanticStudio FireflyOrbitStudio FireflySeismicStudio FireflyAcousticStudio FireflyPlasmaStudio FireflyPhotonicsStudio FireflyQuantumStudio FireflyLatticeStudio FireflyDynamicsStudio FireflySpatialStudio VTDecoderXPCService WallpaperVideoExtension StocksWidget PodcastsWidget WorldClockWidget CalendarWidgetExtension 2>/dev/null || true
+  /usr/bin/killall -9 FireflyWireless FireflyMonitor FireflyPlayer FireflyVision FireflyAudioStudio FireflyMediaForge FireflyControlDeck FireflyEdgeServer FireflyBenchLab FireflyReportStudio FireflyVaultHub FireflyNeuralForge FireflySignalLab FireflyRenderStudio FireflyScriptStudio FireflySemanticStudio FireflyBioChemStudio FireflyOrbitStudio FireflySeismicStudio FireflyAcousticStudio FireflyPlasmaStudio FireflyPhotonicsStudio FireflyQuantumStudio FireflyLatticeStudio FireflyDynamicsStudio FireflySpatialStudio VTDecoderXPCService WallpaperVideoExtension StocksWidget PodcastsWidget WorldClockWidget CalendarWidgetExtension 2>/dev/null || true
   /bin/rm -f /Users/unixnu/Library/Preferences/ByHost/com.apple.loginwindow.* 2>/dev/null || true
   /usr/sbin/purge 2>/dev/null || true
   sleep 1
@@ -95,6 +95,7 @@ run_one PLASMA_STUDIO_APP /usr/local/bin/firefly-plasma-studio --benchmark
 run_one ACOUSTIC_STUDIO_APP /usr/local/bin/firefly-acoustic-studio --benchmark
 run_one SEISMIC_STUDIO_APP /usr/local/bin/firefly-seismic-studio --benchmark
 run_one ORBIT_STUDIO_APP /usr/local/bin/firefly-orbit-studio --benchmark
+run_one BIOCHEM_STUDIO_APP /usr/local/bin/firefly-biochem-studio --benchmark
 run_one AVF /usr/local/bin/firefly-avfoundation-bench
 run_one HDR10VT /usr/local/bin/firefly-hdr10-vt-bench
 run_one UHD4K /usr/local/bin/firefly-4k-codec-bench
@@ -110,25 +111,25 @@ run_one RGA /usr/local/bin/firefly-rga-bench
 run_one NPU /usr/local/bin/firefly-npu-bench
 run_one MALI /usr/local/bin/mali-vk-bench
 /usr/sbin/sysctl debug.firefly_wireless debug.firefly_sensors debug.firefly_dvfs debug.firefly_trng debug.firefly_usb
-[ "$FAILS" -eq 0 ] && echo "ALL_42_OF_42_DONE FAILS=0"
+[ "$FAILS" -eq 0 ] && echo "ALL_43_OF_43_DONE FAILS=0"
 exit "$FAILS"
 EOF
 
-adb -s "$FIREFLY_ADB_SERIAL" push "$FIREFLY_SCRATCH/run_42of42.sh" /private/var/tmp/run_42of42.sh >/dev/null
-adb -s "$FIREFLY_ADB_SERIAL" shell 'pkill -9 -f /private/var/tmp/run_42of42.sh 2>/dev/null || true; chmod 0755 /private/var/tmp/run_42of42.sh; rm -f /private/var/tmp/42of42.log /private/var/tmp/42of42.rc; (/private/var/tmp/run_42of42.sh >/private/var/tmp/42of42.log 2>&1; echo $? >/private/var/tmp/42of42.rc) </dev/null >/dev/null 2>&1 &'
+adb -s "$FIREFLY_ADB_SERIAL" push "$FIREFLY_SCRATCH/run_43of43.sh" /private/var/tmp/run_43of43.sh >/dev/null
+adb -s "$FIREFLY_ADB_SERIAL" shell 'pkill -9 -f /private/var/tmp/run_43of43.sh 2>/dev/null || true; chmod 0755 /private/var/tmp/run_43of43.sh; rm -f /private/var/tmp/43of43.log /private/var/tmp/43of43.rc; (/private/var/tmp/run_43of43.sh >/private/var/tmp/43of43.log 2>&1; echo $? >/private/var/tmp/43of43.rc) </dev/null >/dev/null 2>&1 &'
 if [ "$MODE" = "--full-start" ]; then
-  echo "[verify] Launched detached 42/42 Full-SoC regression on $FIREFLY_ADB_SERIAL (poll via './firefly.sh verify --full-poll')"
+  echo "[verify] Launched detached 43/43 Full-SoC regression on $FIREFLY_ADB_SERIAL (poll via './firefly.sh verify --full-poll')"
   exit 0
 fi
 
 for _ in $(seq 1 60); do
   sleep 4
-  if [ "$(timeout 4 adb -s "$FIREFLY_ADB_SERIAL" shell 'test -f /private/var/tmp/42of42.rc && echo DONE' 2>/dev/null | tr -d '\r\n' || true)" = "DONE" ]; then
+  if [ "$(timeout 4 adb -s "$FIREFLY_ADB_SERIAL" shell 'test -f /private/var/tmp/43of43.rc && echo DONE' 2>/dev/null | tr -d '\r\n' || true)" = "DONE" ]; then
     break
   fi
 done
 "$REPO_ROOT/scripts/device-heal-adb.sh" >/dev/null
-RC="$(adb -s "$FIREFLY_ADB_SERIAL" shell 'cat /private/var/tmp/42of42.rc' | tr -d '\r\n')"
-adb -s "$FIREFLY_ADB_SERIAL" shell "grep -a -E '^--- START|EXIT=|ALL_42_OF_42' /private/var/tmp/42of42.log"
-adb -s "$FIREFLY_ADB_SERIAL" shell 'rm -f /private/var/tmp/run_42of42.sh /private/var/tmp/42of42.log /private/var/tmp/42of42.rc /tmp/firefly_wireless_gui.* /tmp/firefly-wireless-aqua-desktop-hdmi0.png /tmp/firefly_monitor_gui.* /tmp/firefly-monitor-aqua-desktop-hdmi0.png /tmp/firefly_vision_gui.* /tmp/firefly-vision-aqua-desktop-hdmi0.png /tmp/firefly-player-aqua-desktop-hdmi0.png /tmp/firefly_player_gui.* /tmp/firefly_audio_studio_gui.* /tmp/firefly-audio-studio-aqua-desktop-hdmi0.png /tmp/firefly_media_forge_gui.* /tmp/firefly-media-forge-aqua-desktop-hdmi0.png /tmp/firefly_control_deck_gui.* /tmp/firefly-control-deck-aqua-desktop-hdmi0.png /tmp/firefly_signal_lab_gui.* /tmp/firefly-signal-lab-aqua-desktop-hdmi0.png /tmp/firefly_render_studio_gui.* /tmp/firefly-render-studio-aqua-desktop-hdmi0.png /tmp/firefly_script_studio_gui.* /tmp/firefly-script-studio-aqua-desktop-hdmi0.png /tmp/firefly-* /tmp/firefly_*'
+RC="$(adb -s "$FIREFLY_ADB_SERIAL" shell 'cat /private/var/tmp/43of43.rc' | tr -d '\r\n')"
+adb -s "$FIREFLY_ADB_SERIAL" shell "grep -a -E '^--- START|EXIT=|ALL_43_OF_43' /private/var/tmp/43of43.log"
+adb -s "$FIREFLY_ADB_SERIAL" shell 'rm -f /private/var/tmp/run_43of43.sh /private/var/tmp/43of43.log /private/var/tmp/43of43.rc /tmp/firefly_wireless_gui.* /tmp/firefly-wireless-aqua-desktop-hdmi0.png /tmp/firefly_monitor_gui.* /tmp/firefly-monitor-aqua-desktop-hdmi0.png /tmp/firefly_vision_gui.* /tmp/firefly-vision-aqua-desktop-hdmi0.png /tmp/firefly-player-aqua-desktop-hdmi0.png /tmp/firefly_player_gui.* /tmp/firefly_audio_studio_gui.* /tmp/firefly-audio-studio-aqua-desktop-hdmi0.png /tmp/firefly_media_forge_gui.* /tmp/firefly-media-forge-aqua-desktop-hdmi0.png /tmp/firefly_control_deck_gui.* /tmp/firefly-control-deck-aqua-desktop-hdmi0.png /tmp/firefly_signal_lab_gui.* /tmp/firefly-signal-lab-aqua-desktop-hdmi0.png /tmp/firefly_render_studio_gui.* /tmp/firefly-render-studio-aqua-desktop-hdmi0.png /tmp/firefly_script_studio_gui.* /tmp/firefly-script-studio-aqua-desktop-hdmi0.png /tmp/firefly-* /tmp/firefly_*'
 [ "$RC" = "0" ]
