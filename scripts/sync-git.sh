@@ -8,7 +8,14 @@ PUSH_CLONE="${FIREFLY_PUSH_CLONE:-/tmp/unixnu-firefly-rk3588s-push}"
 ACTION="${1:---check}"
 COMMIT_MSG="${2:-}"
 
-[ -d "$PUSH_CLONE/.git" ] || { echo "Push clone missing at $PUSH_CLONE" >&2; exit 2; }
+if ! git -C "$PUSH_CLONE" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+  rm -rf "$PUSH_CLONE"
+  git clone --quiet git@github.com:Amamiyashi0n/unixnu-firefly-rk3588s.git "$PUSH_CLONE"
+fi
+if [ -z "$(git -C "$PUSH_CLONE" config user.email || true)" ]; then
+  git -C "$PUSH_CLONE" config user.name "$(git -C "$PUSH_CLONE" log -1 --format=%an)"
+  git -C "$PUSH_CLONE" config user.email "$(git -C "$PUSH_CLONE" log -1 --format=%ae)"
+fi
 
 # 1. Run full 16-point preflight doctor first!
 "$REPO_ROOT/scripts/preflight.sh"
