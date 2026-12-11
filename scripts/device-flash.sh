@@ -60,7 +60,12 @@ if not already_linux:
         subprocess.Popen(["adb", "-s", adb_ser, "shell", "/sbin/reboot -n -q"],
                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         tw = time.time()
-        while time.time() - tw < 8.0 and os.path.exists(usb_sysfs):
+        sent_reb = False
+        while time.time() - tw < 18.0 and os.path.exists(usb_sysfs):
+            if not sent_reb and time.time() - tw > 2.5:
+                subprocess.Popen(["adb", "-s", adb_ser, "reboot"],
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                sent_reb = True
             time.sleep(0.04)
     uboot_buf = bytearray()
     caught = False
