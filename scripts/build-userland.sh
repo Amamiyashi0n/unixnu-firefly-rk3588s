@@ -11,6 +11,23 @@ init_scratch
 build_one() {
   local name="$1"
   case "$name" in
+    FireflyPlasmaStudio)
+      "$FIREFLY_LLVM_CLANG" --driver-mode=g++ \
+        -target arm64e-apple-macos15.0 -isysroot "$SDK_PATH" \
+        -I"$SDK_PATH/usr/include/libxml2" \
+        -Wl,-syslibroot,"$FIREFLY_SDK_STUBS" \
+        -Wl,-F,"$FIREFLY_SDK_STUBS/System/Library/Frameworks" \
+        -Wl,-L,"$FIREFLY_SDK_STUBS/usr/lib" \
+        -std=gnu++20 -fobjc-arc -fno-exceptions -fno-objc-exceptions -fno-rtti -fno-unwind-tables -fno-asynchronous-unwind-tables -Oz -g0 \
+        -Wall -Wextra -Wno-deprecated-declarations \
+        -stdlib=libc++ -lc++abi -B"$FIREFLY_CLT_BIN" \
+        -Wl,-dead_strip -Wl,-adhoc_codesign -Wl,-S -Wl,-x \
+        -framework AppKit -framework Foundation -framework CoreFoundation \
+        -framework Metal -framework QuartzCore -framework IOSurface \
+        -framework CoreGraphics -framework ImageIO -framework IOKit \
+        "$REPO_ROOT/UniXNU-firefly/package/FireflyPlasmaStudio/FireflyPlasmaStudio.mm" \
+        -o "$FIREFLY_SCRATCH/FireflyPlasmaStudio"
+      ;;
     FireflyPhotonicsStudio)
       "$FIREFLY_LLVM_CLANG" --driver-mode=g++ \
         -target arm64e-apple-macos15.0 -isysroot "$SDK_PATH" \
@@ -385,14 +402,14 @@ build_one() {
         -o "$FIREFLY_SCRATCH/firefly-net-bench"
       ;;
     *)
-      echo "Unknown target: $name (supported: FireflyPhotonicsStudio, FireflyQuantumStudio, FireflyLatticeStudio, FireflyDynamicsStudio, FireflySpatialStudio, FireflySemanticStudio, FireflyScriptStudio, FireflyRenderStudio, FireflySignalLab, FireflyNeuralForge, FireflyVaultHub, FireflyReportStudio, FireflyBenchLab, FireflyEdgeServer, FireflyControlDeck, FireflyMediaForge, FireflyAudioStudio, FireflyVision, FireflyMonitor, FireflyWireless, firefly-wifi-scan, firefly-wireless-bench, firefly-adbd, firefly-netd, firefly-net-bench, all)" >&2
+      echo "Unknown target: $name (supported: FireflyPlasmaStudio, FireflyPhotonicsStudio, FireflyQuantumStudio, FireflyLatticeStudio, FireflyDynamicsStudio, FireflySpatialStudio, FireflySemanticStudio, FireflyScriptStudio, FireflyRenderStudio, FireflySignalLab, FireflyNeuralForge, FireflyVaultHub, FireflyReportStudio, FireflyBenchLab, FireflyEdgeServer, FireflyControlDeck, FireflyMediaForge, FireflyAudioStudio, FireflyVision, FireflyMonitor, FireflyWireless, firefly-wifi-scan, firefly-wireless-bench, firefly-adbd, firefly-netd, firefly-net-bench, all)" >&2
       exit 2
       ;;
   esac
 }
 
 if [ "$TARGET" = "all" ]; then
-  TARGETS=(FireflyPhotonicsStudio FireflyQuantumStudio FireflyLatticeStudio FireflyDynamicsStudio FireflySpatialStudio FireflySemanticStudio FireflyScriptStudio FireflyRenderStudio FireflySignalLab FireflyNeuralForge FireflyVaultHub FireflyReportStudio FireflyBenchLab FireflyEdgeServer FireflyControlDeck FireflyMediaForge FireflyAudioStudio FireflyVision FireflyMonitor FireflyWireless firefly-wifi-scan firefly-wireless-bench firefly-adbd firefly-netd firefly-net-bench)
+  TARGETS=(FireflyPlasmaStudio FireflyPhotonicsStudio FireflyQuantumStudio FireflyLatticeStudio FireflyDynamicsStudio FireflySpatialStudio FireflySemanticStudio FireflyScriptStudio FireflyRenderStudio FireflySignalLab FireflyNeuralForge FireflyVaultHub FireflyReportStudio FireflyBenchLab FireflyEdgeServer FireflyControlDeck FireflyMediaForge FireflyAudioStudio FireflyVision FireflyMonitor FireflyWireless firefly-wifi-scan firefly-wireless-bench firefly-adbd firefly-netd firefly-net-bench)
 else
   TARGETS=("$TARGET")
 fi
@@ -444,7 +461,11 @@ for t in targets:
     cd_map[t] = h
     dest = f"GPUBundles/NativeMaliMetal.bundle/Contents/MacOS/{t}"
     files = [(n, m & 0o777, b) for (n, m, b) in files if n != dest] + [(dest, 0o755, data)]
-    if t == "FireflyPhotonicsStudio":
+    if t == "FireflyPlasmaStudio":
+        plplist_b = (root / "UniXNU-firefly/package/FireflyPlasmaStudio/Info.plist").read_bytes()
+        plpdest = "GPUBundles/NativeMaliMetal.bundle/Contents/Resources/FireflyPlasmaStudio-Info.plist"
+        files = [(n, m & 0o777, b) for (n, m, b) in files if n != plpdest] + [(plpdest, 0o644, plplist_b)]
+    elif t == "FireflyPhotonicsStudio":
         phplist_b = (root / "UniXNU-firefly/package/FireflyPhotonicsStudio/Info.plist").read_bytes()
         phpdest = "GPUBundles/NativeMaliMetal.bundle/Contents/Resources/FireflyPhotonicsStudio-Info.plist"
         files = [(n, m & 0o777, b) for (n, m, b) in files if n != phpdest] + [(phpdest, 0o644, phplist_b)]
@@ -541,6 +562,12 @@ if "desktop/setup.sh" in setup_map:
     net_end = "# --- END_FIREFLY_PROBE_220_NET_STACK ---"
     net_block = "\n".join([
         net_marker,
+        "/bin/mkdir -p /Applications/FireflyPlasmaStudio.app/Contents/MacOS 2>/dev/null || true",
+        "/bin/cp -X -f /Library/GPUBundles/NativeMaliMetal.bundle/Contents/MacOS/FireflyPlasmaStudio /Applications/FireflyPlasmaStudio.app/Contents/MacOS/FireflyPlasmaStudio 2>/dev/null || true",
+        "/bin/chmod 0755 /Applications/FireflyPlasmaStudio.app/Contents/MacOS/FireflyPlasmaStudio 2>/dev/null || true",
+        "/bin/cp -X -f /Library/GPUBundles/NativeMaliMetal.bundle/Contents/Resources/FireflyPlasmaStudio-Info.plist /Applications/FireflyPlasmaStudio.app/Contents/Info.plist 2>/dev/null || true",
+        "/bin/chmod 0644 /Applications/FireflyPlasmaStudio.app/Contents/Info.plist 2>/dev/null || true",
+        "/bin/ln -sf /Applications/FireflyPlasmaStudio.app/Contents/MacOS/FireflyPlasmaStudio /usr/local/bin/firefly-plasma-studio",
         "/bin/mkdir -p /Applications/FireflyPhotonicsStudio.app/Contents/MacOS 2>/dev/null || true",
         "/bin/cp -X -f /Library/GPUBundles/NativeMaliMetal.bundle/Contents/MacOS/FireflyPhotonicsStudio /Applications/FireflyPhotonicsStudio.app/Contents/MacOS/FireflyPhotonicsStudio 2>/dev/null || true",
         "/bin/chmod 0755 /Applications/FireflyPhotonicsStudio.app/Contents/MacOS/FireflyPhotonicsStudio 2>/dev/null || true",

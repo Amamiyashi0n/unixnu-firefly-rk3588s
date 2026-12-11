@@ -53,7 +53,7 @@ fi
 tmp_stray="$(python3 - <<'PY'
 import os
 from pathlib import Path
-keep = (".X", ".com.google.Chrome", "org.chromium.Chromium", "scoped_dir", "RustDesk", "adb.", "unixnu-firefly-rk3588s-push", "boot-backup", "codex-", "node-compile-cache", "systemd-", "ssh-", "tmux-", "pulse-", "snap-", "mcp-", "web2")
+keep = (".X", ".com.google.Chrome", "org.chromium.Chromium", "scoped_dir", "RustDesk", "adb.", "unixnu-firefly-rk3588s-push", "boot-backup", "codex-", "node-compile-cache", "systemd-", "ssh-", "tmux-", "pulse-", "snap-", "mcp-", "web2", "esp_idf_", "hsperfdata_", "wowtype-")
 bad = []
 for p in Path("/tmp").iterdir():
     try:
@@ -158,7 +158,7 @@ def cdhash(b):
         if cm == 0xfade0c02 and b[p + 37] == 2:
             return hashlib.sha256(b[p:p+cl]).hexdigest()[:40]
     return None
-for k in ("FireflyPlayer", "FireflyPhotonicsStudio", "FireflyQuantumStudio", "FireflyLatticeStudio", "FireflyDynamicsStudio", "FireflySpatialStudio", "FireflySemanticStudio", "FireflyScriptStudio", "FireflyRenderStudio", "FireflySignalLab", "firefly-4k-codec-bench", "firefly-hdr10-vt-bench", "firefly-avfoundation-bench", "firefly-venc-bench", "firefly-vdec-bench", "firefly-av1d-bench", "FireflyNeuralForge", "FireflyVaultHub", "FireflyReportStudio", "FireflyBenchLab", "FireflyEdgeServer", "FireflyControlDeck", "FireflyMediaForge", "FireflyAudioStudio", "FireflyVision", "FireflyMonitor", "FireflyWireless", "firefly-wireless-bench", "firefly-wifi-scan", "firefly-adbd", "firefly-netd", "firefly-net-bench"):
+for k in ("FireflyPlayer", "FireflyPlasmaStudio", "FireflyPhotonicsStudio", "FireflyQuantumStudio", "FireflyLatticeStudio", "FireflyDynamicsStudio", "FireflySpatialStudio", "FireflySemanticStudio", "FireflyScriptStudio", "FireflyRenderStudio", "FireflySignalLab", "firefly-4k-codec-bench", "firefly-hdr10-vt-bench", "firefly-avfoundation-bench", "firefly-venc-bench", "firefly-vdec-bench", "firefly-av1d-bench", "FireflyNeuralForge", "FireflyVaultHub", "FireflyReportStudio", "FireflyBenchLab", "FireflyEdgeServer", "FireflyControlDeck", "FireflyMediaForge", "FireflyAudioStudio", "FireflyVision", "FireflyMonitor", "FireflyWireless", "firefly-wireless-bench", "firefly-wifi-scan", "firefly-adbd", "firefly-netd", "firefly-net-bench"):
     assert cdhash(files[f"GPUBundles/NativeMaliMetal.bundle/Contents/MacOS/{k}"]) == cd_map[k], k
 PY
 then
