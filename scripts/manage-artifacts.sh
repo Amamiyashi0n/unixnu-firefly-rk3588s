@@ -92,7 +92,7 @@ for p in imgs:
 keep_prefixes = (
     ".X", ".com.google.Chrome", "org.chromium.Chromium", "scoped_dir",
     "RustDesk", "adb.", "unixnu-firefly-rk3588s-push", "boot-backup",
-    "codex-", "node-compile-cache", "systemd-", "ssh-", "tmux-", "pulse-", "snap-", "mcp-", "web2", "esp_idf_", "hsperfdata_", "wowtype-"
+    "codex-", "node-compile-cache", "systemd-", "ssh-", "tmux-", "pulse-", "snap-", "mcp-", "web2", "esp_idf_", "hsperfdata_", "wowtype-", "xauth_"
 )
 for p in sorted(Path("/tmp").iterdir()):
     try:
