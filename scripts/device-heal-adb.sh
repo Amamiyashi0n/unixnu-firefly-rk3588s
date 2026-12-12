@@ -78,5 +78,31 @@ for _ in range(8):
         raise SystemExit(0)
     time.sleep(1.0)
 
+# Stage 2: Single-port USBDEVFS_RESET (0x5514) SE0 bus reset (0 reboots, 0 manual resets)
+print("[heal-adb] Stage 2: Single-port USBDEVFS_RESET (0x5514) soft bus reset...", flush=True)
+subprocess.run(["adb", "kill-server"], check=False, timeout=5)
+time.sleep(0.5)
+for d in glob.glob("/sys/bus/usb/devices/*"):
+    try:
+        vp, pp = os.path.join(d, "idVendor"), os.path.join(d, "idProduct")
+        if os.path.isfile(vp) and os.path.isfile(pp) and open(vp).read().strip() == "2207" and open(pp).read().strip() == "0006":
+            bus = int(open(os.path.join(d, "busnum")).read().strip())
+            dev = int(open(os.path.join(d, "devnum")).read().strip())
+            fd = os.open(f"/dev/bus/usb/{bus:03d}/{dev:03d}", os.O_RDWR)
+            try:
+                fcntl.ioctl(fd, 0x5514, 0)
+            finally:
+                os.close(fd)
+            break
+    except OSError:
+        continue
+time.sleep(3.5)
+subprocess.run(["adb", "start-server"], check=True, timeout=5)
+for _ in range(6):
+    if check_adb():
+        print(f"[heal-adb] {adb_ser} restored non-destructively via USBDEVFS_RESET (0 reboots).")
+        raise SystemExit(0)
+    time.sleep(1.0)
+
 raise SystemExit("ERROR: Failed to heal ADB without reboot")
 PY
