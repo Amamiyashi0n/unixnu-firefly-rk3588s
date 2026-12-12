@@ -113,7 +113,7 @@ if not already_linux:
 
     subprocess.run(["adb", "start-server"], check=False, timeout=5)
     linux_ok = False
-    end = time.time() + 20.0
+    end = time.time() + 28.0
     while time.time() < end:
         ser.read(8192)
         try:
@@ -125,7 +125,7 @@ if not already_linux:
             pass
         time.sleep(0.5)
     if not linux_ok:
-        raise SystemExit("ERROR: Safe Linux ADB did not come online within 20s")
+        raise SystemExit("ERROR: Safe Linux ADB did not come online within 28s")
 
 time.sleep(1.5)
 mnt = subprocess.check_output(["adb", "-s", adb_ser, "shell", "mount | grep mmcblk0p7 || echo SAFE_UNMOUNTED"],
