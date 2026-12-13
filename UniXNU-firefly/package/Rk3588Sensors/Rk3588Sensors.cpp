@@ -619,3 +619,12 @@ extern "C" void firefly_sensors_start(void) {
     thread_deallocate(t);
   }
 }
+
+extern "C" bool firefly_sensors_i2c2_read(uint8_t chip, uint8_t reg, uint8_t *out, unsigned count) {
+  if (!out || count == 0 || count > 8) return false;
+  ensureLocks();
+  IOLockLock(gI2c2Lock);
+  const bool ok = ensureI2c2Locked() && i2c2ReadRegsLocked(chip, reg, out, count);
+  IOLockUnlock(gI2c2Lock);
+  return ok;
+}

@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 //
 // Rk3588Gmac1: Native Synopsys DWC EQoS 4.20a Gigabit Ethernet driver (en0)
-// for Firefly ROC-RK3588S-PC V12 (GMAC1 @ 0xfe1c0000, Realtek RTL8211F-VD PHY).
+// + /dev/rkgmac & sysctl debug.firefly_gmac E2E MAC/DMA Loopback & RTL8211F-VD MDIO Audit.
 
+#include "Rk3588Gmac1.h"
 #include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IODeviceTreeSupport.h>
+#include <kern/clock.h>
 #include <libkern/c++/OSData.h>
 #include <kern/thread.h>
 #include <pexpert/pexpert.h>
@@ -23,6 +25,8 @@
 #include <stdint.h>
 #include <string.h>
 
+#define FF_KCONST __attribute__((section("__DATA_CONST,__const")))
+
 extern "C" {
 #ifndef DLT_EN10MB
 #define DLT_EN10MB 1
@@ -31,16 +35,75 @@ errno_t bpf_attach(ifnet_t interface, u_int32_t data_link_type, u_int32_t header
                    void *send_func, void *tap_func);
 vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 vm_offset_t ml_io_map_wcomb(vm_offset_t phys_addr, vm_size_t size);
+
+struct uio;
+struct proc;
+typedef int32_t dev_t;
+typedef uint32_t uid_t;
+typedef uint32_t gid_t;
+
+typedef int open_close_fcn_t(dev_t dev, int flags, int devtype, struct proc *p);
+typedef int read_write_fcn_t(dev_t dev, struct uio *uio, int ioflag);
+typedef int ioctl_fcn_t(dev_t dev, unsigned long cmd, char *data, int fflag, struct proc *p);
+typedef int stop_fcn_t(void *tp, int rw);
+typedef int reset_fcn_t(int uban);
+typedef int select_fcn_t(dev_t dev, int which, void *wql, struct proc *p);
+typedef int mmap_fcn_t(dev_t dev, int64_t off, int prot);
+typedef void strategy_fcn_t(void *bp);
+
+struct cdevsw {
+  open_close_fcn_t *d_open;
+  open_close_fcn_t *d_close;
+  read_write_fcn_t *d_read;
+  read_write_fcn_t *d_write;
+  ioctl_fcn_t      *d_ioctl;
+  stop_fcn_t       *d_stop;
+  reset_fcn_t      *d_reset;
+  void             *d_ttys;
+  select_fcn_t     *d_select;
+  mmap_fcn_t       *d_mmap;
+  strategy_fcn_t   *d_strategy;
+  void             *d_reserved_1;
+  void             *d_reserved_2;
+  int               d_type;
+};
+
+int cdevsw_add(int index, const struct cdevsw *csw);
+void *devfs_make_node(dev_t dev, int chrblk, uid_t uid, gid_t gid, int perms, const char *fmt, ...);
 }
 
 namespace {
 
-// RK3588S physical bases
-constexpr uint64_t kGmac1Phys  = 0xfe1c0000ULL;
-constexpr uint64_t kPhpGrfPhys = 0xfd5b0000ULL;
+const char FF_KCONST kStrChosen[]     = "/chosen";
+const char FF_KCONST kStrChipId[]     = "unique-chip-id";
+const char FF_KCONST kStrVerLog[]     = "FireflyGmac1: version=0x%08x hwfeat1=0x%08x mac=%02x:%02x:%02x:%02x:%02x:%02x\n";
+const char FF_KCONST kStrSwrTimeout[] = "FireflyGmac1: DMA SWR timeout!\n";
+const char FF_KCONST kStrPhyFound[]   = "FireflyGmac1: PHY found at addr=%d id=0x%04x:0x%04x\n";
+const char FF_KCONST kStrNoPhy[]      = "FireflyGmac1: no PHY found on MDIO\n";
+const char FF_KCONST kStrLinkUp[]     = "FireflyGmac1: LINK UP %u Mbps %s-duplex\n";
+const char FF_KCONST kStrFull[]       = "full";
+const char FF_KCONST kStrHalf[]       = "half";
+const char FF_KCONST kStrLinkDown[]   = "FireflyGmac1: LINK DOWN\n";
+const char FF_KCONST kStrStarting[]   = "FireflyGmac1: starting RK3588S GMAC1 @ 0xfe1c0000\n";
+const char FF_KCONST kStrMapFail[]    = "FireflyGmac1: map/lock failed\n";
+const char FF_KCONST kStrDmaInv[]     = "FireflyGmac1: DMA invalid bus=0x%llx len=%llu\n";
+const char FF_KCONST kStrDmaFail[]    = "FireflyGmac1: DMA alloc failed (and static low-4G map failed)\n";
+const char FF_KCONST kStrDmaStatic[]  = "FireflyGmac1: using static low-4G wcomb DMA @ 0x%llx (%u B)\n";
+const char FF_KCONST kStrIfName[]     = "en";
+const char FF_KCONST kStrIfAllocErr[] = "FireflyGmac1: ifnet_allocate_extended failed (%d)\n";
+const char FF_KCONST kStrIfAttErr[]   = "FireflyGmac1: ifnet_attach failed (%d)\n";
+const char FF_KCONST kStrAttached[]   = "FireflyGmac1: attached en0 (mac=%02x:%02x:%02x:%02x:%02x:%02x dma=0x%08x)\n";
+const char FF_KCONST kStrBootArg[]    = "ethernet";
+const char FF_KCONST kStrDevName[]    = "rkgmac";
+const char FF_KCONST kStrSysctlFmt[]  =
+    "ready=%u ver=0x%08x hwf1=0x%08x phy_addr=%d phy_id=0x%08x link=%u speed=%u duplex=%u "
+    "dma=0x%08x tx_pkts=%llu rx_pkts=%llu loop_frames=%u loop_mbps=%u loop_mism=%u";
+const uint8_t FF_KCONST kBcast[6]     = { 0xff, 0xff, 0xff, 0xff, 0xff, 0xff };
+
+constexpr uint64_t kGmac1Phys     = 0xfe1c0000ULL;
+constexpr uint64_t kPhpGrfPhys    = 0xfd5b0000ULL;
 constexpr uint32_t kPhpGrfClkCon1 = 0x0070;
 
-// DWC EQoS 4.20a registers
 constexpr uint32_t kMAC_CONFIG        = 0x0000;
 constexpr uint32_t kMAC_PACKET_FILTER = 0x0008;
 constexpr uint32_t kMAC_Q0_TX_FCTRL   = 0x0070;
@@ -74,18 +137,16 @@ constexpr uint32_t kDMA_CH0_RX_RLEN   = 0x1130;
 constexpr uint32_t kDMA_CH0_INTR_EN   = 0x1134;
 constexpr uint32_t kDMA_CH0_STATUS    = 0x1160;
 
-// Descriptor ring layout in a single 256 KiB DMA block (< 4 GiB)
 constexpr uint32_t kTxCount      = 32;
 constexpr uint32_t kRxCount      = 32;
-constexpr uint32_t kDescStride   = 64;   // 1 cache line per descriptor (DSL = (64-16)/8 = 6)
+constexpr uint32_t kDescStride   = 64;
 constexpr uint32_t kBufSize      = 2048;
 constexpr uint32_t kOffTxDesc    = 0x0000;
 constexpr uint32_t kOffRxDesc    = 0x0800;
 constexpr uint32_t kOffTxBufs    = 0x1000;
-constexpr uint32_t kOffRxBufs    = kOffTxBufs + kTxCount * kBufSize; // 0x11000
+constexpr uint32_t kOffRxBufs    = kOffTxBufs + kTxCount * kBufSize;
 constexpr uint32_t kDmaTotalSize = 256 * 1024;
 
-// Descriptor bits
 constexpr uint32_t kTDES2_IOC      = (1u << 31);
 constexpr uint32_t kTDES3_OWN      = (1u << 31);
 constexpr uint32_t kTDES3_FD       = (1u << 29);
@@ -116,12 +177,18 @@ struct GmacState {
   uint32_t  dmaBus;
 
   IOLock   *txLock;
+  IOLock   *ioctlLock;
   uint32_t  txHead;
   uint32_t  rxCur;
 
   int       phyAddr;
+  uint32_t  phyId;
+  uint32_t  phyBmcr;
+  uint32_t  phyBmsr;
+  uint32_t  macVersion;
+  uint32_t  hwFeature1;
   bool      linkUp;
-  uint32_t  speed;      // 10, 100, 1000
+  uint32_t  speed;
   bool      fullDuplex;
   uint8_t   mac[6];
 
@@ -133,10 +200,35 @@ struct GmacState {
   uint64_t  txPkts;
   uint64_t  rxDrops;
   uint64_t  txDrops;
+
+  volatile uint32_t ready;
+  volatile uint32_t loopbackMode;
+  uint32_t  lastLoopFrames;
+  uint32_t  lastLoopBytes;
+  uint32_t  lastLoopUs;
+  uint32_t  lastLoopMbps;
+  uint32_t  lastLoopMism;
 };
 
 static GmacState gNet = {};
 static bool gNetStarted = false;
+
+uint64_t nowUs() {
+  uint64_t ns = 0;
+  absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+  return ns / 1000ULL;
+}
+
+uint32_t crc32Update(uint32_t crc, const uint8_t *p, uint32_t n) {
+  crc = ~crc;
+  for (uint32_t i = 0; i < n; ++i) {
+    crc ^= p[i];
+    for (unsigned b = 0; b < 8; ++b) {
+      crc = (crc >> 1) ^ (0xedb88320u & (0u - (crc & 1u)));
+    }
+  }
+  return ~crc;
+}
 
 inline uint32_t rd32(volatile uint32_t *base, uint32_t off) {
   uint32_t v = base[off / 4];
@@ -203,15 +295,29 @@ int mdioRead(int phy, uint32_t reg) {
   return -1;
 }
 
+bool mdioWrite(int phy, uint32_t reg, uint16_t data) {
+  for (int i = 0; i < 2000; ++i) {
+    if ((rd32(gNet.gmac, kMAC_MDIO_ADDR) & 1u) == 0) break;
+    IODelay(10);
+  }
+  wr32(gNet.gmac, kMAC_MDIO_DATA, data);
+  uint32_t val = (static_cast<uint32_t>(phy) << 21) | (reg << 16) | (1u << 8) | (1u << 2) | 1u;
+  wr32(gNet.gmac, kMAC_MDIO_ADDR, val);
+  for (int i = 0; i < 2000; ++i) {
+    if ((rd32(gNet.gmac, kMAC_MDIO_ADDR) & 1u) == 0) return true;
+    IODelay(10);
+  }
+  return false;
+}
+
 void setGmac1RgmiiClock(uint32_t speed) {
-  // PHP_GRF_CLK_CON1 (+0x0070), GMAC1 (id=1): bits 7,8 with hiword write mask bits 23,24
   uint32_t v = 0;
   if (speed == 1000) {
-    v = (1u << 23) | (1u << 24);                        // RGMII_125: clr 7, clr 8
+    v = (1u << 23) | (1u << 24);
   } else if (speed == 100) {
-    v = (1u << 23) | (1u << 24) | (1u << 7) | (1u << 8); // RGMII_25:  set 7, set 8
+    v = (1u << 23) | (1u << 24) | (1u << 7) | (1u << 8);
   } else {
-    v = (1u << 23) | (1u << 24) | (1u << 8);             // RGMII_2_5: clr 7, set 8
+    v = (1u << 23) | (1u << 24) | (1u << 8);
   }
   wr32(gNet.phpGrf, kPhpGrfClkCon1, v);
 }
@@ -219,12 +325,12 @@ void setGmac1RgmiiClock(uint32_t speed) {
 void applyLinkConfig(uint32_t speed, bool fullDuplex) {
   uint32_t cfg = rd32(gNet.gmac, kMAC_CONFIG);
   if (speed == 1000) {
-    cfg &= ~((1u << 15) | (1u << 14)); // PS=0, FES=0
+    cfg &= ~((1u << 15) | (1u << 14));
   } else if (speed == 100) {
-    cfg |= (1u << 15) | (1u << 14);    // PS=1, FES=1
+    cfg |= (1u << 15) | (1u << 14);
   } else {
     cfg |= (1u << 15);
-    cfg &= ~(1u << 14);                // PS=1, FES=0
+    cfg &= ~(1u << 14);
   }
   if (fullDuplex) cfg |= (1u << 13);
   else cfg &= ~(1u << 13);
@@ -265,8 +371,8 @@ void readMacAddress() {
   }
   gNet.mac[0] = 0x02; gNet.mac[1] = 0x52; gNet.mac[2] = 0x4b;
   gNet.mac[3] = 0x35; gNet.mac[4] = 0x88; gNet.mac[5] = 0x01;
-  if (IORegistryEntry *chosen = IORegistryEntry::fromPath("/chosen", gIODTPlane)) {
-    if (OSData *cid = OSDynamicCast(OSData, chosen->getProperty("unique-chip-id"))) {
+  if (IORegistryEntry *chosen = IORegistryEntry::fromPath(kStrChosen, gIODTPlane)) {
+    if (OSData *cid = OSDynamicCast(OSData, chosen->getProperty(kStrChipId))) {
       if (cid->getLength() >= 4) {
         const uint8_t *p = static_cast<const uint8_t *>(cid->getBytesNoCopy());
         gNet.mac[2] = p[0]; gNet.mac[3] = p[1]; gNet.mac[4] = p[2]; gNet.mac[5] = p[3];
@@ -288,37 +394,34 @@ bool hwInit() {
   readMacAddress();
   uint32_t ver = rd32(gNet.gmac, kMAC_VERSION);
   uint32_t hwf1 = rd32(gNet.gmac, kMAC_HW_FEATURE1);
-  IOLog("FireflyGmac1: version=0x%08x hwfeat1=0x%08x mac=%02x:%02x:%02x:%02x:%02x:%02x\n",
-        ver, hwf1, gNet.mac[0], gNet.mac[1], gNet.mac[2], gNet.mac[3], gNet.mac[4], gNet.mac[5]);
+  gNet.macVersion = ver;
+  gNet.hwFeature1 = hwf1;
+  IOLog(kStrVerLog, ver, hwf1, gNet.mac[0], gNet.mac[1], gNet.mac[2], gNet.mac[3], gNet.mac[4], gNet.mac[5]);
 
-  // 1. DMA software reset
   wr32(gNet.gmac, kDMA_MODE, 1u);
   for (int i = 0; i < 500; ++i) {
     if ((rd32(gNet.gmac, kDMA_MODE) & 1u) == 0) break;
     IOSleep(1);
   }
   if (rd32(gNet.gmac, kDMA_MODE) & 1u) {
-    IOLog("FireflyGmac1: DMA SWR timeout!\n");
+    IOLog(kStrSwrTimeout);
     return false;
   }
 
-  // 2. 1us tick counter (125 MHz CSR clock)
   wr32(gNet.gmac, kMAC_1US_TIC, 124u);
 
-  // 3. AXI sysbus mode (mixed burst, wr_osr=4, rd_osr=8, BLEN16|8|4)
   uint32_t sbm = rd32(gNet.gmac, kDMA_SYSBUS_MODE);
   sbm &= ~((0xfu << 24) | (0xfu << 16));
   sbm |= (1u << 14) | (4u << 24) | (8u << 16) | (1u << 3) | (1u << 2) | (1u << 1);
   wr32(gNet.gmac, kDMA_SYSBUS_MODE, sbm);
 
-  // 4. DMA Channel 0 control: DSL = (64-16)/8 = 6, PBLX8
   uint32_t ch0 = rd32(gNet.gmac, kDMA_CH0_CTRL);
   ch0 &= ~(0x7u << 18);
   ch0 |= (6u << 18) | (1u << 16);
   wr32(gNet.gmac, kDMA_CH0_CTRL, ch0);
 
   uint32_t txctl = rd32(gNet.gmac, kDMA_CH0_TX_CTRL);
-  txctl |= (1u << 4); // OSP
+  txctl |= (1u << 4);
   wr32(gNet.gmac, kDMA_CH0_TX_CTRL, txctl);
 
   uint32_t rxctl = rd32(gNet.gmac, kDMA_CH0_RX_CTRL);
@@ -326,10 +429,8 @@ bool hwInit() {
   rxctl |= (kBufSize << 1);
   wr32(gNet.gmac, kDMA_CH0_RX_CTRL, rxctl);
 
-  // 5. Freeze MMC counters
   wr32(gNet.gmac, kMMC_CONTROL, (1u << 3) | (1u << 4) | (1u << 5));
 
-  // 6. MTL TXQ0 / RXQ0 store-and-forward + FIFO sizes
   uint32_t txfifo_code = (hwf1 >> 6) & 0x1fu;
   uint32_t rxfifo_code = hwf1 & 0x1fu;
   uint32_t tqs = ((128u << txfifo_code) / 256u) - 1u;
@@ -337,20 +438,16 @@ bool hwInit() {
   wr32(gNet.gmac, kMTL_TXQ0_OPMODE, (tqs << 16) | (2u << 2) | (1u << 1));
   wr32(gNet.gmac, kMTL_RXQ0_OPMODE, (rqs << 20) | (1u << 5) | (1u << 4) | (1u << 3));
 
-  // 7. Flow control & RXQ0 DCB enable
   wr32(gNet.gmac, kMAC_Q0_TX_FCTRL, (0xffffu << 16) | (1u << 1));
   wr32(gNet.gmac, kMAC_RX_FCTRL, 1u);
   wr32(gNet.gmac, kMAC_RXQ_CTRL0, 2u);
 
-  // 8. MAC address & packet filter (accept unicast + broadcast + all multicast)
   writeMacAddress();
-  wr32(gNet.gmac, kMAC_PACKET_FILTER, (1u << 4)); // PM (pass all multicast)
+  wr32(gNet.gmac, kMAC_PACKET_FILTER, (1u << 4));
 
-  // 9. MAC config (BE | DCRS | ACS | CST, default 1000M FD until PHY polled)
   wr32(gNet.gmac, kMAC_CONFIG, (1u << 21) | (1u << 20) | (1u << 18) | (1u << 13) | (1u << 9));
   setGmac1RgmiiClock(1000);
 
-  // 10. Init TX/RX descriptor rings
   bzero(gNet.dmaVirt, kDmaTotalSize);
   dmaCleanInv(gNet.dmaVirt, kDmaTotalSize);
   for (uint32_t i = 0; i < kRxCount; ++i) armRxDesc(i);
@@ -365,24 +462,22 @@ bool hwInit() {
   wr32(gNet.gmac, kDMA_CH0_RX_BASE_HI, 0);
   wr32(gNet.gmac, kDMA_CH0_RX_BASE, rxDescBus(0));
   wr32(gNet.gmac, kDMA_CH0_RX_RLEN, kRxCount - 1);
-  wr32(gNet.gmac, kDMA_CH0_RX_TAIL, rxDescBus(kRxCount - 1));
+  wr32(gNet.gmac, kDMA_CH0_RX_TAIL, rxDescBus(kRxCount));
 
-  // Polling mode (interrupts masked)
   wr32(gNet.gmac, kDMA_CH0_INTR_EN, 0);
 
-  // 11. Start TX/RX DMA and MAC
   wr32(gNet.gmac, kDMA_CH0_TX_CTRL, rd32(gNet.gmac, kDMA_CH0_TX_CTRL) | 1u);
   wr32(gNet.gmac, kDMA_CH0_RX_CTRL, rd32(gNet.gmac, kDMA_CH0_RX_CTRL) | 1u);
-  wr32(gNet.gmac, kMAC_CONFIG, rd32(gNet.gmac, kMAC_CONFIG) | 3u); // TE | RE
+  wr32(gNet.gmac, kMAC_CONFIG, rd32(gNet.gmac, kMAC_CONFIG) | 3u);
 
-  // 12. Probe PHY address
   gNet.phyAddr = -1;
   for (int p = 1; p < 32; ++p) {
     int id1 = mdioRead(p, 2);
     int id2 = mdioRead(p, 3);
     if (id1 > 0 && id1 != 0xffff) {
       gNet.phyAddr = p;
-      IOLog("FireflyGmac1: PHY found at addr=%d id=0x%04x:0x%04x\n", p, id1, id2);
+      gNet.phyId = (static_cast<uint32_t>(id1) << 16) | static_cast<uint32_t>(id2 & 0xffff);
+      IOLog(kStrPhyFound, p, id1, id2);
       break;
     }
   }
@@ -391,9 +486,10 @@ bool hwInit() {
     int id2 = mdioRead(0, 3);
     if (id1 > 0 && id1 != 0xffff) {
       gNet.phyAddr = 0;
-      IOLog("FireflyGmac1: PHY found at addr=0 id=0x%04x:0x%04x\n", id1, id2);
+      gNet.phyId = (static_cast<uint32_t>(id1) << 16) | static_cast<uint32_t>(id2 & 0xffff);
+      IOLog(kStrPhyFound, 0, id1, id2);
     } else {
-      IOLog("FireflyGmac1: no PHY found on MDIO\n");
+      IOLog(kStrNoPhy);
     }
   }
   return true;
@@ -401,9 +497,12 @@ bool hwInit() {
 
 void pollPhyLink() {
   if (gNet.phyAddr < 0) return;
-  (void)mdioRead(gNet.phyAddr, 1); // clear latched link-down
+  int bmcr = mdioRead(gNet.phyAddr, 0);
+  if (bmcr >= 0) gNet.phyBmcr = static_cast<uint32_t>(bmcr);
+  (void)mdioRead(gNet.phyAddr, 1);
   int bmsr = mdioRead(gNet.phyAddr, 1);
   if (bmsr < 0) return;
+  gNet.phyBmsr = static_cast<uint32_t>(bmsr);
   bool up = (bmsr & 0x0004) != 0;
 
   uint32_t spd = 1000;
@@ -437,13 +536,13 @@ void pollPhyLink() {
         ifnet_set_flags(gNet.ifp, IFF_RUNNING, IFF_RUNNING);
         ifnet_touch_lastchange(gNet.ifp);
       }
-      IOLog("FireflyGmac1: LINK UP %u Mbps %s-duplex\n", spd, fd ? "full" : "half");
+      IOLog(kStrLinkUp, spd, fd ? kStrFull : kStrHalf);
     } else {
       if (gNet.ifp) {
         ifnet_set_flags(gNet.ifp, 0, IFF_RUNNING);
         ifnet_touch_lastchange(gNet.ifp);
       }
-      IOLog("FireflyGmac1: LINK DOWN\n");
+      IOLog(kStrLinkDown);
     }
   }
 }
@@ -495,7 +594,7 @@ void deliverRxFrame(const uint8_t *frame, uint32_t len) {
 errno_t gmacIfOutput(ifnet_t ifp, mbuf_t m) {
   if (!m) return 0;
   size_t len = mbuf_pkthdr_len(m);
-  if (len >= 14 && len <= 1522 && gNet.txLock) {
+  if (len >= 14 && len <= 1522 && gNet.txLock && !__atomic_load_n(&gNet.loopbackMode, __ATOMIC_ACQUIRE)) {
     if (gNet.bpfTap && (gNet.bpfMode & BPF_MODE_OUTPUT)) {
       gNet.bpfTap(ifp, m);
     }
@@ -503,7 +602,6 @@ errno_t gmacIfOutput(ifnet_t ifp, mbuf_t m) {
     uint32_t idx = gNet.txHead;
     EqosDesc *d = txDesc(idx);
     dmaCleanInv(d, kDescStride);
-    // Wait briefly if ring slot still owned by DMA
     for (int w = 0; (d->d3 & kTDES3_OWN) && w < 200; ++w) {
       IODelay(10);
       dmaCleanInv(d, kDescStride);
@@ -525,7 +623,7 @@ errno_t gmacIfOutput(ifnet_t ifp, mbuf_t m) {
       dmaCleanInv(d, kDescStride);
 
       gNet.txHead = (idx + 1) % kTxCount;
-      wr32(gNet.gmac, kDMA_CH0_TX_TAIL, txDescBus(gNet.txHead));
+      wr32(gNet.gmac, kDMA_CH0_TX_TAIL, gNet.txHead ? txDescBus(gNet.txHead) : txDescBus(kTxCount));
       ++gNet.txPkts;
       ifnet_stat_increment_out(ifp, 1, static_cast<uint32_t>(len), 0);
     } else {
@@ -538,37 +636,32 @@ errno_t gmacIfOutput(ifnet_t ifp, mbuf_t m) {
 }
 
 errno_t gmacIfIoctl(ifnet_t ifp, unsigned long cmd, void *data) {
-  switch (cmd) {
-    case SIOCGIFMEDIA: {
-      auto *m = static_cast<struct ifmediareq *>(data);
-      uint32_t active = IFM_ETHER | IFM_FDX;
-      if (gNet.speed == 1000) active |= IFM_1000_T;
-      else if (gNet.speed == 100) active |= IFM_100_TX;
-      else active |= IFM_10_T;
-      m->ifm_current = IFM_ETHER | IFM_AUTO;
-      m->ifm_mask = 0;
-      m->ifm_status = IFM_AVALID | (gNet.linkUp ? IFM_ACTIVE : 0);
-      m->ifm_active = gNet.linkUp ? active : (IFM_ETHER | IFM_NONE);
-      m->ifm_count = 1;
-      return 0;
-    }
-    case SIOCSIFFLAGS: {
-      uint16_t flags = ifnet_flags(ifp);
-      uint32_t pf = rd32(gNet.gmac, kMAC_PACKET_FILTER);
-      if (flags & IFF_PROMISC) pf |= 1u;
-      else pf &= ~1u;
-      wr32(gNet.gmac, kMAC_PACKET_FILTER, pf);
-      return 0;
-    }
-    case SIOCSIFMTU:
-    case SIOCADDMULTI:
-    case SIOCDELMULTI:
-    case SIOCSIFADDR:
-    case SIOCSIFMEDIA:
-      return 0;
-    default:
-      return ether_ioctl(ifp, static_cast<uint32_t>(cmd), data);
+  if (cmd == SIOCGIFMEDIA) {
+    auto *m = static_cast<struct ifmediareq *>(data);
+    uint32_t active = IFM_ETHER | IFM_FDX;
+    if (gNet.speed == 1000) active |= IFM_1000_T;
+    else if (gNet.speed == 100) active |= IFM_100_TX;
+    else active |= IFM_10_T;
+    m->ifm_current = IFM_ETHER | IFM_AUTO;
+    m->ifm_mask = 0;
+    m->ifm_status = IFM_AVALID | (gNet.linkUp ? IFM_ACTIVE : 0);
+    m->ifm_active = gNet.linkUp ? active : (IFM_ETHER | IFM_NONE);
+    m->ifm_count = 1;
+    return 0;
   }
+  if (cmd == SIOCSIFFLAGS) {
+    uint16_t flags = ifnet_flags(ifp);
+    uint32_t pf = rd32(gNet.gmac, kMAC_PACKET_FILTER);
+    if (flags & IFF_PROMISC) pf |= 1u;
+    else pf &= ~1u;
+    wr32(gNet.gmac, kMAC_PACKET_FILTER, pf);
+    return 0;
+  }
+  if (cmd == SIOCSIFMTU || cmd == SIOCADDMULTI || cmd == SIOCDELMULTI ||
+      cmd == SIOCSIFADDR || cmd == SIOCSIFMEDIA) {
+    return 0;
+  }
+  return ether_ioctl(ifp, static_cast<uint32_t>(cmd), data);
 }
 
 errno_t gmacSetBpfTap(ifnet_t, bpf_tap_mode mode, bpf_packet_func cb) {
@@ -579,13 +672,221 @@ errno_t gmacSetBpfTap(ifnet_t, bpf_tap_mode mode, bpf_packet_func cb) {
 
 void gmacEventStub(ifnet_t, const struct kev_msg *) {}
 
+int runMacDmaLoopback(FireflyGmacLoopReq *req) {
+  if (!__atomic_load_n(&gNet.ready, __ATOMIC_ACQUIRE) || !gNet.gmac || !gNet.txLock || !gNet.ioctlLock) {
+    return 6;
+  }
+  uint32_t count = req->frame_count ? req->frame_count : 64u;
+  if (count > 256u) count = 256u;
+  uint32_t minB = req->min_frame_bytes ? req->min_frame_bytes : 64u;
+  uint32_t maxB = req->max_frame_bytes ? req->max_frame_bytes : 1514u;
+  if (minB < 64u) minB = 64u;
+  if (maxB > 1514u) maxB = 1514u;
+  if (minB > maxB) minB = maxB;
+  uint32_t seed = req->seed ? req->seed : 0x3588e2e1u;
+
+  IOLockLock(gNet.ioctlLock);
+  __atomic_store_n(&gNet.loopbackMode, 1u, __ATOMIC_RELEASE);
+  IOSleep(4);
+  IOLockLock(gNet.txLock);
+
+  if (gNet.phyAddr >= 0) {
+    int bmcr = mdioRead(gNet.phyAddr, 0);
+    int bmsr = mdioRead(gNet.phyAddr, 1);
+    if (bmcr >= 0) gNet.phyBmcr = static_cast<uint32_t>(bmcr);
+    if (bmsr >= 0) gNet.phyBmsr = static_cast<uint32_t>(bmsr);
+  }
+
+  const uint32_t savedCfg = rd32(gNet.gmac, kMAC_CONFIG);
+  const uint32_t savedPf  = rd32(gNet.gmac, kMAC_PACKET_FILTER);
+
+  int savedBmcr = -1;
+  if (!gNet.linkUp && gNet.phyAddr >= 0) {
+    savedBmcr = mdioRead(gNet.phyAddr, 0);
+    // Enable RTL8211F-VD IEEE 802.3 1000M Full-Duplex Digital PCS Loopback so PHY drives 125 MHz RGMII_RXC!
+    (void)mdioWrite(gNet.phyAddr, 0, 0x4140u);
+    IOSleep(25);
+  }
+  // Select 125 MHz RGMII clock (CRU internal + 125M div) & enable EQoS MAC Internal Loopback (LM = bit 12)
+  wr32(gNet.phpGrf, kPhpGrfClkCon1, (1u << 25) | (1u << 9) | (1u << 23) | (1u << 24));
+  wr32(gNet.gmac, kMAC_PACKET_FILTER, (1u << 31) | 1u); // RA | PR
+  uint32_t lcfg = (savedCfg & ~((7u << 28) | (1u << 15) | (1u << 14))) |
+                  (1u << 21) | (1u << 20) | (1u << 18) | (1u << 13) | (1u << 12) | 3u;
+  wr32(gNet.gmac, kMAC_CONFIG, lcfg);
+  wr32(gNet.gmac, kDMA_CH0_TX_CTRL, rd32(gNet.gmac, kDMA_CH0_TX_CTRL) | 1u);
+  wr32(gNet.gmac, kDMA_CH0_RX_CTRL, rd32(gNet.gmac, kDMA_CH0_RX_CTRL) | 1u);
+  wr32(gNet.gmac, kDMA_CH0_RX_TAIL, rxDescBus(kRxCount));
+  IODelay(100);
+
+  // Drain any pre-existing RX ring entries
+  for (uint32_t b = 0; b < kRxCount; ++b) {
+    EqosDesc *rd = rxDesc(gNet.rxCur);
+    dmaCleanInv(rd, kDescStride);
+    if (rd->d3 & kRDES3_OWN) break;
+    armRxDesc(gNet.rxCur);
+    wr32(gNet.gmac, kDMA_CH0_RX_TAIL, rxDescBus(kRxCount));
+    gNet.rxCur = (gNet.rxCur + 1u) % kRxCount;
+  }
+
+  uint32_t okFrames = 0u, totBytes = 0u, mism = 0u, crcAcc = 0u;
+  const uint32_t span = (maxB - minB) + 1u;
+  const uint64_t t0 = nowUs();
+
+  for (uint32_t f = 0; f < count; ++f) {
+    const uint32_t flen = minB + ((f * 37u) % span);
+    const uint32_t tidx = gNet.txHead;
+    EqosDesc *td = txDesc(tidx);
+    dmaCleanInv(td, kDescStride);
+    for (unsigned w = 0; (td->d3 & kTDES3_OWN) && w < 500u; ++w) {
+      IODelay(4);
+      dmaCleanInv(td, kDescStride);
+    }
+    if (td->d3 & kTDES3_OWN) { ++mism; break; }
+
+    uint8_t *tbuf = txBufVirt(tidx);
+    // Valid Ethernet II + IPv4/UDP test header + xorshift32 deterministic payload
+    for (int m = 0; m < 6; ++m) {
+      tbuf[m] = gNet.mac[m];
+      tbuf[6 + m] = gNet.mac[m];
+    }
+    tbuf[12] = 0x08; tbuf[13] = 0x00;
+    uint32_t s = seed ^ (f * 0x9e3779b9u);
+    for (uint32_t i = 14; i < flen; ++i) {
+      s ^= s << 13; s ^= s >> 17; s ^= s << 5;
+      tbuf[i] = static_cast<uint8_t>(s & 0xffu);
+    }
+    crcAcc = crc32Update(crcAcc, tbuf, flen);
+    dmaCleanInv(tbuf, flen);
+
+    td->d0 = txBufBus(tidx);
+    td->d1 = 0;
+    td->d2 = kTDES2_IOC | flen;
+    __asm__ volatile("dsb st" ::: "memory");
+    td->d3 = kTDES3_OWN | kTDES3_FD | kTDES3_LD | flen;
+    dmaCleanInv(td, kDescStride);
+
+    gNet.txHead = (tidx + 1u) % kTxCount;
+    wr32(gNet.gmac, kDMA_CH0_TX_TAIL, gNet.txHead ? txDescBus(gNet.txHead) : txDescBus(kTxCount));
+
+    // Poll hardware RX descriptor completion
+    bool got = false;
+    for (unsigned w = 0; w < 2000u; ++w) {
+      EqosDesc *rd = rxDesc(gNet.rxCur);
+      dmaCleanInv(rd, kDescStride);
+      const uint32_t r3 = rd->d3;
+      if ((r3 & kRDES3_OWN) == 0u) {
+        uint32_t rxLen = r3 & kRDES3_LEN_MASK;
+        if (rxLen >= flen + 4u) rxLen -= 4u; // strip hardware FCS if present
+        uint8_t *rbuf = rxBufVirt(gNet.rxCur);
+        dmaCleanInv(rbuf, flen);
+        bool match = ((r3 & kRDES3_ES) == 0u) && (rxLen == flen) && (memcmp(rbuf, tbuf, flen) == 0);
+        armRxDesc(gNet.rxCur);
+        wr32(gNet.gmac, kDMA_CH0_RX_TAIL, rxDescBus(kRxCount));
+        gNet.rxCur = (gNet.rxCur + 1u) % kRxCount;
+        uint32_t sts = rd32(gNet.gmac, kDMA_CH0_STATUS);
+        if (sts & 0xffffu) wr32(gNet.gmac, kDMA_CH0_STATUS, sts & 0xffffu);
+        if (match) {
+          ++okFrames;
+          totBytes += flen;
+        } else {
+          ++mism;
+        }
+        got = true;
+        break;
+      }
+      IODelay(2);
+    }
+    if (!got) ++mism;
+  }
+
+  uint64_t dt = nowUs() - t0;
+  if (dt == 0ULL) dt = 1ULL;
+  const uint32_t mbps = static_cast<uint32_t>((static_cast<uint64_t>(totBytes) * 8ULL) / dt);
+
+  // Restore live en0 MAC, PHY auto-neg & RGMII IO clock cleanly
+  wr32(gNet.gmac, kMAC_CONFIG, savedCfg);
+  wr32(gNet.gmac, kMAC_PACKET_FILTER, savedPf);
+  wr32(gNet.phpGrf, kPhpGrfClkCon1, (1u << 25));
+  if (savedBmcr >= 0 && gNet.phyAddr >= 0) {
+    (void)mdioWrite(gNet.phyAddr, 0, static_cast<uint16_t>((savedBmcr & ~0x4000) | 0x1000));
+  }
+  if (gNet.linkUp) applyLinkConfig(gNet.speed, gNet.fullDuplex);
+  else setGmac1RgmiiClock(1000);
+
+  gNet.lastLoopFrames = okFrames;
+  gNet.lastLoopBytes  = totBytes;
+  gNet.lastLoopUs     = static_cast<uint32_t>(dt);
+  gNet.lastLoopMbps   = mbps;
+  gNet.lastLoopMism   = mism;
+
+  IOLockUnlock(gNet.txLock);
+  __atomic_store_n(&gNet.loopbackMode, 0u, __ATOMIC_RELEASE);
+  IOLockUnlock(gNet.ioctlLock);
+
+  req->rx_ok_frames    = okFrames;
+  req->total_bytes     = totBytes;
+  req->elapsed_us      = static_cast<uint32_t>(dt);
+  req->throughput_mbps = mbps;
+  req->mismatches      = mism;
+  req->payload_crc32   = crcAcc;
+  return (mism == 0u && okFrames == count) ? 0 : 5;
+}
+
+int gmacDevOpenClose(dev_t, int, int, struct proc *) { return 0; }
+int gmacDevReadWrite(dev_t, struct uio *, int) { return 19; }
+int gmacDevStop(void *, int) { return 0; }
+int gmacDevReset(int) { return 0; }
+int gmacDevSelect(dev_t, int, void *, struct proc *) { return 19; }
+int gmacDevMmap(dev_t, int64_t, int) { return 19; }
+void gmacDevStrategy(void *) {}
+
+int gmacDevIoctl(dev_t, unsigned long cmd, char *data, int, struct proc *) {
+  if (!data) return 22;
+  if (cmd == FIREFLY_GMAC_IOC_INFO) {
+    auto *info = reinterpret_cast<FireflyGmacInfo *>(data);
+    bzero(info, sizeof(*info));
+    info->magic            = FIREFLY_GMAC_MAGIC;
+    info->ready            = __atomic_load_n(&gNet.ready, __ATOMIC_ACQUIRE);
+    info->mac_version      = gNet.macVersion;
+    info->hw_feature1      = gNet.hwFeature1;
+    info->phy_addr         = gNet.phyAddr;
+    info->phy_id           = gNet.phyId;
+    info->phy_bmcr         = gNet.phyBmcr;
+    info->phy_bmsr         = gNet.phyBmsr;
+    info->link_up          = gNet.linkUp ? 1u : 0u;
+    info->speed_mbps       = gNet.speed ? gNet.speed : 1000u;
+    info->full_duplex      = gNet.fullDuplex ? 1u : 0u;
+    info->dma_phys_base    = gNet.dmaBus;
+    memcpy(info->mac_addr, gNet.mac, 6);
+    info->tx_pkts          = gNet.txPkts;
+    info->rx_pkts          = gNet.rxPkts;
+    info->last_loop_frames = gNet.lastLoopFrames;
+    info->last_loop_bytes  = gNet.lastLoopBytes;
+    info->last_loop_us     = gNet.lastLoopUs;
+    info->last_loop_mbps   = gNet.lastLoopMbps;
+    info->last_loop_mism   = gNet.lastLoopMism;
+    return 0;
+  }
+  if (cmd == FIREFLY_GMAC_IOC_LOOPBACK) {
+    return runMacDmaLoopback(reinterpret_cast<FireflyGmacLoopReq *>(data));
+  }
+  return 25;
+}
+
+const struct cdevsw FF_KCONST gRkgmacCdevsw = {
+  gmacDevOpenClose, gmacDevOpenClose, gmacDevReadWrite, gmacDevReadWrite,
+  gmacDevIoctl, gmacDevStop, gmacDevReset, nullptr,
+  gmacDevSelect, gmacDevMmap, gmacDevStrategy, nullptr, nullptr, 0
+};
+
 void gmacPollThread(void *, wait_result_t) {
-  IOLog("FireflyGmac1: starting RK3588S GMAC1 @ 0xfe1c0000\n");
-  gNet.txLock = IOLockAlloc();
-  gNet.gmac   = reinterpret_cast<volatile uint32_t *>(ml_io_map(kGmac1Phys, 0x4000));
-  gNet.phpGrf = reinterpret_cast<volatile uint32_t *>(ml_io_map(kPhpGrfPhys, 0x1000));
-  if (!gNet.txLock || !gNet.gmac || !gNet.phpGrf) {
-    IOLog("FireflyGmac1: map/lock failed\n");
+  IOLog(kStrStarting);
+  gNet.txLock    = IOLockAlloc();
+  gNet.ioctlLock = IOLockAlloc();
+  gNet.gmac      = reinterpret_cast<volatile uint32_t *>(ml_io_map(kGmac1Phys, 0x4000));
+  gNet.phpGrf    = reinterpret_cast<volatile uint32_t *>(ml_io_map(kPhpGrfPhys, 0x1000));
+  if (!gNet.txLock || !gNet.ioctlLock || !gNet.gmac || !gNet.phpGrf) {
+    IOLog(kStrMapFail);
     return;
   }
 
@@ -598,7 +899,7 @@ void gmacPollThread(void *, wait_result_t) {
     uint64_t bus = gNet.dmaMem->getPhysicalSegment(0, &len, kIOMemoryMapperNone);
     gNet.dmaVirt = static_cast<uint8_t *>(gNet.dmaMem->getBytesNoCopy());
     if (!gNet.dmaVirt || !bus || len < kDmaTotalSize || bus + kDmaTotalSize > 0x100000000ULL) {
-      IOLog("FireflyGmac1: DMA invalid bus=0x%llx len=%llu\n", (unsigned long long)bus, (unsigned long long)len);
+      IOLog(kStrDmaInv, (unsigned long long)bus, (unsigned long long)len);
       return;
     }
     gNet.dmaBus = static_cast<uint32_t>(bus);
@@ -606,23 +907,22 @@ void gmacPollThread(void *, wait_result_t) {
     constexpr uint64_t kLowStaticGmacPhys = 0x30300000ULL;
     vm_offset_t mapped = ml_io_map_wcomb(static_cast<vm_offset_t>(kLowStaticGmacPhys), kDmaTotalSize);
     if (!mapped) {
-      IOLog("FireflyGmac1: DMA alloc failed (and static low-4G map failed)\n");
+      IOLog(kStrDmaFail);
       return;
     }
     gNet.dmaVirt = reinterpret_cast<uint8_t *>(mapped);
     gNet.dmaBus = static_cast<uint32_t>(kLowStaticGmacPhys);
-    IOLog("FireflyGmac1: using static low-4G wcomb DMA @ 0x%llx (%u B)\n", (unsigned long long)kLowStaticGmacPhys, kDmaTotalSize);
+    IOLog(kStrDmaStatic, (unsigned long long)kLowStaticGmacPhys, kDmaTotalSize);
   }
 
   if (!hwInit()) return;
 
-  // Register BSD en0 via ifnet_allocate_extended
   struct ifnet_init_eparams ep;
   bzero(&ep, sizeof(ep));
   ep.ver = IFNET_INIT_CURRENT_VERSION;
   ep.len = sizeof(ep);
   ep.flags = IFNET_INIT_LEGACY | IFNET_INIT_NX_NOAUTO;
-  ep.name = "en";
+  ep.name = kStrIfName;
   ep.unit = 0;
   ep.family = IFNET_FAMILY_ETHERNET;
   ep.subfamily = IFNET_SUBFAMILY_ANY;
@@ -636,14 +936,13 @@ void gmacPollThread(void *, wait_result_t) {
   ep.ioctl = gmacIfIoctl;
   ep.event = gmacEventStub;
   ep.set_bpf_tap = gmacSetBpfTap;
-  static const uint8_t kBcast[6] = { 0xff, 0xff, 0xff, 0xff, 0xff, 0xff };
   ep.broadcast_addr = kBcast;
   ep.broadcast_len = 6;
 
   ifnet_t ifp = nullptr;
   errno_t e = ifnet_allocate_extended(&ep, &ifp);
   if (e || !ifp) {
-    IOLog("FireflyGmac1: ifnet_allocate_extended failed (%d)\n", e);
+    IOLog(kStrIfAllocErr, e);
     return;
   }
   ifnet_set_mtu(ifp, 1500);
@@ -654,22 +953,27 @@ void gmacPollThread(void *, wait_result_t) {
   ifnet_set_eflags(ifp, IFEF_ENQUEUE_MULTI, IFEF_ENQUEUE_MULTI);
   e = ifnet_attach(ifp, nullptr);
   if (e) {
-    IOLog("FireflyGmac1: ifnet_attach failed (%d)\n", e);
+    IOLog(kStrIfAttErr, e);
     ifnet_release(ifp);
     return;
   }
   ifnet_set_lladdr(ifp, gNet.mac, 6);
   bpf_attach(ifp, DLT_EN10MB, 14, nullptr, nullptr);
   gNet.ifp = ifp;
-  IOLog("FireflyGmac1: attached en0 (mac=%02x:%02x:%02x:%02x:%02x:%02x dma=0x%08x)\n",
-        gNet.mac[0], gNet.mac[1], gNet.mac[2], gNet.mac[3], gNet.mac[4], gNet.mac[5], gNet.dmaBus);
+  __atomic_store_n(&gNet.ready, 1u, __ATOMIC_RELEASE);
+  IOLog(kStrAttached, gNet.mac[0], gNet.mac[1], gNet.mac[2], gNet.mac[3], gNet.mac[4], gNet.mac[5], gNet.dmaBus);
 
   pollPhyLink();
 
   uint32_t tick = 0;
   while (true) {
+    if (__atomic_load_n(&gNet.loopbackMode, __ATOMIC_ACQUIRE)) {
+      IOSleep(2);
+      continue;
+    }
     bool didWork = false;
     for (uint32_t budget = 0; budget < kRxCount; ++budget) {
+      if (__atomic_load_n(&gNet.loopbackMode, __ATOMIC_ACQUIRE)) break;
       uint32_t idx = gNet.rxCur;
       EqosDesc *d = rxDesc(idx);
       dmaCleanInv(d, kDescStride);
@@ -680,7 +984,7 @@ void gmacPollThread(void *, wait_result_t) {
       if ((rdes3 & kRDES3_CTXT) == 0 && (rdes3 & kRDES3_FD) && (rdes3 & kRDES3_LD) && (rdes3 & kRDES3_ES) == 0) {
         uint32_t flen = rdes3 & kRDES3_LEN_MASK;
         if (flen >= 18 && flen <= 1526) {
-          flen -= 4; // strip FCS
+          flen -= 4;
           uint8_t *buf = rxBufVirt(idx);
           dmaCleanInv(buf, flen);
           deliverRxFrame(buf, flen);
@@ -691,18 +995,17 @@ void gmacPollThread(void *, wait_result_t) {
       gNet.rxCur = (idx + 1) % kRxCount;
     }
 
-    // Clear DMA status bits if any (RBU recovery)
     uint32_t sts = rd32(gNet.gmac, kDMA_CH0_STATUS);
-    if (sts & (1u << 7)) { // RBU
+    if (sts & (1u << 7)) {
       wr32(gNet.gmac, kDMA_CH0_STATUS, sts & 0xffffu);
       wr32(gNet.gmac, kDMA_CH0_RX_TAIL, rxDescBus((gNet.rxCur + kRxCount - 1) % kRxCount));
     }
 
     if (!didWork) {
       IOSleep(2);
-      if (++tick >= 250) { // ~500 ms
+      if (++tick >= 250) {
         tick = 0;
-        pollPhyLink();
+        if (!__atomic_load_n(&gNet.loopbackMode, __ATOMIC_ACQUIRE)) pollPhyLink();
       }
     }
   }
@@ -710,14 +1013,38 @@ void gmacPollThread(void *, wait_result_t) {
 
 } // namespace
 
+extern "C" void firefly_gmac1_register_dev(void) {
+  static volatile int registered = 0;
+  if (__atomic_exchange_n(&registered, 1, __ATOMIC_ACQ_REL) != 0) return;
+  int major = cdevsw_add(-1, &gRkgmacCdevsw);
+  if (major >= 0) {
+    (void)devfs_make_node((major << 24) | 0, 0, 0, 0, 0666, kStrDevName);
+  }
+}
+
 extern "C" void firefly_gmac1_start(void) {
   if (gNetStarted) return;
   uint32_t en = 1;
-  PE_parse_boot_argn("ethernet", &en, sizeof(en));
+  PE_parse_boot_argn(kStrBootArg, &en, sizeof(en));
   if (!en) return;
   gNetStarted = true;
   thread_t th = nullptr;
   if (kernel_thread_start(gmacPollThread, nullptr, &th) == KERN_SUCCESS && th) {
     thread_deallocate(th);
   }
+}
+
+extern "C" size_t firefly_gmac_format(char *buf, size_t cap) {
+  if (!buf || cap < 64) return 0;
+  int n = snprintf(
+      buf, cap, kStrSysctlFmt,
+      __atomic_load_n(&gNet.ready, __ATOMIC_RELAXED),
+      gNet.macVersion, gNet.hwFeature1, gNet.phyAddr, gNet.phyId,
+      gNet.linkUp ? 1u : 0u, gNet.speed ? gNet.speed : 1000u, gNet.fullDuplex ? 1u : 0u,
+      gNet.dmaBus,
+      static_cast<unsigned long long>(gNet.txPkts),
+      static_cast<unsigned long long>(gNet.rxPkts),
+      gNet.lastLoopFrames, gNet.lastLoopMbps, gNet.lastLoopMism);
+  if (n < 0) return 0;
+  return static_cast<size_t>(n) < cap ? static_cast<size_t>(n) : (cap - 1);
 }

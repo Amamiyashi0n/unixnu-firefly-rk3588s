@@ -1,0 +1,57 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// firefly-usb-bench.c: End-to-End 5-Controller USB Host Audit (xHCI 1.10 + EHCI0/1 + OHCI0/1) & TRB DMA Latency Test
+#include <fcntl.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <sys/sysctl.h>
+#include <unistd.h>
+#include "Rk3588UsbHost.h"
+
+int main(void) {
+  int fd = open("/dev/rkusb", O_RDWR);
+  if (fd < 0) {
+    perror("open(/dev/rkusb)");
+    return 1;
+  }
+  FireflyUsbInfo info;
+  memset(&info, 0, sizeof(info));
+  if (ioctl(fd, FIREFLY_USB_IOC_INFO, &info) != 0) {
+    perror("FIREFLY_USB_IOC_INFO");
+    close(fd);
+    return 2;
+  }
+  if (info.magic != FIREFLY_USB_MAGIC || info.controller_mask != 0x1fu ||
+      !info.xhci_ready || !info.ehci1_companion_safe) {
+    fprintf(stderr, "USB5 info invalid: magic=0x%08x mask=0x%x xhci=%u ehci1_safe=%u\n",
+            info.magic, info.controller_mask, info.xhci_ready, info.ehci1_companion_safe);
+    close(fd);
+    return 3;
+  }
+
+  FireflyUsbTrbBenchReq req;
+  memset(&req, 0, sizeof(req));
+  req.iters = 64u;
+  if (ioctl(fd, FIREFLY_USB_IOC_TRB_BENCH, &req) != 0) {
+    perror("FIREFLY_USB_IOC_TRB_BENCH");
+    close(fd);
+    return 4;
+  }
+  close(fd);
+
+  char sbuf[768];
+  memset(sbuf, 0, sizeof(sbuf));
+  size_t slen = sizeof(sbuf) - 1;
+  int sc_ok = (sysctlbyname("debug.firefly_usb", sbuf, &slen, NULL, 0) == 0 && slen > 0);
+
+  printf("[firefly-usb-bench] controllers=5/5(mask=0x%02x) xHCI(snpsid=0x%08x,ver=0x%04x) EHCI0(0x%04x) OHCI0(0x%02x) EHCI1(0x%04x,safe=%u) OHCI1(0x%02x,ctl=0x%08x)\n",
+         info.controller_mask, info.snpsid, info.hci_ver, info.ehci0_hciver, info.ohci0_rev,
+         info.ehci1_hciver, info.ehci1_companion_safe, info.ohci1_rev, info.ohci1_control);
+  printf("[firefly-usb-bench] XHCI_TRB_DMA completed=%u/%u elapsed_us=%u avg_rtt_ns=%u trbs_per_sec=%u sysctl_ok=%d\n",
+         req.completed, req.iters, req.elapsed_us, req.avg_rtt_ns, req.trbs_per_sec, sc_ok);
+
+  if (req.completed != 64u || !sc_ok) return 5;
+  printf("FIREFLY_USB5_E2E_PASS\n");
+  return 0;
+}

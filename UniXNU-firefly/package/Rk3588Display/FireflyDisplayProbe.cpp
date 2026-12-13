@@ -27,6 +27,13 @@ extern "C" void mali_start(void);
 extern "C" void firefly_usb_adb_start(void);
 extern "C" void firefly_gmac1_start(void);
 extern "C" void firefly_audio_start(void);
+extern "C" void firefly_pciesata_start(void);
+extern "C" void firefly_sdmmc_start(void);
+extern "C" void firefly_spdif_start(void);
+extern "C" void firefly_vdpu121_start(void);
+extern "C" void firefly_typecdp_start(void);
+extern "C" void firefly_vi_start(void);
+extern "C" void firefly_boardio_start(void);
 extern "C" void firefly_sensors_start(void);
 extern "C" void rk3588_dvfs_start(void);
 extern "C" void firefly_trng_start(void);
@@ -610,5 +617,12 @@ void native_legacy_display_late_probe(void) {
     firefly_av1d_start();
     firefly_wireless_start();
     firefly_audio_start();
+    firefly_pciesata_start();
+    firefly_sdmmc_start();
+    firefly_spdif_start();
+    firefly_vdpu121_start();
+    firefly_typecdp_start();
+    firefly_vi_start();
+    firefly_boardio_start();
 }
 }

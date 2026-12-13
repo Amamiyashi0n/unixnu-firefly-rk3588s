@@ -1,37 +1,1067 @@
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+index 240bbf6..c8381f6 100644
 --- a/bsd/kern/kern_exec.c
 +++ b/bsd/kern/kern_exec.c
-@@ -7598,8 +7598,9 @@
+@@ -186,7 +186,7 @@
+ 
+ #include "kern_exec_internal.h"
+ 
+-#include <CodeSignature/Entitlements.h>
++#include <CoreEntitlements/CoreEntitlements.h>
+ 
+ #include <mach/exclaves.h>
+ 
+@@ -2285,6 +2285,9 @@ struct execsw {
+  *	<ex_imgact>:???			[anything an imgact can return]
+  *	EDEADLK				Process is being terminated
+  */
++static bool firefly_shell_enabled = false;
++#define IMGPF_FIREFLY_SKIP_MAC 0x04000000
++
+ static int
+ exec_activate_image(struct image_params *imgp)
+ {
+@@ -2293,6 +2296,7 @@ exec_activate_image(struct image_params *imgp)
+ 	int error;
+ 	int resid;
+ 	int once = 1;   /* save SGUID-ness for interpreted files */
++	bool firefly_shell_rc = false;
+ 	int i;
+ 	int itercount = 0;
+ 	proc_t p = vfs_context_proc(imgp->ip_vfs_context);
+@@ -2315,6 +2319,41 @@ exec_activate_image(struct image_params *imgp)
+ 		goto bad_notrans;
+ 	}
+ 
++#if FIREFLY_SOFT_PAUTH
++	/* FIREFLY_APFS_BOOT_UTIL_REDIRECT: volumes/firmlinks already mounted by kernel */
++	if (excpath != NULL &&
++	    strcmp(excpath, "/System/Library/Filesystems/apfs.fs/Contents/Resources/apfs_boot_util") == 0) {
++		printf("FireflyExec: redirecting %s -> /usr/bin/true\n", excpath);
++		excpath = "/usr/bin/true";
++	}
++	if (excpath != NULL &&
++	    (strcmp(excpath, "/usr/libexec/mobileactivationd") == 0 ||
++	     strcmp(excpath, "/usr/libexec/cryptexd") == 0)) {
++		error = EPERM;
++		goto bad_notrans;
++	}
++	if (firefly_shell_enabled && excpath != NULL &&
++	    (strcmp(excpath, "/etc/rc.server") == 0 || strcmp(excpath, "/private/etc/rc.server") == 0)) {
++		firefly_shell_rc = true;
++		imgp->ip_flags |= IMGPF_FIREFLY_SKIP_MAC;
++	}
++	/* FIREFLY_EXEC_TRACE: log GUI/key launches (full trace behind firefly-trace=1) */
++	if (excpath != NULL) {
++		static int firefly_trace_exec = -1;
++		if (firefly_trace_exec < 0) {
++			int v = 0;
++			firefly_trace_exec = (PE_parse_boot_argn("firefly-trace", &v, sizeof(v)) && v) ? 1 : 0;
++		}
++		static uint32_t firefly_exec_count = 0;
++		uint32_t ec = os_atomic_inc_orig(&firefly_exec_count, relaxed);
++		if (firefly_trace_exec || strnstr(excpath, "WindowServer", 256) || strnstr(excpath, "loginwindow", 256) ||
++		    strnstr(excpath, "Language Chooser", 256) || strnstr(excpath, "Setup Assistant", 256) ||
++		    strnstr(excpath, "Finder", 256) || strnstr(excpath, "Dock", 256)) {
++			printf("FireflyExec[%u]: pid=%d %s\n", ec, proc_getpid(p), excpath);
++		}
++	}
++#endif
++
+ 	/* Use excpath, which contains the copyin-ed exec path */
+ 	DTRACE_PROC1(exec, uintptr_t, excpath);
+ 
+@@ -2392,33 +2431,36 @@ encapsulated_binary:
+ 			goto encapsulated_binary;
+ 
+ 		case -3:                /* Interpreter */
++			imgp->ip_flags &= ~IMGPF_FIREFLY_SKIP_MAC;
+ #if CONFIG_MACF
+-			/*
+-			 * Copy the script label for later use. Note that
+-			 * the label can be different when the script is
+-			 * actually read by the interpreter.
+-			 */
+-			if (imgp->ip_scriptlabelp) {
+-				mac_vnode_label_free(imgp->ip_scriptlabelp);
+-				imgp->ip_scriptlabelp = NULL;
+-			}
+-			imgp->ip_scriptlabelp = mac_vnode_label_alloc(NULL);
+-			if (imgp->ip_scriptlabelp == NULL) {
+-				error = ENOMEM;
+-				break;
+-			}
+-			mac_vnode_label_copy(mac_vnode_label(imgp->ip_vp),
+-			    imgp->ip_scriptlabelp);
++			if (!firefly_shell_rc) {
++				/*
++				 * Copy the script label for later use. Note that
++				 * the label can be different when the script is
++				 * actually read by the interpreter.
++				 */
++				if (imgp->ip_scriptlabelp) {
++					mac_vnode_label_free(imgp->ip_scriptlabelp);
++					imgp->ip_scriptlabelp = NULL;
++				}
++				imgp->ip_scriptlabelp = mac_vnode_label_alloc(NULL);
++				if (imgp->ip_scriptlabelp == NULL) {
++					error = ENOMEM;
++					break;
++				}
++				mac_vnode_label_copy(mac_vnode_label(imgp->ip_vp),
++				    imgp->ip_scriptlabelp);
+ 
+-			/*
+-			 * Take a ref of the script vnode for later use.
+-			 */
+-			if (imgp->ip_scriptvp) {
+-				vnode_put(imgp->ip_scriptvp);
+-				imgp->ip_scriptvp = NULLVP;
+-			}
+-			if (vnode_getwithref(imgp->ip_vp) == 0) {
+-				imgp->ip_scriptvp = imgp->ip_vp;
++				/*
++				 * Take a ref of the script vnode for later use.
++				 */
++				if (imgp->ip_scriptvp) {
++					vnode_put(imgp->ip_scriptvp);
++					imgp->ip_scriptvp = NULLVP;
++				}
++				if (vnode_getwithref(imgp->ip_vp) == 0) {
++					imgp->ip_scriptvp = imgp->ip_vp;
++				}
+ 			}
+ #endif
+ 
+@@ -2458,6 +2500,7 @@ encapsulated_binary:
  		}
- 		at += name_padded;
- 		const bool bundle_file = !strncmp(name, "GPUBundles/", sizeof("GPUBundles/") - 1);
+ 	}
+ bad:
++	imgp->ip_flags &= ~IMGPF_FIREFLY_SKIP_MAC;
+ 	proc_transend(p, 0);
+ 
+ bad_notrans:
+@@ -6653,9 +6696,11 @@ exec_check_permissions(struct image_params *imgp)
+ 	}
+ 
+ #if CONFIG_MACF
+-	error = mac_vnode_check_exec(imgp->ip_vfs_context, vp, imgp);
+-	if (error) {
+-		return error;
++	if ((imgp->ip_flags & IMGPF_FIREFLY_SKIP_MAC) == 0) {
++		error = mac_vnode_check_exec(imgp->ip_vfs_context, vp, imgp);
++		if (error) {
++			return error;
++		}
+ 	}
+ #endif
+ 
+@@ -7132,6 +7177,744 @@ create_unix_stack(vm_map_t map, load_result_t* load_result,
+  *		word width of the kernel. Once the self-exec completes, the
+  *		initproc might be different.
+  */
++
++#if FIREFLY_SOFT_PAUTH
++extern int native_emmc_root_trusted(int32_t dev);
++extern int native_emmc_volume_device(const char *uuid, int32_t *dev, char *path, size_t pathSize);
++extern int native_emmc_cache_trusted(int32_t dev);
++extern int native_emmc_os_volume_device(const char *uuid, int32_t *dev, char *path, size_t pathSize);
++extern volatile int firefly_rosv_state;
++extern uint64_t dyld_flags;
++extern void commpage_update_dyld_flags(uint64_t flags);
++
++static int
++firefly_systemos_union(proc_t p, user_addr_t scratch)
++{
++	static const char volume[] = "D0183CE2-0822-4E81-98D1-1950E0D0814C";
++	vnode_t original_root = rootvnode, mounted_root = NULLVP;
++	mount_t root_mount = vnode_mount(original_root);
++	vnode_t device_vnode = vfs_devvp(root_mount);
++	dev_t root_device = device_vnode ? vnode_specrdev(device_vnode) : NODEV;
++	int32_t selected_i32 = -1;
++	dev_t selected = NODEV, actual = NODEV;
++	char device_path[64] = {0};
++	uint8_t mount_data[0x150] = {0};
++	user64_addr_t spec = scratch + 0x160;
++	uint64_t apfs_flags = MNT_RDONLY;
++	uint16_t mount_mode = 1;
++	uint32_t anonymous_owner = 99;
++	struct mount_args request = {
++		.type = scratch + 0x100,
++		.path = scratch + 0x120,
++		.flags = MNT_RDONLY | MNT_UNION,
++		.data = scratch + 0x200,
++	};
++	int32_t result = 0;
++	int error = EAUTH;
++
++	if (device_vnode) {
++		vnode_put(device_vnode);
++	}
++	if (!(vfs_flags(root_mount) & MNT_RDONLY) || root_device == NODEV || !native_emmc_root_trusted(root_device)) {
++		printf("FireflySystemOS: root is not trusted read-only volume\n");
++		return error;
++	}
++	if (!native_emmc_volume_device(volume, &selected_i32, device_path, sizeof(device_path))) {
++		printf("FireflySystemOS: volume %s not found in SystemOS window\n", volume);
++		return ENOENT;
++	}
++	selected = (dev_t)selected_i32;
++	printf("FireflySystemOS: mounting %s (dev %u,%u) over / with MNT_RDONLY|MNT_UNION\n",
++	    device_path, major(selected), minor(selected));
++	memcpy(mount_data, &spec, sizeof(spec));
++	memcpy(mount_data + 8, &apfs_flags, sizeof(apfs_flags));
++	memcpy(mount_data + 16, &mount_mode, sizeof(mount_mode));
++	memcpy(mount_data + 0x144, &anonymous_owner, sizeof(anonymous_owner));
++	memcpy(mount_data + 0x148, &anonymous_owner, sizeof(anonymous_owner));
++	if ((error = copyout("apfs", request.type, 5)) != 0 ||
++	    (error = copyout("/", request.path, 2)) != 0 ||
++	    (error = copyout(device_path, spec, strlen(device_path) + 1)) != 0 ||
++	    (error = copyout(mount_data, request.data, sizeof(mount_data))) != 0) {
++		printf("FireflySystemOS: copyout failed: %d\n", error);
++		return error;
++	}
++	error = mount(p, &request, &result);
++	if (error) {
++		printf("FireflySystemOS: mount %s over / failed: %d\n", device_path, error);
++		return error;
++	}
++	error = vnode_lookup("/", 0, &mounted_root, vfs_context_current());
++	if (error) {
++		printf("FireflySystemOS: lookup / failed: %d\n", error);
++		return error;
++	}
++	mount_t cache_mount = vnode_mount(mounted_root);
++	device_vnode = vfs_devvp(cache_mount);
++	actual = device_vnode ? vnode_specrdev(device_vnode) : NODEV;
++	if (device_vnode) {
++		vnode_put(device_vnode);
++	}
++	bool readonly = (vfs_flags(cache_mount) & MNT_RDONLY) != 0;
++	bool union_root = (cache_mount->mnt_flag & MNT_UNION) &&
++	    vnode_mountedhere(original_root) == cache_mount && rootvnode == mounted_root;
++	bool authorized = readonly && union_root && actual == selected &&
++	    !strcmp(vfs_statfs(cache_mount)->f_fstypename, "apfs") &&
++	    native_emmc_cache_trusted(actual);
++	vnode_put(mounted_root);
++	printf("FireflySystemOS: mounted dev %u,%u readonly=%d union_root=%d authorized=%d\n",
++	    major(actual), minor(actual), readonly, union_root, authorized);
++	if (!authorized) {
++		return EAUTH;
++	}
++	dyld_flags |= UINT64_C(8);
++	commpage_update_dyld_flags(dyld_flags);
++	printf("FireflySystemOS: SUCCESS! dyld_flags=0x%llx (ignition bypassed, SystemOS union live)\n",
++	    (unsigned long long)dyld_flags);
++	return 0;
++}
++#endif
++
++
++static int
++firefly_mount_os_apfs_rw(proc_t p, user_addr_t scratch, const char *uuid, const char *mountpoint, const char *label)
++{
++	int32_t dev_i32 = -1;
++	char dev_path[64] = {0};
++	if (!native_emmc_os_volume_device(uuid, &dev_i32, dev_path, sizeof(dev_path))) {
++		printf("FireflyVolumes: %s (%s) not found in OS window\n", label, uuid);
++		return ENOENT;
++	}
++	uint8_t payload[0x150] = {0};
++	user64_addr_t spec = scratch + 0x160;
++	uint16_t mode = 1;
++	uint32_t anon = 99;
++	memcpy(payload, &spec, sizeof(spec));
++	memcpy(payload + 16, &mode, sizeof(mode));
++	memcpy(payload + 0x144, &anon, sizeof(anon));
++	memcpy(payload + 0x148, &anon, sizeof(anon));
++	struct mount_args req = {
++		.type = scratch + 0x100,
++		.path = scratch + 0x120,
++		.flags = 0,
++		.data = scratch + 0x200,
++	};
++	int32_t res = 0;
++	int err;
++	if ((err = copyout("apfs", req.type, 5)) ||
++	    (err = copyout(mountpoint, req.path, strlen(mountpoint) + 1)) ||
++	    (err = copyout(dev_path, spec, strlen(dev_path) + 1)) ||
++	    (err = copyout(payload, req.data, sizeof(payload)))) {
++		printf("FireflyVolumes: %s copyout failed err=%d\n", label, err);
++		return err;
++	}
++	err = mount(p, &req, &res);
++	printf("FireflyVolumes: mount RW %s (%s) on %s -> err=%d\n", label, dev_path, mountpoint, err);
++	return err;
++}
++
++static int
++firefly_mkdir_p(proc_t p, user_addr_t scratch, const char *path)
++{
++	struct mkdir_args req = { .path = scratch + 0x800, .mode = 0755 };
++	int32_t res = 0;
++	int err = copyout(path, req.path, strlen(path) + 1);
++	if (!err) err = mkdir(p, &req, &res);
++	if (err == EEXIST) err = 0;
++	return err;
++}
++
++static void
++firefly_probe_path(vfs_context_t ctx, const char *path)
++{
++	vnode_t vp = NULLVP;
++	int e = vnode_lookup(path, 0, &vp, ctx);
++	if (e) {
++		printf("FireflyProbe: %s -> err %d\n", path, e);
++		return;
++	}
++	printf("FireflyProbe: %s -> ok vtype=%d on %s\n", path, (int)vnode_vtype(vp),
++	    vfs_statfs(vnode_mount(vp))->f_mntfromname);
++	vnode_put(vp);
++}
++
++/* FIREFLY_GPU_ADDON_INSTALL */
++#include <libkern/zlib.h>
++#include <sys/xattr.h>
++extern int mali_gpu_addon(const uint8_t **data, uint64_t *bytes);
++
++static voidpf
++firefly_gpu_zalloc(voidpf opaque __unused, uInt items, uInt size)
++{
++	size_t bytes = (size_t)items * size + 16;
++	uint8_t *block = kalloc_data(bytes, Z_WAITOK | Z_ZERO);
++	if (!block) {
++		return Z_NULL;
++	}
++	memcpy(block, &bytes, sizeof(bytes));
++	return block + 16;
++}
++
++static void
++firefly_gpu_zfree(voidpf opaque __unused, voidpf address)
++{
++	if (!address) {
++		return;
++	}
++	uint8_t *block = (uint8_t *)address - 16;
++	size_t bytes = 0;
++	memcpy(&bytes, block, sizeof(bytes));
++	kfree_data(block, bytes);
++}
++
++static int
++firefly_gpu_inflate(const uint8_t *packed, uint64_t packed_size, uint8_t *data, uint64_t size)
++{
++	z_stream stream;
++	memset(&stream, 0, sizeof(stream));
++	stream.zalloc = firefly_gpu_zalloc;
++	stream.zfree = firefly_gpu_zfree;
++	stream.next_in = (Bytef *)(uintptr_t)packed;
++	stream.avail_in = (uInt)packed_size;
++	stream.next_out = data;
++	stream.avail_out = (uInt)size;
++	if (inflateInit(&stream) != Z_OK) {
++		return ENOMEM;
++	}
++	int result = inflate(&stream, Z_FINISH);
++	inflateEnd(&stream);
++	return result == Z_STREAM_END && stream.total_out == size && !stream.avail_in ? 0 : EINVAL;
++}
++
++static int
++firefly_gpu_equal(vnode_t vp, const uint8_t *data, uint64_t size, uint32_t mode, vfs_context_t ctx)
++{
++	struct vnode_attr va;
++	VATTR_INIT(&va);
++	VATTR_WANTED(&va, va_data_size);
++	VATTR_WANTED(&va, va_mode);
++	if (vnode_getattr(vp, &va, ctx) || va.va_data_size != size || (va.va_mode & 07777) != mode) {
++		return 0;
++	}
++	const uint32_t chunk = 1024 * 1024;
++	uint8_t *buffer = kalloc_data(chunk, Z_WAITOK);
++	if (!buffer) {
++		return 0;
++	}
++	int equal = 1;
++	for (uint64_t at = 0; equal && at < size; at += chunk) {
++		int length = (int)(size - at < chunk ? size - at : chunk), resid = 0;
++		if (vn_rdwr(UIO_READ, vp, (caddr_t)buffer, length, (off_t)at, UIO_SYSSPACE, IO_NOAUTH,
++		    vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx)) || resid || memcmp(buffer, data + at, length)) {
++			equal = 0;
++		}
++	}
++	kfree_data(buffer, chunk);
++	return equal;
++}
++
++static int
++firefly_gpu_write_file(const char *path, const uint8_t *data, uint64_t size, uint32_t mode, vfs_context_t ctx)
++{
++	vnode_t vp = NULLVP;
++	int error = vnode_open(path, FREAD | O_NOFOLLOW, 0, 0, &vp, ctx);
++	if (!error) {
++		int equal = firefly_gpu_equal(vp, data, size, mode, ctx);
++		if (!equal) {
++			/* FIREFLY_CLEAR_RESTRICTED_BEFORE_WRITE */
++			struct vnode_attr rva;
++			VATTR_INIT(&rva);
++			VATTR_WANTED(&rva, va_flags);
++			if (vnode_getattr(vp, &rva, ctx) == 0 && (rva.va_flags & SF_RESTRICTED)) {
++				uint32_t nf = rva.va_flags & ~SF_RESTRICTED;
++				VATTR_INIT(&rva);
++				VATTR_SET(&rva, va_flags, nf);
++				(void)vnode_setattr(vp, &rva, ctx);
++			}
++		}
++		vnode_close(vp, FREAD, ctx);
++		vp = NULLVP;
++		if (equal) {
++			return -1;
++		}
++	}
++	error = vnode_open(path, O_CREAT | O_TRUNC | FWRITE | O_NOFOLLOW, mode, 0, &vp, ctx);
++	if (error) {
++		return error;
++	}
++	int resid = 0;
++	error = vn_rdwr(UIO_WRITE, vp, (caddr_t)(uintptr_t)data, (int)size, 0, UIO_SYSSPACE, IO_NOAUTH | IO_UNIT,
++	    vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx));
++	if (!error && resid) {
++		error = EIO;
++	}
++	if (!error) {
++		struct vnode_attr va;
++		VATTR_INIT(&va);
++		VATTR_SET(&va, va_mode, mode);
++		VATTR_SET(&va, va_data_size, size);
++		error = vnode_setattr(vp, &va, ctx);
++	}
++	if (!error) {
++		error = VNOP_FSYNC(vp, MNT_WAIT, ctx);
++	}
++	int close_error = vnode_close(vp, FWRITE, ctx);
++	return error ? error : close_error;
++}
++
++static int
++firefly_gpu_parents(proc_t p, user_addr_t scratch, const char *path)
++{
++	char parent[192];
++	strlcpy(parent, path, sizeof(parent));
++	vfs_context_t kctx = vfs_context_kernel();
++	for (size_t i = 8; parent[i]; ++i) {
++		if (parent[i] != '/') {
++			continue;
++		}
++		parent[i] = 0;
++		vnode_t vp = NULLVP;
++		if (vnode_lookup(parent, 0, &vp, kctx) == 0) {
++			vnode_put(vp);
++			parent[i] = '/';
++			continue;
++		}
++		struct mkdir_args request = {.path = scratch + 0xc00, .mode = 0755};
++		int32_t result = 0;
++		int error = copyout(parent, request.path, i + 1);
++		if (!error) {
++			error = mkdir(p, &request, &result);
++		}
++		parent[i] = '/';
++		if (error && error != EEXIST) {
++			return error;
++		}
++	}
++	return 0;
++}
++
++static const char firefly_gpu_bundle_class[] = "KernelExtensionManagement";
++static int
++firefly_gpu_protect_one(const char *path, int *protected_cnt)
++{
++	vfs_context_t ctx = vfs_context_kernel();
++	vnode_t vp = NULLVP;
++	int error = vnode_lookup(path, VNODE_LOOKUP_NOFOLLOW, &vp, ctx);
++	if (error) {
++		return error;
++	}
++	uio_t auio = uio_create(1, 0, UIO_SYSSPACE, UIO_WRITE);
++	if (!auio) {
++		vnode_put(vp);
++		return ENOMEM;
++	}
++	uio_addiov(auio, CAST_USER_ADDR_T(firefly_gpu_bundle_class), sizeof(firefly_gpu_bundle_class) - 1);
++	error = vn_setxattr(vp, "com.apple.rootless", auio, XATTR_NOSECURITY, ctx);
++	uio_free(auio);
++	if (!error) {
++		struct vnode_attr va;
++		VATTR_INIT(&va);
++		VATTR_WANTED(&va, va_flags);
++		error = vnode_getattr(vp, &va, ctx);
++		if (!error && !(va.va_flags & SF_RESTRICTED)) {
++			uint32_t flags = va.va_flags | SF_RESTRICTED;
++			VATTR_INIT(&va);
++			VATTR_SET(&va, va_flags, flags);
++			error = vnode_setattr(vp, &va, ctx);
++		}
++	}
++	vnode_put(vp);
++	if (!error && protected_cnt) {
++		(*protected_cnt)++;
++	}
++	return error;
++}
++
++static int
++firefly_gpu_protect(const char *path, int *protected_cnt)
++{
++	static const char root[] = "/Library/GPUBundles/";
++	char part[192];
++	strlcpy(part, path, sizeof(part));
++	int first = 0;
++	for (size_t i = sizeof(root) - 1; part[i]; ++i) {
++		if (part[i] != '/') {
++			continue;
++		}
++		part[i] = 0;
++		int error = firefly_gpu_protect_one(part, protected_cnt);
++		part[i] = '/';
++		if (error && !first) {
++			first = error;
++		}
++	}
++	int error = firefly_gpu_protect_one(part, protected_cnt);
++	return first ? first : error;
++}
++
++static void
++firefly_gpu_addon_install(proc_t p, user_addr_t scratch)
++{
++	const uint8_t *addon = NULL;
++	uint64_t bytes = 0;
++	if (!mali_gpu_addon(&addon, &bytes)) {
++		printf("FireflyGpuAddon: none\n");
++		return;
++	}
++	uint32_t count = 0;
++	uint64_t total = 0;
++	if (bytes < 24 || memcmp(addon, "NGPUADD2", 8)) {
++		printf("FireflyGpuAddon: bad magic bytes=%llu\n", (unsigned long long)bytes);
++		return;
++	}
++	memcpy(&count, addon + 8, 4);
++	memcpy(&total, addon + 16, 8);
++	if (total != bytes || !count || count > 4096) {
++		printf("FireflyGpuAddon: bad header count=%u total=%llu bytes=%llu\n", count, (unsigned long long)total, (unsigned long long)bytes);
++		return;
++	}
++	vfs_context_t kctx = vfs_context_kernel();
++	int written = 0, same = 0, failed = 0, last_err = 0, prot_cnt = 0, prot_err = 0;
++	uint64_t at = 24;
++	char path[192];
++	for (uint32_t i = 0; i < count; ++i) {
++		uint32_t name_bytes = 0, mode = 0;
++		uint64_t size = 0, packed = 0;
++		if (bytes - at < 24) {
++			last_err = EINVAL;
++			failed++;
++			break;
++		}
++		memcpy(&name_bytes, addon + at, 4);
++		memcpy(&mode, addon + at + 4, 4);
++		memcpy(&size, addon + at + 8, 8);
++		memcpy(&packed, addon + at + 16, 8);
++		at += 24;
++		uint64_t name_padded = (name_bytes + 7) & ~7ULL, size_padded = (packed + 7) & ~7ULL;
++		const char *name = (const char *)(addon + at);
++		if (name_bytes < 2 || name_bytes > 160 || bytes - at < name_padded + size_padded || name[name_bytes - 1]) {
++			last_err = EINVAL;
++			failed++;
++			break;
++		}
++		at += name_padded;
++		const bool bundle_file = !strncmp(name, "GPUBundles/", sizeof("GPUBundles/") - 1);
 +		const bool audio_hal_file = !strncmp(name, "Audio/Plug-Ins/HAL/", sizeof("Audio/Plug-Ins/HAL/") - 1);
- 		const bool dslocal_file = !strncmp(name, "dslocal/", sizeof("dslocal/") - 1);
--		snprintf(path, sizeof(path), bundle_file ? "/Library/%s" : (dslocal_file ? "/private/var/db/%s" : "/private/var/ngpu/%s"), name);
++		const bool dslocal_file = !strncmp(name, "dslocal/", sizeof("dslocal/") - 1);
 +		snprintf(path, sizeof(path), (bundle_file || audio_hal_file) ? "/Library/%s" : (dslocal_file ? "/private/var/db/%s" : "/private/var/ngpu/%s"), name);
- 		uint8_t *data = kalloc_data(size ? size : 1, Z_WAITOK);
- 		int error = data ? firefly_gpu_inflate(addon + at, packed, data, size) : ENOMEM;
- 		if (!error) {
-@@ -7790,5 +7791,9 @@
- 			extern void firefly_usb_adb_register_dev(void);
- 			extern const unsigned char *firefly_adbd_get_blob(unsigned int *out_size);
- 			extern void firefly_hid_register_dev(void);
++		uint8_t *data = kalloc_data(size ? size : 1, Z_WAITOK);
++		int error = data ? firefly_gpu_inflate(addon + at, packed, data, size) : ENOMEM;
++		if (!error) {
++			error = firefly_gpu_write_file(path, data, size, mode, kctx);
++			if (error == ENOENT && !(error = firefly_gpu_parents(p, scratch, path))) {
++				error = firefly_gpu_write_file(path, data, size, mode, kctx);
++			}
++		}
++		if (bundle_file && error <= 0) {
++			int pe = firefly_gpu_protect(path, &prot_cnt);
++			if (pe) {
++				prot_err = pe;
++			}
++		}
++		if (data) {
++			kfree_data(data, size ? size : 1);
++		}
++		if (error < 0) {
++			same++;
++		} else if (error) {
++			failed++;
++			last_err = error;
++			printf("FireflyGpuAddon: file %s failed err=%d\n", path, error);
++		} else {
++			written++;
++		}
++		at += size_padded;
++	}
++	vnode_t probe = NULLVP;
++	int probe_err = vnode_lookup("/Library/GPUBundles/NativeMaliMetal.bundle/Contents/Info.plist", 0, &probe, kctx);
++	if (!probe_err) {
++		vnode_put(probe);
++	}
++	printf("FireflyGpuAddon: files=%u written=%d same=%d failed=%d err=%d protected=%d perr=%d probe=%d\n",
++	    count, written, same, failed, last_err, prot_cnt, prot_err, probe_err);
++	/* FIREFLY_DSLOCAL_REINDEX */
++		{
++			/* Always unlink SQLite sqlindex/shm/wal before launchd starts so reboot -n -q never leaves a corrupt WAL blocking opendirectoryd */
++			static const char *const idx_files[3] = {
++				"/private/var/db/dslocal/nodes/Default/sqlindex",
++				"/private/var/db/dslocal/nodes/Default/sqlindex-shm",
++				"/private/var/db/dslocal/nodes/Default/sqlindex-wal",
++			};
++			int uerrs[3] = {0, 0, 0};
++			for (int k = 0; k < 3; ++k) {
++				struct unlink_args ureq = {.path = scratch + 0xc00};
++				int32_t ures = 0;
++				uerrs[k] = copyout(idx_files[k], ureq.path, strlen(idx_files[k]) + 1);
++				if (!uerrs[k]) {
++					uerrs[k] = unlink(p, &ureq, &ures);
++				}
++			}
++			printf("FireflyGpuAddon: dslocal sqlindex sanitized unlink=(%d,%d,%d)\n", uerrs[0], uerrs[1], uerrs[2]);
++		}
++}
++
++
++/* FIREFLY_EARLY_DATA_MOUNT */
++static int
++firefly_macos_volumes_mount_early(proc_t p, user_addr_t scratch)
++{
++	int err_data = firefly_mount_os_apfs_rw(p, scratch, "AAEFE334-A211-4626-A3F6-23B0BE790B86", "/System/Volumes/Data", "Data");
++	(void)firefly_mount_os_apfs_rw(p, scratch, "2E17A5F4-A74C-4D18-A34E-B30CC3A57081", "/System/Volumes/VM", "VM");
++	(void)firefly_mount_os_apfs_rw(p, scratch, "2EE9283E-2286-4423-9853-EB6829C5F6A3", "/System/Volumes/Preboot", "Preboot");
++	(void)firefly_mount_os_apfs_rw(p, scratch, "40415955-2224-461C-AFD3-84AE58FEBF7B", "/System/Volumes/Update", "Update");
++	if (err_data == 0) {
++		vnode_t dvp = NULLVP;
++		if (vnode_lookup("/System/Volumes/Data", 0, &dvp, vfs_context_current()) == 0) {
++			mount_t dmp = vnode_mount(dvp);
++			vnode_t cov = dmp ? vfs_vnodecovered(dmp) : NULLVP;
++			char pbuf[128] = {0};
++			size_t plen = sizeof(pbuf);
++			int perr = cov ? vn_getpath_ext(cov, NULLVP, pbuf, &plen, VN_GETPATH_FSENTER | VN_GETPATH_NO_FIRMLINK) : -1;
++			printf("FireflyVolumes: early Data covered path='%s' err=%d\n", pbuf, perr);
++			if (cov) vnode_put(cov);
++			vnode_put(dvp);
++		}
++	}
++	return err_data;
++}
++
++static void
++firefly_macos_volumes_setup(proc_t p, user_addr_t scratch, int err_data)
++{
++	vfs_context_t ctx = vfs_context_current();
++
++	if (err_data != 0) {
++		printf("FireflyVolumes: Data mount failed (%d), skipping firmlinks\n", err_data);
++		return;
++	}
++
++	/* Activate macOS firmlinks from /usr/share/firmlinks */
++	vnode_t list = NULLVP;
++	off_t size = 0;
++	int resid = 0, linked = 0, skipped = 0;
++	char *buffer = NULL;
++	char *target_path = kalloc_data(MAXPATHLEN, Z_WAITOK | Z_ZERO);
++	int err = vnode_lookup("/usr/share/firmlinks", 0, &list, ctx);
++	if (!err) err = vnode_size(list, &size, ctx);
++	if (!err && (size <= 0 || size > 65536)) err = EFBIG;
++	if (!err) {
++		buffer = kalloc_data((vm_size_t)size + 1, Z_WAITOK | Z_ZERO);
++		if (!buffer || !target_path) err = ENOMEM;
++	}
++	if (!err) {
++		err = vn_rdwr(UIO_READ, list, buffer, (int)size, 0, UIO_SYSSPACE, 0,
++		    vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx));
++	}
++	if (!err && resid == 0) {
++		for (char *line = buffer, *next = NULL; line && *line; line = next) {
++			next = strchr(line, '\n');
++			if (next) *next++ = '\0';
++			char *rel = strchr(line, '\t');
++			if (!rel || line[0] != '/' || rel[1] == '\0' || rel[1] == '/') { skipped++; continue; }
++			*rel++ = '\0';
++			if (strlcpy(target_path, "/System/Volumes/Data/", MAXPATHLEN) >= MAXPATHLEN ||
++			    strlcat(target_path, rel, MAXPATHLEN) >= MAXPATHLEN) { skipped++; continue; }
++			vnode_t src = NULLVP, dst = NULLVP;
++			int r = vnode_lookup(line, VNODE_LOOKUP_NOFOLLOW, &src, ctx);
++			if (!r) r = vnode_lookup(target_path, VNODE_LOOKUP_NOFOLLOW, &dst, ctx);
++			if (!r && (vnode_vtype(src) != VDIR || vnode_vtype(dst) != VDIR ||
++			    vnode_mount(src) == vnode_mount(dst))) r = ENOTDIR;
++			if (!r) r = vnode_setasfirmlink(src, dst);
++			if (dst) vnode_put(dst);
++			if (src) vnode_put(src);
++			if (r) { skipped++; continue; }
++			linked++;
++		}
++	}
++	if (list) vnode_put(list);
++	if (buffer) kfree_data(buffer, (vm_size_t)size + 1);
++	if (target_path) kfree_data(target_path, MAXPATHLEN);
++	printf("FireflyVolumes: firmlinks linked=%d skipped=%d err=%d\n", linked, skipped, err);
++
++	firefly_rosv_state = 2;
++
++	/* Firmlink /System/Volumes/Hardware -> /private/var/db/hardware-volume */
++	(void)firefly_mkdir_p(p, scratch, "/private/var/db/hardware-volume");
++	{
++		vnode_t src = NULLVP, dst = NULLVP;
++		int r = vnode_lookup("/System/Volumes/Hardware", VNODE_LOOKUP_NOFOLLOW, &src, ctx);
++		if (!r) r = vnode_lookup("/private/var/db/hardware-volume", VNODE_LOOKUP_NOFOLLOW, &dst, ctx);
++		if (!r) r = vnode_setasfirmlink(src, dst);
++		if (dst) vnode_put(dst);
++		if (src) vnode_put(src);
++		printf("FireflyVolumes: Hardware firmlink -> %d\n", r);
++	}
++
++	/* Mount OS Cryptex view (/System/Volumes/Preboot/Cryptexes/OS/{System,usr}) via bindfs */
++	{
++		extern volatile int native_bindfs_boot_mount;
++		int r1 = firefly_mkdir_p(p, scratch, "/System/Volumes/Preboot/Cryptexes/OS/System");
++		int r2 = firefly_mkdir_p(p, scratch, "/System/Volumes/Preboot/Cryptexes/OS/usr");
++		int b1 = -1, b2 = -1;
++		static const char *const pairs[2][2] = {
++			{ "/System", "/System/Volumes/Preboot/Cryptexes/OS/System" },
++			{ "/usr",    "/System/Volumes/Preboot/Cryptexes/OS/usr" },
++		};
++		for (int bi = 0; bi < 2; bi++) {
++			struct mount_args ma = {
++				.type = scratch + 0xa00,
++				.path = scratch + 0xa20,
++				.flags = MNT_RDONLY,
++				.data = scratch + 0xb00,
++			};
++			int32_t mret = 0;
++			int be = copyout("bindfs", ma.type, 7);
++			if (!be) be = copyout(pairs[bi][1], ma.path, strlen(pairs[bi][1]) + 1);
++			if (!be) be = copyout(pairs[bi][0], ma.data, strlen(pairs[bi][0]) + 1);
++			if (!be) {
++				native_bindfs_boot_mount = 1;
++				be = mount(p, &ma, &mret);
++				native_bindfs_boot_mount = 0;
++			}
++			if (bi == 0) b1 = be; else b2 = be;
++		}
++		/* firefly_cryptex_bind */
++		printf("FireflyVolumes: Cryptexes/OS bindfs mkdir=(%d,%d) bind=(%d,%d)\n", r1, r2, b1, b2);
++	firefly_gpu_addon_install(p, scratch);
++	}
++
++	/* Optional interactive macOS serial console via /private/etc/rc.server (boot-arg firefly-shell=1) */
++	{
++		uint32_t want_shell = 0;
++		if (PE_parse_boot_argn("firefly-shell", &want_shell, sizeof(want_shell)) && want_shell == 1) {
++			firefly_shell_enabled = true;
++			static const char rc_path[] = "/private/etc/rc.server";
++			extern void firefly_usb_adb_register_dev(void);
++			extern const unsigned char *firefly_adbd_get_blob(unsigned int *out_size);
++			extern void firefly_hid_register_dev(void);
 +			extern void firefly_npu_register_dev(void);
 +			extern void firefly_rga_register_dev(void);
- 			firefly_usb_adb_register_dev();
- 			firefly_hid_register_dev();
++			extern void firefly_vpu_register_dev(void);
++			extern void firefly_jpegd_register_dev(void);
++			extern void firefly_dma_register_dev(void);
++			extern void firefly_rga2_register_dev(void);
++			extern void firefly_iep_register_dev(void);
++			extern void firefly_venc_register_dev(void);
++			extern void firefly_vdec_register_dev(void);
++			extern void firefly_av1d_register_dev(void);
++extern void firefly_gmac1_register_dev(void);
++extern void firefly_usb_register_dev(void);
++extern void firefly_pciesata_register_dev(void);
++extern void firefly_sdmmc_register_dev(void);
++extern void firefly_spdif_register_dev(void);
++extern void firefly_vdpu121_register_dev(void);
++extern void firefly_typecdp_register_dev(void);
++extern void firefly_vi_register_dev(void);
++extern void firefly_boardio_register_dev(void);
++			extern void firefly_wireless_register_dev(void);
++			firefly_usb_adb_register_dev();
++			firefly_hid_register_dev();
 +			firefly_npu_register_dev();
 +			firefly_rga_register_dev();
-@@ -7816,5 +7819,6 @@
- 			static const char rc_body[] =
- 			    "#!/bin/sh\n"
- 			    "rm -f /Library/LaunchDaemons/com.firefly.console.plist 2>/dev/null\n"
- 			    "( while true; do /private/etc/firefly-adbd </dev/null >/dev/null 2>&1; sleep 1; done ) </dev/null >/dev/null 2>&1 &\n"
-+			    "( sleep 15; mkdir -p /usr/local/bin 2>/dev/null; ln -sf /Library/GPUBundles/NativeMaliMetal.bundle/Contents/MacOS/firefly-npu-bench /usr/local/bin/firefly-npu-bench 2>/dev/null; ln -sf /Library/GPUBundles/NativeMaliMetal.bundle/Contents/MacOS/firefly-rga-bench /usr/local/bin/firefly-rga-bench 2>/dev/null; /usr/bin/pmset -a sleep 0 displaysleep 0 disksleep 0 standby 0 autopoweroff 0 powernap 0 >/dev/null 2>&1; while true; do /usr/bin/caffeinate -dims /bin/sleep 3600 </dev/null >/dev/null 2>&1; sleep 2; done ) </dev/null >/dev/null 2>&1 &\n"
- 			    "( sleep 30; /bin/sh /private/var/ngpu/desktop/setup.sh >/private/var/tmp/firefly-setup.log 2>&1 ) </dev/null >/dev/null 2>&1 &\n"
-@@ -9101,4 +9107,111 @@
++			firefly_vpu_register_dev();
++			firefly_jpegd_register_dev();
++			firefly_dma_register_dev();
++			firefly_rga2_register_dev();
++			firefly_iep_register_dev();
++			firefly_venc_register_dev();
++			firefly_vdec_register_dev();
++			firefly_av1d_register_dev();
++		firefly_gmac1_register_dev();
++		firefly_usb_register_dev();
++		firefly_pciesata_register_dev();
++		firefly_sdmmc_register_dev();
++		firefly_spdif_register_dev();
++		firefly_vdpu121_register_dev();
++		firefly_typecdp_register_dev();
++		firefly_vi_register_dev();
++		firefly_boardio_register_dev();
++			firefly_wireless_register_dev();
++			{
++				unsigned int adbd_len = 0;
++				const unsigned char *adbd_data = firefly_adbd_get_blob(&adbd_len);
++				if (adbd_data && adbd_len > 0) {
++					struct nameidata and;
++					NDINIT(&and, LOOKUP, OP_OPEN, FOLLOW, UIO_SYSSPACE, CAST_USER_ADDR_T("/private/etc/firefly-adbd"), ctx);
++					int aerr = vn_open(&and, O_CREAT | O_TRUNC | FWRITE, 0755);
++					if (!aerr) {
++						vnode_t avp = and.ni_vp;
++						int awerr = vn_rdwr(UIO_WRITE, avp, (caddr_t)(uintptr_t)adbd_data,
++						    (int)adbd_len, 0, UIO_SYSSPACE, 0, vfs_context_ucred(ctx), NULL, p);
++						(void)vn_close(avp, FWRITE, ctx);
++						vnode_put(avp);
++						nameidone(&and);
++						printf("FireflyAdb: wrote /private/etc/firefly-adbd (%u bytes) -> err=%d\n", adbd_len, awerr);
++					}
++				}
++			}
++			static const char __attribute__((section("__DATA_CONST,__const"))) rc_body[] =
++			    "#!/bin/sh\n"
++			    "rm -f /Library/LaunchDaemons/com.firefly.console.plist 2>/dev/null\n"
++			    "( while true; do /private/etc/firefly-adbd </dev/null >/dev/null 2>&1; sleep 1; done ) </dev/null >/dev/null 2>&1 &\n"
++			    "( sleep 15; mkdir -p /usr/local/bin 2>/dev/null; ln -sf /Library/GPUBundles/NativeMaliMetal.bundle/Contents/MacOS/firefly-npu-bench /usr/local/bin/firefly-npu-bench 2>/dev/null; ln -sf /Library/GPUBundles/NativeMaliMetal.bundle/Contents/MacOS/firefly-rga-bench /usr/local/bin/firefly-rga-bench 2>/dev/null; ln -sf /Library/GPUBundles/NativeMaliMetal.bundle/Contents/MacOS/firefly-vpu-bench /usr/local/bin/firefly-vpu-bench 2>/dev/null; ln -sf /Library/GPUBundles/NativeMaliMetal.bundle/Contents/MacOS/firefly-jpegd-bench /usr/local/bin/firefly-jpegd-bench 2>/dev/null; ln -sf /Library/GPUBundles/NativeMaliMetal.bundle/Contents/MacOS/firefly-dma-bench /usr/local/bin/firefly-dma-bench 2>/dev/null; ln -sf /Library/GPUBundles/NativeMaliMetal.bundle/Contents/MacOS/firefly-rga2-bench /usr/local/bin/firefly-rga2-bench 2>/dev/null; ln -sf /Library/GPUBundles/NativeMaliMetal.bundle/Contents/MacOS/firefly-iep-bench /usr/local/bin/firefly-iep-bench 2>/dev/null; ln -sf /Library/GPUBundles/NativeMaliMetal.bundle/Contents/MacOS/firefly-venc-bench /usr/local/bin/firefly-venc-bench 2>/dev/null; ln -sf /Library/GPUBundles/NativeMaliMetal.bundle/Contents/MacOS/firefly-vdec-bench /usr/local/bin/firefly-vdec-bench 2>/dev/null; ln -sf /Library/GPUBundles/NativeMaliMetal.bundle/Contents/MacOS/firefly-av1d-bench /usr/local/bin/firefly-av1d-bench 2>/dev/null; ln -sf /Library/GPUBundles/NativeMaliMetal.bundle/Contents/MacOS/firefly-wireless-bench /usr/local/bin/firefly-wireless-bench 2>/dev/null; /usr/bin/pmset -a sleep 0 displaysleep 0 disksleep 0 standby 0 autopoweroff 0 powernap 0 >/dev/null 2>&1; while true; do /usr/bin/caffeinate -dims /bin/sleep 3600 </dev/null >/dev/null 2>&1; sleep 2; done ) </dev/null >/dev/null 2>&1 &\n"
++				    "( sleep 30; /bin/sh /private/var/ngpu/desktop/setup.sh >/private/var/tmp/firefly-setup.log 2>&1 ) </dev/null >/dev/null 2>&1 &\n"
++			    "(\n"
++			    "  sleep 55\n"
++			    "  exec </dev/console >/dev/console 2>&1\n"
++			    "  echo '====================================================='\n"
++			    "  echo '=== FIREFLY RK3588S MACOS SEQUOIA LIVE CONSOLE ==='\n"
++			    "  echo '====================================================='\n"
++			    "  sw_vers 2>/dev/null || true\n"
++			    "  uname -a 2>/dev/null || true\n"
++			    "  echo '=== INTERACTIVE SHELL READY (sh -i on /dev/console) ==='\n"
++			    "  export PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin PS1='firefly-sequoia# '\n"
++			    "  while true; do /bin/sh -i </dev/console >/dev/console 2>&1; sleep 1; done\n"
++			    ") </dev/null >/dev/null 2>&1 &\n"
++			    "exit 0\n";
++			struct nameidata fnd;
++			NDINIT(&fnd, LOOKUP, OP_OPEN, FOLLOW, UIO_SYSSPACE, CAST_USER_ADDR_T(rc_path), ctx);
++			int fmode = O_CREAT | O_TRUNC | FWRITE;
++			int ferr = vn_open(&fnd, fmode, 0755);
++			if (!ferr) {
++				vnode_t fvp = fnd.ni_vp;
++				int werr = vn_rdwr(UIO_WRITE, fvp, (caddr_t)(uintptr_t)rc_body,
++				    (int)(sizeof(rc_body) - 1), 0, UIO_SYSSPACE, 0,
++				    vfs_context_ucred(ctx), NULL, p);
++				(void)vn_close(fvp, FWRITE, ctx);
++				vnode_put(fvp);
++				nameidone(&fnd);
++				printf("FireflyShell: wrote %s (%zu bytes) -> err=%d\n", rc_path, sizeof(rc_body) - 1, werr);
++			} else {
++				printf("FireflyShell: vn_open %s failed err=%d\n", rc_path, ferr);
++			}
++		}
++	}
++
++	/* Probe /System/Cryptexes/OS availability */
++	{
++		vnode_t probe = NULLVP;
++		int r = vnode_lookup("/System/Cryptexes/OS/System/Library/Frameworks/JavaScriptCore.framework/Versions/A/Resources/Info.plist", 0, &probe, ctx);
++		if (probe) vnode_put(probe);
++		printf("FireflyVolumes: Cryptexes/OS JavaScriptCore probe -> %d\n", r);
++	}
++	/* FireflyProbe: where do /private/var and the Open Directory local node live? */
++	{
++		static const char *const paths[] = {
++			"/private/var", "/var", "/private/var/db", "/private/var/db/dslocal",
++			"/private/var/db/dslocal/nodes", "/private/var/db/dslocal/nodes/Default",
++			"/private/var/db/dslocal/nodes/Default/users/root.plist",
++			"/System/Library/DirectoryServices/DefaultLocalDB",
++			"/System/Library/DirectoryServices/DefaultLocalDB/Default",
++			"/System/Volumes/Data/private/var/db/dslocal/nodes/Default",
++			"/System/Volumes/Data/private/var/db", "/private/etc", "/usr/share/firmlinks",
++		};
++		for (size_t i = 0; i < sizeof(paths) / sizeof(paths[0]); i++) {
++			firefly_probe_path(ctx, paths[i]);
++		}
++		int werr = firefly_mkdir_p(p, scratch, "/private/var/db/.firefly-wtest");
++		printf("FireflyProbe: mkdir /private/var/db/.firefly-wtest -> %d\n", werr);
++	}
++}
++
+ static int
+ load_init_program_at_path(proc_t p, user_addr_t scratch_addr, const char* path)
+ {
+@@ -7146,6 +7929,7 @@ load_init_program_at_path(proc_t p, user_addr_t scratch_addr, const char* path)
+ 	assert(p);
+ 	assert(scratch_addr);
+ 	assert(path);
++	printf("FireflyInit: path=%s scratch=0x%llx begin\n", path, (unsigned long long)scratch_addr);
+ 
+ 	/*
+ 	 * Copy out program name.
+@@ -7153,6 +7937,7 @@ load_init_program_at_path(proc_t p, user_addr_t scratch_addr, const char* path)
+ 	size_t path_length = strlen(path) + 1;
+ 	argv0 = scratch_addr;
+ 	error = copyout(path, argv0, path_length);
++	printf("FireflyInit: pathname copyout error=%d\n", error);
+ 	if (error) {
+ 		return error;
+ 	}
+@@ -7184,6 +7969,7 @@ load_init_program_at_path(proc_t p, user_addr_t scratch_addr, const char* path)
+ 		argv64bit[2] = USER_ADDR_NULL;
+ 
+ 		error = copyout(argv64bit, scratch_addr, sizeof(argv64bit));
++		printf("FireflyInit: argv64 copyout error=%d\n", error);
+ 		if (error) {
+ 			return error;
+ 		}
+@@ -7195,6 +7981,7 @@ load_init_program_at_path(proc_t p, user_addr_t scratch_addr, const char* path)
+ 		argv32bit[2] = USER_ADDR_NULL;
+ 
+ 		error = copyout(argv32bit, scratch_addr, sizeof(argv32bit));
++		printf("FireflyInit: argv32 copyout error=%d\n", error);
+ 		if (error) {
+ 			return error;
+ 		}
+@@ -7214,8 +8001,11 @@ load_init_program_at_path(proc_t p, user_addr_t scratch_addr, const char* path)
+ 	 * the proc isn't running yet, it's stable.
+ 	 */
+ 	set_security_token(p, proc_ucred_unsafe(p));
++	printf("FireflyInit: entering execve path=%s\n", path);
+ 
+-	return execve(p, &init_exec_args, retval);
++	error = execve(p, &init_exec_args, retval);
++	printf("FireflyInit: execve returned error=%d\n", error);
++	return error;
  }
- SYSCTL_PROC(_debug, OID_AUTO, firefly_stacks, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
-     0, 0, sysctl_firefly_stacks, "A", "Firefly GUI process thread states & PC/LR dump");
+ 
+ static const char * init_programs[] = {
+@@ -7271,11 +8061,34 @@ load_init_program(proc_t p)
+ 	exec_log_handle = os_log_create("com.apple.xnu.bsd", "exec");
+ #endif /* DEVELOPMENT || DEBUG */
+ 
+-	(void) mach_vm_allocate_kernel(map, &scratch_addr, map_page_size,
++	kern_return_t firefly_scratch_kr = mach_vm_allocate_kernel(map, &scratch_addr, map_page_size,
+ 	    VM_MAP_KERNEL_FLAGS_ANYWHERE());
++	printf("FireflyInit: scratch allocation kr=%d addr=0x%llx page=%llu map=%p\n",
++	    firefly_scratch_kr, (unsigned long long)scratch_addr,
++	    (unsigned long long)map_page_size, map);
+ #if CONFIG_MEMORYSTATUS
+ 	(void) memorystatus_init_at_boot_snapshot();
+ #endif /* CONFIG_MEMORYSTATUS */
++#if FIREFLY_SOFT_PAUTH
++	{
++		int firefly_data_err = firefly_macos_volumes_mount_early(p, (user_addr_t)scratch_addr);
++		int firefly_sysos_err = firefly_systemos_union(p, (user_addr_t)scratch_addr);
++		printf("FireflyInit: early_data=%d firefly_systemos_union=%d\n", firefly_data_err, firefly_sysos_err);
++		firefly_macos_volumes_setup(p, (user_addr_t)scratch_addr, firefly_data_err);
++	}
++#endif
++
++
++#if (DEBUG || DEVELOPMENT) && defined(XNU_NATIVE_AIR_INIT) && XNU_NATIVE_AIR_INIT
++	int offline_air = 0;
++	if (PE_parse_boot_argn("offline-air-init", &offline_air, sizeof(offline_air)) && offline_air) {
++		if (offline_air != 1) panic("offline AIR init invalid selector");
++		error = load_init_program_at_path(p, (user_addr_t)scratch_addr,
++		    "/private/var/tmp/air-native", init_envp);
++		if (error) panic("offline signed AIR instrument exec failed: %d", error);
++		return;
++	}
++#endif
+ 
+ #if DEBUG || DEVELOPMENT
+ 	/* Check for boot-arg suffix first */
+@@ -8254,3 +9067,356 @@ sysctl_setup_ensure_pidversion_changes_on_exec(__unused int64_t in, int64_t *out
+ 
+ SYSCTL_TEST_REGISTER(setup_ensure_pidversion_changes_on_exec, sysctl_setup_ensure_pidversion_changes_on_exec);
+ #endif /* DEBUG || DEVELOPMENT */
++
++extern bool firefly_get_gop(uintptr_t *va, uint32_t *w, uint32_t *h, uint64_t *row, uint64_t *len);
++static int
++sysctl_firefly_fb SYSCTL_HANDLER_ARGS
++{
++    #pragma unused(oidp, arg1, arg2)
++    uintptr_t va = 0;
++    uint32_t w = 0, h = 0;
++    uint64_t row = 0, len = 0;
++    if (!firefly_get_gop(&va, &w, &h, &row, &len) || w == 0 || h == 0 || w > 2048 || h > 2048) {
++        return ENXIO;
++    }
++    size_t total = 16 + (size_t)w * (size_t)h * 4;
++    if (!req->oldptr) {
++        return SYSCTL_OUT(req, NULL, total);
++    }
++    uint32_t hdr[4] = { 0x31424646u, w, h, w * 4 };
++    int err = SYSCTL_OUT(req, hdr, sizeof(hdr));
++    if (err) return err;
++    uint32_t line[2048];
++    for (uint32_t y = 0; y < h; y++) {
++        const volatile uint32_t *src = (const volatile uint32_t *)(va + (uintptr_t)y * (uintptr_t)row);
++        for (uint32_t x = 0; x < w; x++) {
++            line[x] = src[x];
++        }
++        err = SYSCTL_OUT(req, line, (size_t)w * 4);
++        if (err) return err;
++    }
++    return 0;
++}
++SYSCTL_PROC(_debug, OID_AUTO, firefly_fb, CTLTYPE_OPAQUE | CTLFLAG_RD | CTLFLAG_LOCKED,
++    0, 0, sysctl_firefly_fb, "S", "Firefly GOP framebuffer raw BGRA dump");
++
++extern size_t firefly_dump_task_threads(task_t task, char *buf, size_t cap);
++struct firefly_stack_ctx {
++    char *buf;
++    size_t cap;
++    size_t pos;
++};
++static int
++firefly_stack_cb(proc_t p, void *arg)
++{
++    struct firefly_stack_ctx *ctx = (struct firefly_stack_ctx *)arg;
++    if (!p || !ctx || ctx->pos + 128 >= ctx->cap) return PROC_RETURNED;
++    char name[48] = {};
++    proc_name(proc_getpid(p), name, sizeof(name));
++    if (strncmp(name, "WindowServer", 12) != 0 &&
++        strncmp(name, "Language", 8) != 0 &&
++        strncmp(name, "Installer", 9) != 0 &&
++        strncmp(name, "loginwindow", 11) != 0) {
++        return PROC_RETURNED;
++    }
++    int n = snprintf(ctx->buf + ctx->pos, ctx->cap - ctx->pos,
++        "PROC pid=%d name=%s\n", proc_getpid(p), name);
++    if (n > 0) ctx->pos += (size_t)n < (ctx->cap - ctx->pos) ? (size_t)n : (ctx->cap - ctx->pos - 1);
++    task_t t = proc_task(p);
++    if (t && ctx->pos + 128 < ctx->cap) {
++        ctx->pos += firefly_dump_task_threads(t, ctx->buf + ctx->pos, ctx->cap - ctx->pos);
++    }
++    return PROC_RETURNED;
++}
++static int
++sysctl_firefly_stacks SYSCTL_HANDLER_ARGS
++{
++    #pragma unused(oidp, arg1, arg2)
++    const size_t cap = 16384;
++    char *sbuf = kalloc_data(cap, Z_WAITOK);
++    if (!sbuf) return ENOMEM;
++    struct firefly_stack_ctx ctx = { sbuf, cap, 0 };
++    proc_iterate(PROC_ALLPROCLIST, firefly_stack_cb, &ctx, NULL, NULL);
++    int err = SYSCTL_OUT(req, sbuf, ctx.pos);
++    kfree_data(sbuf, cap);
++    return err;
++}
++SYSCTL_PROC(_debug, OID_AUTO, firefly_stacks, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
++    0, 0, sysctl_firefly_stacks, "A", "Firefly GUI process thread states & PC/LR dump");
 +
 +extern size_t firefly_sensors_format(char *buf, size_t cap);
 +static int
@@ -43,7 +1073,7 @@
 +    return SYSCTL_OUT(req, sbuf, len + 1);
 +}
 +SYSCTL_PROC(_debug, OID_AUTO, firefly_sensors, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
-+    0, 0, sysctl_firefly_sensors, "A", "Firefly RK3588S TSADC, SARADCv2, PWM11 fan, LEDs & HYM8563 RTC");
++    0, 0, sysctl_firefly_sensors, "A", "Firefly RK3588S TSADC temperatures, PWM11 fan & HYM8563 RTC");
 +
 +extern size_t firefly_dvfs_format(char *buf, size_t cap);
 +static int
@@ -92,7 +1122,7 @@
 +}
 +SYSCTL_PROC(_debug, OID_AUTO, firefly_npu, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
 +    0, 0, sysctl_firefly_npu, "A", "Firefly RK3588S 3-Core 6 TOPS RKNPU telemetry");
-
++
 +extern size_t firefly_rga_format(char *buf, size_t cap);
 +static int
 +sysctl_firefly_rga SYSCTL_HANDLER_ARGS
@@ -115,7 +1145,7 @@
 +    return SYSCTL_OUT(req, vbuf, len + 1);
 +}
 +SYSCTL_PROC(_debug, OID_AUTO, firefly_vpu, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
-+    0, 0, sysctl_firefly_vpu, "A", "Firefly RK3588S Quad-Core VEPU121 Hardware JPEG telemetry");
++    0, 0, sysctl_firefly_vpu, "A", "Firefly RK3588S Quad-Core VEPU121 & VPU121 Hardware Codec telemetry");
 +
 +extern size_t firefly_jpegd_format(char *buf, size_t cap);
 +static int
@@ -152,6 +1182,18 @@
 +}
 +SYSCTL_PROC(_debug, OID_AUTO, firefly_rga2, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
 +    0, 0, sysctl_firefly_rga2, "A", "Firefly RK3588S RGA2 Compositor/Rotator/CSC & 24MHz RKTIMER telemetry");
++
++extern size_t firefly_wireless_format(char *buf, size_t cap);
++static int
++sysctl_firefly_wireless SYSCTL_HANDLER_ARGS
++{
++    #pragma unused(oidp, arg1, arg2)
++    char wbuf[768] = {};
++    size_t len = firefly_wireless_format(wbuf, sizeof(wbuf));
++    return SYSCTL_OUT(req, wbuf, len + 1);
++}
++SYSCTL_PROC(_debug, OID_AUTO, firefly_wireless, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
++    0, 0, sysctl_firefly_wireless, "A", "Firefly RK3588S Onboard Realtek RTL8821CU 802.11ac Wi-Fi & Bluetooth 4.2 telemetry");
 +
 +extern size_t firefly_iep_format(char *buf, size_t cap);
 +static int
@@ -200,4 +1242,100 @@
 +}
 +SYSCTL_PROC(_debug, OID_AUTO, firefly_av1d, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
 +    0, 0, sysctl_firefly_av1d, "A", "Firefly RK3588S VPU981 AV1 Decoder telemetry");
-
++
++extern size_t firefly_gmac_format(char *buf, size_t cap);
++static int
++sysctl_firefly_gmac SYSCTL_HANDLER_ARGS
++{
++    #pragma unused(oidp, arg1, arg2)
++    char mbuf[768] = {};
++    size_t len = firefly_gmac_format(mbuf, sizeof(mbuf));
++    return SYSCTL_OUT(req, mbuf, len + 1);
++}
++SYSCTL_PROC(_debug, OID_AUTO, firefly_gmac, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
++    0, 0, sysctl_firefly_gmac, "A", "Firefly RK3588S EQoS GMAC1 & RTL8211F-VD telemetry");
++
++extern size_t firefly_pciesata_format(char *buf, size_t cap);
++static int
++sysctl_firefly_pciesata SYSCTL_HANDLER_ARGS
++{
++    #pragma unused(oidp, arg1, arg2)
++    char pbuf[768] = {};
++    size_t len = firefly_pciesata_format(pbuf, sizeof(pbuf));
++    return SYSCTL_OUT(req, pbuf, len + 1);
++}
++SYSCTL_PROC(_debug, OID_AUTO, firefly_pciesata, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
++    0, 0, sysctl_firefly_pciesata, "A", "Firefly RK3588S ComboPhy0 Dual-Mode PCIe 2.0 & SATA 3.0 AHCI telemetry");
++
++extern size_t firefly_sdmmc_format(char *buf, size_t cap);
++static int
++sysctl_firefly_sdmmc SYSCTL_HANDLER_ARGS
++{
++    #pragma unused(oidp, arg1, arg2)
++    char sbuf[768] = {};
++    size_t len = firefly_sdmmc_format(sbuf, sizeof(sbuf));
++    return SYSCTL_OUT(req, sbuf, len + 1);
++}
++SYSCTL_PROC(_debug, OID_AUTO, firefly_sdmmc, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
++    0, 0, sysctl_firefly_sdmmc, "A", "Firefly RK3588S DW-MSHC SDMMC0 TF/SD controller telemetry");
++
++extern size_t firefly_spdif_format(char *buf, size_t cap);
++static int
++sysctl_firefly_spdif SYSCTL_HANDLER_ARGS
++{
++    #pragma unused(oidp, arg1, arg2)
++    char obuf[768] = {};
++    size_t len = firefly_spdif_format(obuf, sizeof(obuf));
++    return SYSCTL_OUT(req, obuf, len + 1);
++}
++SYSCTL_PROC(_debug, OID_AUTO, firefly_spdif, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
++    0, 0, sysctl_firefly_spdif, "A", "Firefly RK3588S IEC-60958 SPDIF2 Optical TX telemetry");
++
++extern size_t firefly_vdpu121_format(char *buf, size_t cap);
++static int
++sysctl_firefly_vdpu121 SYSCTL_HANDLER_ARGS
++{
++    #pragma unused(oidp, arg1, arg2)
++    char v1buf[768] = {};
++    size_t len = firefly_vdpu121_format(v1buf, sizeof(v1buf));
++    return SYSCTL_OUT(req, v1buf, len + 1);
++}
++SYSCTL_PROC(_debug, OID_AUTO, firefly_vdpu121, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
++    0, 0, sysctl_firefly_vdpu121, "A", "Firefly RK3588S VDPU121 MPEG-2/Hantro Decoder & IOMMUv2 telemetry");
++
++extern size_t firefly_typecdp_format(char *buf, size_t cap);
++static int
++sysctl_firefly_typecdp SYSCTL_HANDLER_ARGS
++{
++    #pragma unused(oidp, arg1, arg2)
++    char tbuf[768] = {};
++    size_t len = firefly_typecdp_format(tbuf, sizeof(tbuf));
++    return SYSCTL_OUT(req, tbuf, len + 1);
++}
++SYSCTL_PROC(_debug, OID_AUTO, firefly_typecdp, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
++    0, 0, sysctl_firefly_typecdp, "A", "Firefly RK3588S Type-C FUSB302B, USBDPPHY0, DP0 & MIPI-DSI2 telemetry");
++
++extern size_t firefly_vi_format(char *buf, size_t cap);
++static int
++sysctl_firefly_vi SYSCTL_HANDLER_ARGS
++{
++    #pragma unused(oidp, arg1, arg2)
++    char vibuf[768] = {};
++    size_t len = firefly_vi_format(vibuf, sizeof(vibuf));
++    return SYSCTL_OUT(req, vibuf, len + 1);
++}
++SYSCTL_PROC(_debug, OID_AUTO, firefly_vi, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
++    0, 0, sysctl_firefly_vi, "A", "Firefly RK3588S PD_VI/ISP1 Camera Subsystem & 3x IOMMUv2 telemetry");
++
++extern size_t firefly_boardio_format(char *buf, size_t cap);
++static int
++sysctl_firefly_boardio SYSCTL_HANDLER_ARGS
++{
++    #pragma unused(oidp, arg1, arg2)
++    char bbuf[768] = {};
++    size_t len = firefly_boardio_format(bbuf, sizeof(bbuf));
++    return SYSCTL_OUT(req, bbuf, len + 1);
++}
++SYSCTL_PROC(_debug, OID_AUTO, firefly_boardio, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
++    0, 0, sysctl_firefly_boardio, "A", "Firefly RK3588S GPIO0..4, PWM11/14, I2C0..7, RK806-1 PMIC & WDT0 telemetry");
++

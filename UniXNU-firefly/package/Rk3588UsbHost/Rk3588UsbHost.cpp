@@ -1,16 +1,23 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 //
-// Rk3588UsbHost: Native macOS Sequoia 15.8.3 USB 3.0 SuperSpeed xHCI (0xfcd00000 + ComboPhy2 0xfee20000)
-//                & Companion-Safe USB 2.0 High-Speed EHCI0 (0xfc800000) Host + BOT Mass Storage Driver
+// Rk3588UsbHost: Native macOS Sequoia 15.8.3 5-Controller USB Host Driver
+//   1. USB 3.0 SuperSpeed xHCI 1.10 (0xfcd00000 + ComboPhy2 0xfee20000) + BOT Mass Storage (/dev/usb_disk0)
+//   2. USB 2.0 High-Speed EHCI0 (0xfc800000) + Companion USB 1.1 Full/Low-Speed OHCI0 (0xfc840000)
+//   3. Companion-Safe USB 2.0 EHCI1 (0xfc880000, CONFIGFLAG=0) + Live Companion OHCI1 (0xfc8c0000) Audit
+//   4. /dev/rkusb E2E 5-controller topology & live xHCI Command/Event Ring TRB DMA round-trip benchmark
 
 #include "Rk3588UsbHost.h"
 #include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>
+#include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/IOService.h>
+#include <kern/clock.h>
 #include <kern/thread.h>
 #include <pexpert/pexpert.h>
 #include <stdint.h>
 #include <string.h>
+
+#define FF_KCONST __attribute__((section("__DATA_CONST,__const")))
 
 extern "C" {
 vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
@@ -54,17 +61,47 @@ void *devfs_make_node(dev_t dev, int chrblk, uid_t uid, gid_t gid, int perms, co
 int uiomove(const char *cp, int n, struct uio *uio);
 user_ssize_t uio_resid(struct uio *a_uio);
 int64_t uio_offset(struct uio *a_uio);
+kern_return_t kernel_thread_start(thread_continue_t continuation, void *parameter, thread_t *new_thread);
+void thread_set_thread_name(thread_t thread, const char *name);
+void thread_deallocate(thread_t thread);
+kern_return_t thread_terminate(thread_t thread);
+thread_t current_thread(void);
 }
 
 namespace {
+
+const char FF_KCONST kUsbStrNone[]     = "none";
+const char FF_KCONST kUsbStrPre[]      = "rk3588-usb: DWC3 preCap0=0x%08x preGctl=0x%08x snpsid=0x%08x\n";
+const char FF_KCONST kUsbStrEnum[]     = "rk3588-usb: xHCI port %u slot %u speed=%u vid=0x%04x pid=0x%04x class=0x%02x msc_blocks=%llu (%s)\n";
+const char FF_KCONST kUsbStrMapFail[]  = "rk3588-usb: failed to map xHCI or <4G DMA pool\n";
+const char FF_KCONST kUsbStrDiskDev[]  = "usb_disk0";
+const char FF_KCONST kUsbStrCtrlDev[]  = "rkusb";
+const char FF_KCONST kUsbStrReady[]    =
+    "rk3588-usb: 5-ctrl mask=0x%x xHCI=%u(0x%08x,hci=0x%x,noop=%u/2) EHCI0=%u OHCI0=%u(rev=0x%x) EHCI1_safe=%u OHCI1=%u(ctl=0x%x)\n";
+const char FF_KCONST kUsbStrDisc[]     = "rk3588-usb: xHCI port %u disconnected\n";
+const char FF_KCONST kUsbStrBootArg[]  = "firefly-no-usbhost";
+const char FF_KCONST kUsbStrThName[]   = "rk3588-usb-host";
+const char FF_KCONST kUsbStrSysctl[]   =
+    "ctrl_mask=0x%x xhci_ready=%u snpsid=0x%08x hci=0x%x csz=%u ports=%u noop_dma_ok=%u "
+    "ehci0_ready=%u ehci0_handoffs=%u ohci0_ready=%u ohci0_rev=0x%x ehci1_companion_safe=%u "
+    "ohci1_ready=%u ohci1_ctl=0x%x trb_rtt_ns=%u active_port=%u speed=%u vid=0x%04x pid=0x%04x "
+    "class=0x%02x msc_blocks=%llu msc_block_bytes=%u product=%s";
+
+const uint16_t FF_KCONST kUsb3Gates[13] = {
+  512, 519, 567, 568, 569, 570, 594, 613, 616, 617, 686, 1234, 1237
+};
 
 constexpr uint64_t kXhciPhys      = 0xfcd00000ULL;
 constexpr uint64_t kComboPhy2Phys = 0xfee20000ULL;
 constexpr uint64_t kPipePhy2Grf   = 0xfd5c4000ULL;
 constexpr uint64_t kEhci0Phys     = 0xfc800000ULL;
+constexpr uint64_t kOhci0Phys     = 0xfc840000ULL;
 constexpr uint64_t kEhci1Phys     = 0xfc880000ULL;
+constexpr uint64_t kOhci1Phys     = 0xfc8c0000ULL;
 constexpr uint64_t kUsbDmaPhys    = 0x30400000ULL;
 constexpr uint32_t kUsbDmaSize    = 0x00080000U;
+constexpr uint64_t kCruPhys       = 0xfd7c0000ULL;
+constexpr uint64_t kPhpGrfPhys    = 0xfd5b0000ULL;
 
 constexpr uint32_t kDwc3Gsbuscfg0   = 0xc100;
 constexpr uint32_t kDwc3Gsbuscfg1   = 0xc104;
@@ -106,16 +143,18 @@ struct XhciErstEntry {
 };
 
 struct RingState {
-  XhciTrb *trbs = nullptr;
-  uint32_t bus = 0;
-  uint32_t idx = 0;
-  uint32_t cap = 64;
-  uint32_t cycle = 1;
+  XhciTrb *trbs;
+  uint32_t bus;
+  uint32_t idx;
+  uint32_t cap;
+  uint32_t cycle;
 };
 
-volatile uint32_t *gXhci = nullptr;
+volatile uint32_t *gXhci  = nullptr;
 volatile uint32_t *gEhci0 = nullptr;
+volatile uint32_t *gOhci0 = nullptr;
 volatile uint32_t *gEhci1 = nullptr;
+volatile uint32_t *gOhci1 = nullptr;
 uint8_t *gDmaVirt = nullptr;
 uint32_t gDmaBus = static_cast<uint32_t>(kUsbDmaPhys);
 IOLock *gUsbLock = nullptr;
@@ -123,13 +162,27 @@ IOLock *gUsbLock = nullptr;
 uint32_t gCapLen = 0, gRunOff = 0, gDbOff = 0;
 uint32_t gHciVer = 0, gSnpsId = 0, gHcs1 = 0, gHcc1 = 0;
 uint32_t gCtxSize = 32, gMaxPorts = 0, gMaxSlots = 0;
-RingState gCmdRing, gEvtRing, gEp0Ring, gBulkInRing, gBulkOutRing;
+RingState gCmdRing = {}, gEvtRing = {}, gEp0Ring = {}, gBulkInRing = {}, gBulkOutRing = {};
 
+uint32_t gCtrlMask = 0;
 uint32_t gXhciReady = 0;
 uint32_t gNoopDmaPasses = 0;
 uint32_t gEhci0Ready = 0;
+uint32_t gEhci0HciVer = 0;
 uint32_t gEhci0Handoffs = 0;
+uint32_t gOhci0Ready = 0;
+uint32_t gOhci0Rev = 0;
+uint32_t gOhci0RhDescA = 0;
+uint32_t gEhci1Ready = 0;
+uint32_t gEhci1HciVer = 0;
 uint32_t gEhci1CfgFlag = 0;
+uint32_t gOhci1Ready = 0;
+uint32_t gOhci1Rev = 0;
+uint32_t gOhci1Control = 0;
+uint32_t gOhci1Port0Sts = 0;
+uint32_t gLastTrbIters = 0;
+uint32_t gLastTrbAvgNs = 0;
+
 uint32_t gActiveSlot = 0;
 uint32_t gActivePort = 0;
 uint32_t gActiveSpeed = 0;
@@ -139,7 +192,13 @@ uint8_t  gBulkInDci = 0, gBulkOutDci = 0;
 uint32_t gCbwTag = 1;
 uint64_t gMscBlocks = 0;
 uint32_t gMscBlockSize = 512;
-char gProductStr[40] = "none";
+char gProductStr[40] = {};
+
+uint64_t nowNs() {
+  uint64_t ns = 0;
+  absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+  return ns;
+}
 
 inline uint32_t rd32(volatile uint32_t *b, uint32_t off) { return b[off >> 2]; }
 inline void wr32(volatile uint32_t *b, uint32_t off, uint32_t v) {
@@ -154,9 +213,6 @@ void dmaSync(const void *addr, size_t len) {
   __asm__ volatile("dsb sy" ::: "memory");
 }
 
-constexpr uint64_t kCruPhys    = 0xfd7c0000ULL;
-constexpr uint64_t kPhpGrfPhys = 0xfd5b0000ULL;
-
 void applyDwc3HostQuirks() {
   wr32(gXhci, kDwc3Gfladj, rd32(gXhci, kDwc3Gfladj) | (1u << 7) | 0x20u);
   uint32_t u2 = rd32(gXhci, kDwc3Gusb2phycfg);
@@ -165,8 +221,8 @@ void applyDwc3HostQuirks() {
   wr32(gXhci, kDwc3Gusb2phycfg, u2);
 
   uint32_t u3 = rd32(gXhci, kDwc3Gusb3pipectl);
-  u3 &= ~((1u << 17) | (1u << 18)); // dis_u3_susphy + dis-del-phy-power-chg-quirk
-  u3 |= (1u << 28);                 // dis_rxdet_inp3_quirk: keep pipe_clk alive
+  u3 &= ~((1u << 17) | (1u << 18));
+  u3 |= (1u << 28);
   wr32(gXhci, kDwc3Gusb3pipectl, u3);
 
   wr32(gXhci, kDwc3Guctl1, rd32(gXhci, kDwc3Guctl1) | (1u << 28) | (1u << 17) | (1u << 16));
@@ -181,18 +237,15 @@ void initComboPhy2Usb3(bool forceResetPulse = false) {
   auto *php = reinterpret_cast<volatile uint32_t *>(ml_io_map(kPhpGrfPhys, 0x1000));
   if (!cru || !phy || !grf || !php) return;
 
-  // Ungate PHP root, USB3OTG2 (bus/suspend/ref/utmi), and PIPEPHY2 (ref/pipe_g/asic_g/u3_g) clocks
-  const uint16_t gates[] = { 512, 519, 567, 568, 569, 570, 594, 613, 616, 617, 686, 1234, 1237 };
-  for (uint16_t g : gates) {
+  for (unsigned i = 0; i < 13; ++i) {
+    const uint16_t g = kUsb3Gates[i];
     const uint32_t off = 0x0800u + (static_cast<uint32_t>(g / 16u) * 4u);
     const uint32_t bit = 1u << (g % 16u);
     wr32(cru, off, bit << 16);
   }
-  // Ensure SRST_A_USB3OTG2 (id 567 -> 0x0a8c bit 7) is deasserted
   wr32(cru, 0x0a8cu, (1u << (7 + 16)));
 
   if (forceResetPulse || (rd32(grf, 0x00) & 0x3fu) != 0x04u) {
-    // Pulse SRST_REF_PIPE_PHY2 (id 1240 -> 0x0b34 bit 8) so ComboPhy2 exits P3 into P0 with active pipe_clk
     wr32(cru, 0x0b34u, (1u << (8 + 16)) | (1u << 8));
     IODelay(200);
     uint32_t v = rd32(phy, 0x1f << 2); v = (v & ~(0x3u << 4)) | (0x1u << 4); wr32(phy, 0x7c, v);
@@ -207,7 +260,6 @@ void initComboPhy2Usb3(bool forceResetPulse = false) {
     wr32(grf, 0x08, 0x10000000u);
     wr32(grf, 0x00, 0x003f0004u);
     wr32(grf, 0x04, 0x60004000u);
-    // Route ComboPhy2 PIPE3 lane to USB3OTG2 in PHP_GRF without disturbing ComboPhy0 PCIe
     wr32(php, 0x00, (0x3u << (9 + 16)) | (0x2u << 9));
     wr32(php, 0x04, (0x1u << (1 + 16)) | (0x1u << 1));
     wr32(cru, 0x0b34u, (1u << (8 + 16)));
@@ -221,10 +273,8 @@ bool initDwc3HostCore() {
 
   const uint32_t preCap0 = rd32(gXhci, 0x00);
   const uint32_t preGctl = rd32(gXhci, kDwc3Gctl);
-  printf("rk3588-usb: DWC3 preCap0=0x%08x preGctl=0x%08x snpsid=0x%08x\n", preCap0, preGctl, gSnpsId);
+  printf(kUsbStrPre, preCap0, preGctl, gSnpsId);
 
-  // Fast handoff when UEFI UsbHcdDxe + XhciDxe already placed DWC3 in Host mode:
-  // Never assert CORESOFTRESET while ComboPhy2 sits in PIPE3 P3 (pipe_clk gated)!
   if (((preCap0 >> 16) & 0xffffu) >= 0x0096u && ((preGctl >> 12) & 3u) == 1u) {
     uint32_t gctl = preGctl & ~((1u << 11) | (3u << 4) | (1u << 3));
     if (((rd32(gXhci, kDwc3Ghwparams1) >> 24) & 3u) == 1u) gctl &= ~(1u << 0);
@@ -234,7 +284,6 @@ bool initDwc3HostCore() {
     return true;
   }
 
-  // Cold-boot recovery path: pulse ComboPhy2 reset so pipe_clk runs in P0 before CORESOFTRESET
   initComboPhy2Usb3(true);
   applyDwc3HostQuirks();
   IODelay(500);
@@ -296,7 +345,7 @@ uint32_t enqueueTrb(RingState &r, uint32_t p0, uint32_t p1, uint32_t status, uin
 
 bool pollEvent(uint32_t wantType, XhciTrb &outEvt, unsigned timeoutMs) {
   const uint32_t ir0 = gRunOff + 0x20;
-  for (unsigned t = 0; t < timeoutMs * 20; ++t) {
+  for (unsigned t = 0; t < timeoutMs * 50; ++t) {
     XhciTrb &ev = gEvtRing.trbs[gEvtRing.idx];
     dmaSync(&ev, sizeof(XhciTrb));
     if ((ev.control & 1u) == gEvtRing.cycle) {
@@ -312,7 +361,7 @@ bool pollEvent(uint32_t wantType, XhciTrb &outEvt, unsigned timeoutMs) {
       if (evType == wantType) return true;
       continue;
     }
-    IODelay(50);
+    IODelay(20);
   }
   return false;
 }
@@ -346,7 +395,7 @@ bool initXhciOperational() {
     IODelay(100);
   }
   wr32(gXhci, gCapLen + 0x00, rd32(gXhci, gCapLen + 0x00) | (1u << 1));
-  IODelay(2000); // Required 1-2ms MMIO quiet delay during DWC3 XHCI HCRST
+  IODelay(2000);
   for (unsigned i = 0; i < 1000; ++i) {
     if ((rd32(gXhci, gCapLen + 0x00) & (1u << 1)) == 0 &&
         (rd32(gXhci, gCapLen + 0x04) & (1u << 11)) == 0) break;
@@ -412,53 +461,125 @@ bool initXhciOperational() {
   }
 
   uint32_t okCnt = 0;
+  const uint64_t t0 = nowNs();
   for (unsigned k = 0; k < 2; ++k) {
     XhciTrb evt = {};
     if (submitCmd(0, 0, 23u << 10, evt)) ++okCnt;
   }
+  const uint64_t dtNs = nowNs() - t0;
   gNoopDmaPasses = okCnt;
+  if (okCnt == 2) {
+    gLastTrbIters = 2;
+    gLastTrbAvgNs = static_cast<uint32_t>(dtNs / 2ULL);
+  }
   return okCnt == 2;
 }
 
-void initCompanionSafeEhci0() {
-  gEhci0 = reinterpret_cast<volatile uint32_t *>(ml_io_map(kEhci0Phys, 0x1000));
-  gEhci1 = reinterpret_cast<volatile uint32_t *>(ml_io_map(kEhci1Phys, 0x1000));
+bool gUsb2Inited = false;
+
+vm_offset_t mapUsbKernelPhys(IOPhysicalAddress phys, IOByteCount len) {
+  IOMemoryDescriptor *md = IOMemoryDescriptor::withPhysicalAddress(phys, len, kIODirectionInOut);
+  if (!md) return 0;
+  IOMemoryMap *m = md->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapInhibitCache);
+  if (!m) { md->release(); return 0; }
+  return static_cast<vm_offset_t>(m->getVirtualAddress());
+}
+
+void updateUsbCtrlMask() {
+  gCtrlMask = (__atomic_load_n(&gXhciReady, __ATOMIC_RELAXED) ? 1u : 0u) |
+              (__atomic_load_n(&gEhci0Ready, __ATOMIC_RELAXED) ? 2u : 0u) |
+              (gOhci0Ready ? 4u : 0u) |
+              (gEhci1Ready ? 8u : 0u) |
+              (gOhci1Ready ? 16u : 0u);
+}
+
+void ensureUsb2HostControllersLocked() {
+  if (gUsb2Inited) {
+    updateUsbCtrlMask();
+    return;
+  }
+  gUsb2Inited = true;
+  // Ensure USB2 Host0/Host1 CRU gates (682..688) are open without pulsing active HOST1 resets (0 bytes in g_io_map)
+  if (auto *cru = reinterpret_cast<volatile uint32_t *>(mapUsbKernelPhys(kCruPhys, 0x4000))) {
+    wr32(cru, 0x08a8u, 0xfc0f0000u); // ACLK/HCLK_USB_ROOT+NIU, HCLK_HOST0/ARB0, HCLK_HOST1/ARB1, USB_GRF, OHCI_CLK48_0
+    wr32(cru, 0x08acu, 0x00010000u); // UTMI_OHCI_CLK48_HOST1
+    if (rd32(cru, 0x0aa8u) & ((3u << 10) | (1u << 15))) {
+      wr32(cru, 0x0aa8u, ((3u << 10) | (1u << 15)) << 16); // Deassert HOST0 resets only if asserted
+    }
+    IODelay(20);
+  }
+
+  gEhci0 = reinterpret_cast<volatile uint32_t *>(mapUsbKernelPhys(kEhci0Phys, 0x4000));
+  gOhci0 = reinterpret_cast<volatile uint32_t *>(mapUsbKernelPhys(kOhci0Phys, 0x4000));
+  gEhci1 = reinterpret_cast<volatile uint32_t *>(mapUsbKernelPhys(kEhci1Phys, 0x4000));
+  gOhci1 = reinterpret_cast<volatile uint32_t *>(mapUsbKernelPhys(kOhci1Phys, 0x4000));
+
   if (gEhci1) {
-    const uint32_t cap1 = rd32(gEhci1, 0x00) & 0xffu;
+    const uint32_t capw = rd32(gEhci1, 0x00);
+    const uint32_t cap1 = capw & 0xffu;
+    gEhci1HciVer = (capw >> 16) & 0xffffu;
     gEhci1CfgFlag = rd32(gEhci1, cap1 + 0x40) & 1u;
-  }
-  if (!gEhci0) return;
-  const uint32_t op0 = rd32(gEhci0, 0x00) & 0xffu;
-  wr32(gEhci0, op0 + 0x00, rd32(gEhci0, op0 + 0x00) & ~1u);
-  IODelay(1000);
-  wr32(gEhci0, op0 + 0x00, 1u << 1);
-  for (unsigned i = 0; i < 200; ++i) {
-    if ((rd32(gEhci0, op0 + 0x00) & (1u << 1)) == 0) break;
-    IODelay(50);
-  }
-  wr32(gEhci0, op0 + 0x00, (8u << 16) | 1u);
-  wr32(gEhci0, op0 + 0x40, 1u);
-  uint32_t psc = rd32(gEhci0, op0 + 0x44) & ~0x2au;
-  wr32(gEhci0, op0 + 0x44, psc | (1u << 12));
-  IOSleep(25);
-  psc = rd32(gEhci0, op0 + 0x44);
-  if (psc & 1u) {
-    if (((psc >> 10) & 3u) == 1u) {
-      wr32(gEhci0, op0 + 0x44, (psc & ~0x2au) | (1u << 13));
-      __atomic_fetch_add(&gEhci0Handoffs, 1u, __ATOMIC_RELAXED);
-    } else {
-      wr32(gEhci0, op0 + 0x44, (psc & ~0x2eau) | (1u << 8));
-      IOSleep(55);
-      wr32(gEhci0, op0 + 0x44, rd32(gEhci0, op0 + 0x44) & ~(1u << 8) & ~0x2au);
-      IOSleep(10);
-      psc = rd32(gEhci0, op0 + 0x44);
-      if ((psc & (1u << 2)) == 0) {
-        wr32(gEhci0, op0 + 0x44, (psc & ~0x2au) | (1u << 13));
-        __atomic_fetch_add(&gEhci0Handoffs, 1u, __ATOMIC_RELAXED);
-      }
+    if (gEhci1HciVer == 0x0100u && gEhci1CfgFlag == 0u) {
+      gEhci1Ready = 1u;
     }
   }
-  __atomic_store_n(&gEhci0Ready, 1u, __ATOMIC_RELEASE);
+
+  // Non-intrusive read-only audit of OHCI1 (actively driving FireflyHid + Rk3588Wireless RTL8821CU)
+  if (gOhci1) {
+    gOhci1Rev      = rd32(gOhci1, 0x00) & 0xffu;
+    gOhci1Control  = rd32(gOhci1, 0x04);
+    gOhci1Port0Sts = rd32(gOhci1, 0x54);
+    if (gOhci1Rev == 0x10u) {
+      gOhci1Ready = 1u;
+    }
+  }
+
+  if (gEhci0) {
+    const uint32_t capw0 = rd32(gEhci0, 0x00);
+    const uint32_t op0 = capw0 & 0xffu;
+    gEhci0HciVer = (capw0 >> 16) & 0xffffu;
+    wr32(gEhci0, op0 + 0x00, rd32(gEhci0, op0 + 0x00) & ~1u);
+    IODelay(1000);
+    wr32(gEhci0, op0 + 0x00, 1u << 1);
+    for (unsigned i = 0; i < 200; ++i) {
+      if ((rd32(gEhci0, op0 + 0x00) & (1u << 1)) == 0) break;
+      IODelay(50);
+    }
+    wr32(gEhci0, op0 + 0x00, (8u << 16) | 1u);
+    wr32(gEhci0, op0 + 0x40, 1u);
+    uint32_t psc = rd32(gEhci0, op0 + 0x44) & ~0x2au;
+    wr32(gEhci0, op0 + 0x44, psc | (1u << 12));
+    IOSleep(25);
+    psc = rd32(gEhci0, op0 + 0x44);
+    if (psc & 1u) {
+      if (((psc >> 10) & 3u) == 1u) {
+        wr32(gEhci0, op0 + 0x44, (psc & ~0x2au) | (1u << 13));
+        __atomic_fetch_add(&gEhci0Handoffs, 1u, __ATOMIC_RELAXED);
+      } else {
+        wr32(gEhci0, op0 + 0x44, (psc & ~0x2eau) | (1u << 8));
+        IOSleep(55);
+        wr32(gEhci0, op0 + 0x44, rd32(gEhci0, op0 + 0x44) & ~(1u << 8) & ~0x2au);
+        IOSleep(10);
+        psc = rd32(gEhci0, op0 + 0x44);
+        if ((psc & (1u << 2)) == 0) {
+          wr32(gEhci0, op0 + 0x44, (psc & ~0x2au) | (1u << 13));
+          __atomic_fetch_add(&gEhci0Handoffs, 1u, __ATOMIC_RELAXED);
+        }
+      }
+    }
+    __atomic_store_n(&gEhci0Ready, 1u, __ATOMIC_RELEASE);
+  }
+
+  if (gOhci0) {
+    gOhci0Rev     = rd32(gOhci0, 0x00) & 0xffu;
+    gOhci0RhDescA = rd32(gOhci0, 0x48);
+    if (gOhci0Rev == 0x10u) {
+      // Ensure Root Hub port power enabled on OHCI0 companion
+      wr32(gOhci0, 0x50, 0x00010000u); // SetGlobalPower
+      gOhci0Ready = 1u;
+    }
+  }
+  updateUsbCtrlMask();
 }
 
 bool xhciControlIn(uint32_t slotId, uint8_t bmReq, uint8_t bReq, uint16_t wVal, uint16_t wIdx, uint16_t wLen, void *out) {
@@ -633,9 +754,15 @@ void tryEnumerateXhciPort(uint32_t portIdx) {
           uint8_t inq[36] = {}, inqCdb[6] = {0x12, 0, 0, 0, 36, 0};
           if (botCommand(inqCdb, 6, inq, 36, true)) {
             memcpy(gProductStr, inq + 16, 16); gProductStr[16] = 0;
+            for (int k = 15; k >= 0 && (gProductStr[k] == ' ' || gProductStr[k] == 0); --k) gProductStr[k] = 0;
           }
-          uint8_t tur[6] = {0x00, 0, 0, 0, 0, 0};
-          (void)botCommand(tur, 6, nullptr, 0, false);
+          uint8_t tur[6] = {};
+          for (unsigned r = 0; r < 4; ++r) {
+            if (botCommand(tur, 6, nullptr, 0, false)) break;
+            uint8_t sen[18] = {}, senCdb[6] = {0x03, 0, 0, 0, 18, 0};
+            (void)botCommand(senCdb, 6, sen, 18, true);
+            IOSleep(20);
+          }
           uint8_t capBuf[8] = {}, capCdb[10] = {0x25, 0, 0, 0, 0, 0, 0, 0, 0, 0};
           if (botCommand(capCdb, 10, capBuf, 8, true)) {
             const uint32_t lastLba = (static_cast<uint32_t>(capBuf[0]) << 24) | (static_cast<uint32_t>(capBuf[1]) << 16) |
@@ -651,8 +778,7 @@ void tryEnumerateXhciPort(uint32_t portIdx) {
       }
     }
   }
-  printf("rk3588-usb: xHCI port %u slot %u speed=%u vid=0x%04x pid=0x%04x class=0x%02x msc_blocks=%llu (%s)\n",
-         gActivePort, gActiveSlot, gActiveSpeed, gActiveVid, gActivePid, gActiveClass,
+  printf(kUsbStrEnum, gActivePort, gActiveSlot, gActiveSpeed, gActiveVid, gActivePid, gActiveClass,
          static_cast<unsigned long long>(gMscBlocks), gProductStr);
 }
 
@@ -690,26 +816,104 @@ int usbDiskRead(dev_t, struct uio *uio, int) {
   return 0;
 }
 int usbStubWrite(dev_t, struct uio *, int) { return 19; }
-int usbStubIoctl(dev_t, unsigned long, char *, int, struct proc *) { return 19; }
 int usbStubStop(void *, int) { return 0; }
 int usbStubReset(int) { return 0; }
 int usbStubSelect(dev_t, int, void *, struct proc *) { return 19; }
 int usbStubMmap(dev_t, int64_t, int) { return 19; }
 void usbStubStrategy(void *) {}
 
-const struct cdevsw gUsbDiskCdevsw = {
+int usbCtrlIoctl(dev_t, unsigned long cmd, char *data, int, struct proc *) {
+  if (!data) return 22;
+  if (cmd == FIREFLY_USB_IOC_INFO) {
+    auto *info = reinterpret_cast<FireflyUsbInfo *>(data);
+    bzero(info, sizeof(*info));
+    if (gUsbLock) {
+      IOLockLock(gUsbLock);
+      ensureUsb2HostControllersLocked();
+      if (gOhci1) {
+        gOhci1Control  = rd32(gOhci1, 0x04);
+        gOhci1Port0Sts = rd32(gOhci1, 0x54);
+      }
+      IOLockUnlock(gUsbLock);
+    }
+    info->magic                = FIREFLY_USB_MAGIC;
+    info->controller_mask      = gCtrlMask;
+    info->xhci_ready           = __atomic_load_n(&gXhciReady, __ATOMIC_ACQUIRE);
+    info->snpsid               = gSnpsId;
+    info->hci_ver              = gHciVer;
+    info->ctx_size             = gCtxSize;
+    info->max_ports            = gMaxPorts;
+    info->max_slots            = gMaxSlots;
+    info->noop_dma_passes      = gNoopDmaPasses;
+    info->ehci0_ready          = __atomic_load_n(&gEhci0Ready, __ATOMIC_ACQUIRE);
+    info->ehci0_hciver         = gEhci0HciVer;
+    info->ehci0_handoffs       = __atomic_load_n(&gEhci0Handoffs, __ATOMIC_RELAXED);
+    info->ohci0_ready          = gOhci0Ready;
+    info->ohci0_rev            = gOhci0Rev;
+    info->ohci0_rh_desca       = gOhci0RhDescA;
+    info->ehci1_ready          = gEhci1Ready;
+    info->ehci1_hciver         = gEhci1HciVer;
+    info->ehci1_companion_safe = (gEhci1CfgFlag == 0u) ? 1u : 0u;
+    info->ohci1_ready          = gOhci1Ready;
+    info->ohci1_rev            = gOhci1Rev;
+    info->ohci1_control        = gOhci1Control;
+    info->ohci1_port0_sts      = gOhci1Port0Sts;
+    info->active_port          = gActivePort;
+    info->active_speed         = gActiveSpeed;
+    info->active_vid           = gActiveVid;
+    info->active_pid           = gActivePid;
+    info->msc_block_bytes      = gMscBlockSize;
+    info->msc_blocks           = gMscBlocks;
+    info->last_trb_iters       = gLastTrbIters;
+    info->last_trb_avg_ns      = gLastTrbAvgNs;
+    return 0;
+  }
+  if (cmd == FIREFLY_USB_IOC_TRB_BENCH) {
+    if (!__atomic_load_n(&gXhciReady, __ATOMIC_ACQUIRE) || !gUsbLock) return 6;
+    auto *req = reinterpret_cast<FireflyUsbTrbBenchReq *>(data);
+    uint32_t iters = req->iters ? req->iters : 64u;
+    if (iters > 256u) iters = 256u;
+    IOLockLock(gUsbLock);
+    uint32_t done = 0u;
+    const uint64_t t0 = nowNs();
+    for (uint32_t i = 0; i < iters; ++i) {
+      XhciTrb evt = {};
+      if (submitCmd(0, 0, 23u << 10, evt)) ++done;
+      else break;
+    }
+    uint64_t dtNs = nowNs() - t0;
+    if (dtNs == 0ULL) dtNs = 1ULL;
+    IOLockUnlock(gUsbLock);
+    const uint32_t elapsedUs = static_cast<uint32_t>(dtNs / 1000ULL);
+    const uint32_t avgNs = done ? static_cast<uint32_t>(dtNs / done) : 0u;
+    if (done == iters) {
+      gNoopDmaPasses += done;
+      gLastTrbIters  = done;
+      gLastTrbAvgNs  = avgNs;
+    }
+    req->completed    = done;
+    req->elapsed_us   = elapsedUs ? elapsedUs : 1u;
+    req->avg_rtt_ns   = avgNs;
+    req->trbs_per_sec = static_cast<uint32_t>((static_cast<uint64_t>(done) * 1000000000ULL) / dtNs);
+    return (done == iters) ? 0 : 5;
+  }
+  return 25;
+}
+
+const struct cdevsw FF_KCONST gUsbDiskCdevsw = {
   usbDiskOpenClose, usbDiskOpenClose, usbDiskRead, usbStubWrite,
-  usbStubIoctl, usbStubStop, usbStubReset, nullptr,
+  usbCtrlIoctl, usbStubStop, usbStubReset, nullptr,
   usbStubSelect, usbStubMmap, usbStubStrategy, nullptr, nullptr, 0
 };
 
 void usbHostWorkerMain(void *, wait_result_t) {
+  strlcpy(gProductStr, kUsbStrNone, sizeof(gProductStr));
   gUsbLock = IOLockAlloc();
   gXhci = reinterpret_cast<volatile uint32_t *>(ml_io_map(kXhciPhys, 0x10000));
   vm_offset_t dmaMap = ml_io_map_wcomb(static_cast<vm_offset_t>(kUsbDmaPhys), kUsbDmaSize);
   gDmaVirt = reinterpret_cast<uint8_t *>(dmaMap);
   if (!gUsbLock || !gXhci || !gDmaVirt) {
-    printf("rk3588-usb: failed to map xHCI or <4G DMA pool\n");
+    printf(kUsbStrMapFail);
     thread_terminate(current_thread());
     return;
   }
@@ -718,16 +922,10 @@ void usbHostWorkerMain(void *, wait_result_t) {
   if (initDwc3HostCore() && initXhciOperational()) {
     __atomic_store_n(&gXhciReady, 1u, __ATOMIC_RELEASE);
   }
-  initCompanionSafeEhci0();
+  updateUsbCtrlMask();
 
-  int major = cdevsw_add(-1, &gUsbDiskCdevsw);
-  if (major >= 0) {
-    (void)devfs_make_node((major << 24) | 0, 0, 0, 0, 0660, "usb_disk0");
-  }
-
-  printf("rk3588-usb: xHCI @ 0xfcd00000 ready=%u (snpsid=0x%08x hci=0x%x csz=%u ports=%u slots=%u noop_dma=%u/2) EHCI0=%u (handoffs=%u) EHCI1_cfg=%u\n",
-         gXhciReady, gSnpsId, gHciVer, gCtxSize, gMaxPorts, gMaxSlots, gNoopDmaPasses,
-         gEhci0Ready, gEhci0Handoffs, gEhci1CfgFlag);
+  printf(kUsbStrReady, gCtrlMask, gXhciReady, gSnpsId, gHciVer, gNoopDmaPasses,
+         gEhci0Ready, gOhci0Ready, gOhci0Rev, (gEhci1CfgFlag == 0u ? 1u : 0u), gOhci1Ready, gOhci1Control);
 
   for (;;) {
     if (__atomic_load_n(&gXhciReady, __ATOMIC_ACQUIRE)) {
@@ -735,9 +933,9 @@ void usbHostWorkerMain(void *, wait_result_t) {
       if (gActiveSlot) {
         const uint32_t poff = gCapLen + 0x400 + (gActivePort - 1u) * 0x10;
         if ((rd32(gXhci, poff) & 1u) == 0) {
-          printf("rk3588-usb: xHCI port %u disconnected\n", gActivePort);
+          printf(kUsbStrDisc, gActivePort);
           gActiveSlot = 0; gActivePort = 0; gActiveVid = 0; gActivePid = 0; gMscBlocks = 0;
-          strlcpy(gProductStr, "none", sizeof(gProductStr));
+          strlcpy(gProductStr, kUsbStrNone, sizeof(gProductStr));
         }
       } else {
         for (uint32_t p = 0; p < gMaxPorts; ++p) {
@@ -753,26 +951,44 @@ void usbHostWorkerMain(void *, wait_result_t) {
 
 } // namespace
 
+extern "C" void firefly_usb_register_dev(void) {
+  static volatile int registered = 0;
+  if (__atomic_exchange_n(&registered, 1, __ATOMIC_ACQ_REL) != 0) return;
+  int major = cdevsw_add(-1, &gUsbDiskCdevsw);
+  if (major >= 0) {
+    (void)devfs_make_node((major << 24) | 0, 0, 0, 0, 0660, kUsbStrDiskDev);
+    (void)devfs_make_node((major << 24) | 1, 0, 0, 0, 0666, kUsbStrCtrlDev);
+  }
+}
+
 extern "C" void firefly_usb_host_start(void) {
   static bool started = false;
   if (started) return;
   unsigned disable = 0;
-  if (PE_parse_boot_argn("firefly-no-usbhost", &disable, sizeof disable) && disable == 1) return;
+  if (PE_parse_boot_argn(kUsbStrBootArg, &disable, sizeof disable) && disable == 1) return;
   started = true;
   thread_t t = nullptr;
   if (kernel_thread_start(usbHostWorkerMain, nullptr, &t) == KERN_SUCCESS && t) {
-    thread_set_thread_name(t, "rk3588-usb-host");
+    thread_set_thread_name(t, kUsbStrThName);
     thread_deallocate(t);
   }
 }
 
 extern "C" size_t firefly_usb_format(char *buf, size_t cap) {
   if (!buf || cap < 64) return 0;
-  int n = snprintf(buf, cap,
-      "xhci_ready=%u snpsid=0x%08x hci=0x%x csz=%u ports=%u noop_dma_ok=%u ehci0_ready=%u ehci0_handoffs=%u ehci1_companion_safe=%u active_port=%u speed=%u vid=0x%04x pid=0x%04x class=0x%02x msc_blocks=%llu msc_block_bytes=%u product=%s",
+  if (!gUsb2Inited && gUsbLock) {
+    IOLockLock(gUsbLock);
+    ensureUsb2HostControllersLocked();
+    IOLockUnlock(gUsbLock);
+  }
+  if (!gProductStr[0]) strlcpy(gProductStr, kUsbStrNone, sizeof(gProductStr));
+  int n = snprintf(buf, cap, kUsbStrSysctl,
+      gCtrlMask,
       __atomic_load_n(&gXhciReady, __ATOMIC_RELAXED), gSnpsId, gHciVer, gCtxSize, gMaxPorts, gNoopDmaPasses,
       __atomic_load_n(&gEhci0Ready, __ATOMIC_RELAXED), __atomic_load_n(&gEhci0Handoffs, __ATOMIC_RELAXED),
+      gOhci0Ready, gOhci0Rev,
       gEhci1CfgFlag == 0 ? 1u : 0u,
+      gOhci1Ready, gOhci1Control, gLastTrbAvgNs,
       gActivePort, gActiveSpeed, gActiveVid, gActivePid, gActiveClass,
       static_cast<unsigned long long>(gMscBlocks), gMscBlockSize, gProductStr);
   if (n < 0) return 0;
