@@ -24,7 +24,7 @@ is_running() {
 }
 
 start_gw() {
-  if is_running && adb forward --list 2>/dev/null | grep -q "$FIREFLY_ADB_SERIAL tcp:$NET_PORT"; then
+  if is_running && adb forward --list 2>/dev/null | grep -q "$FIREFLY_ADB_SERIAL tcp:$NET_PORT" && timeout 4 adb -s "$FIREFLY_ADB_SERIAL" shell '/sbin/ping -c 1 -t 1 10.241.0.1 >/dev/null 2>&1' 2>/dev/null; then
     echo "[net] Host SLIRP gateway already running (PID $(cat "$PID_FILE"), forward tcp:$NET_PORT active)"
   else
     if is_running; then
