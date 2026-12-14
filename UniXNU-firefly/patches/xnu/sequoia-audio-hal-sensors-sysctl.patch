@@ -1,5 +1,5 @@
 diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
-index 240bbf6..c8381f6 100644
+index 240bbf6..8960001 100644
 --- a/bsd/kern/kern_exec.c
 +++ b/bsd/kern/kern_exec.c
 @@ -186,7 +186,7 @@
@@ -156,7 +156,7 @@ index 240bbf6..c8381f6 100644
  	}
  #endif
  
-@@ -7132,6 +7177,744 @@ create_unix_stack(vm_map_t map, load_result_t* load_result,
+@@ -7132,6 +7177,746 @@ create_unix_stack(vm_map_t map, load_result_t* load_result,
   *		word width of the kernel. Once the self-exec completes, the
   *		initproc might be different.
   */
@@ -793,6 +793,7 @@ index 240bbf6..c8381f6 100644
 +extern void firefly_typecdp_register_dev(void);
 +extern void firefly_vi_register_dev(void);
 +extern void firefly_boardio_register_dev(void);
++extern void firefly_fabric_register_dev(void);
 +			extern void firefly_wireless_register_dev(void);
 +			firefly_usb_adb_register_dev();
 +			firefly_hid_register_dev();
@@ -815,6 +816,7 @@ index 240bbf6..c8381f6 100644
 +		firefly_typecdp_register_dev();
 +		firefly_vi_register_dev();
 +		firefly_boardio_register_dev();
++		firefly_fabric_register_dev();
 +			firefly_wireless_register_dev();
 +			{
 +				unsigned int adbd_len = 0;
@@ -901,7 +903,7 @@ index 240bbf6..c8381f6 100644
  static int
  load_init_program_at_path(proc_t p, user_addr_t scratch_addr, const char* path)
  {
-@@ -7146,6 +7929,7 @@ load_init_program_at_path(proc_t p, user_addr_t scratch_addr, const char* path)
+@@ -7146,6 +7931,7 @@ load_init_program_at_path(proc_t p, user_addr_t scratch_addr, const char* path)
  	assert(p);
  	assert(scratch_addr);
  	assert(path);
@@ -909,7 +911,7 @@ index 240bbf6..c8381f6 100644
  
  	/*
  	 * Copy out program name.
-@@ -7153,6 +7937,7 @@ load_init_program_at_path(proc_t p, user_addr_t scratch_addr, const char* path)
+@@ -7153,6 +7939,7 @@ load_init_program_at_path(proc_t p, user_addr_t scratch_addr, const char* path)
  	size_t path_length = strlen(path) + 1;
  	argv0 = scratch_addr;
  	error = copyout(path, argv0, path_length);
@@ -917,7 +919,7 @@ index 240bbf6..c8381f6 100644
  	if (error) {
  		return error;
  	}
-@@ -7184,6 +7969,7 @@ load_init_program_at_path(proc_t p, user_addr_t scratch_addr, const char* path)
+@@ -7184,6 +7971,7 @@ load_init_program_at_path(proc_t p, user_addr_t scratch_addr, const char* path)
  		argv64bit[2] = USER_ADDR_NULL;
  
  		error = copyout(argv64bit, scratch_addr, sizeof(argv64bit));
@@ -925,7 +927,7 @@ index 240bbf6..c8381f6 100644
  		if (error) {
  			return error;
  		}
-@@ -7195,6 +7981,7 @@ load_init_program_at_path(proc_t p, user_addr_t scratch_addr, const char* path)
+@@ -7195,6 +7983,7 @@ load_init_program_at_path(proc_t p, user_addr_t scratch_addr, const char* path)
  		argv32bit[2] = USER_ADDR_NULL;
  
  		error = copyout(argv32bit, scratch_addr, sizeof(argv32bit));
@@ -933,7 +935,7 @@ index 240bbf6..c8381f6 100644
  		if (error) {
  			return error;
  		}
-@@ -7214,8 +8001,11 @@ load_init_program_at_path(proc_t p, user_addr_t scratch_addr, const char* path)
+@@ -7214,8 +8003,11 @@ load_init_program_at_path(proc_t p, user_addr_t scratch_addr, const char* path)
  	 * the proc isn't running yet, it's stable.
  	 */
  	set_security_token(p, proc_ucred_unsafe(p));
@@ -946,7 +948,7 @@ index 240bbf6..c8381f6 100644
  }
  
  static const char * init_programs[] = {
-@@ -7271,11 +8061,34 @@ load_init_program(proc_t p)
+@@ -7271,11 +8063,34 @@ load_init_program(proc_t p)
  	exec_log_handle = os_log_create("com.apple.xnu.bsd", "exec");
  #endif /* DEVELOPMENT || DEBUG */
  
@@ -982,7 +984,7 @@ index 240bbf6..c8381f6 100644
  
  #if DEBUG || DEVELOPMENT
  	/* Check for boot-arg suffix first */
-@@ -8254,3 +9067,356 @@ sysctl_setup_ensure_pidversion_changes_on_exec(__unused int64_t in, int64_t *out
+@@ -8254,3 +9069,375 @@ sysctl_setup_ensure_pidversion_changes_on_exec(__unused int64_t in, int64_t *out
  
  SYSCTL_TEST_REGISTER(setup_ensure_pidversion_changes_on_exec, sysctl_setup_ensure_pidversion_changes_on_exec);
  #endif /* DEBUG || DEVELOPMENT */
@@ -1324,8 +1326,15 @@ index 240bbf6..c8381f6 100644
 +    size_t len = firefly_vi_format(vibuf, sizeof(vibuf));
 +    return SYSCTL_OUT(req, vibuf, len + 1);
 +}
++static const char __attribute__((section("__DATA_CONST,__const"))) kFfSysFmtA[] = "A";
++static const char __attribute__((section("__DATA_CONST,__const"))) kFfViDescr[] =
++    "Firefly RK3588S PD_VI/ISP1 Camera Subsystem & 3x IOMMUv2 telemetry";
++static const char __attribute__((section("__DATA_CONST,__const"))) kFfBoardIoDescr[] =
++    "Firefly RK3588S GPIO0..4, PWM11/14, I2C0..7, RK806-1 PMIC & WDT0 telemetry";
++static const char __attribute__((section("__DATA_CONST,__const"))) kFfFabricDescr[] =
++    "Firefly RK3588S 3rd PL330 dmac2, HDMI0 I2S5_8CH, Dual GICv3 ITS0/1 & PMUv3 telemetry";
 +SYSCTL_PROC(_debug, OID_AUTO, firefly_vi, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
-+    0, 0, sysctl_firefly_vi, "A", "Firefly RK3588S PD_VI/ISP1 Camera Subsystem & 3x IOMMUv2 telemetry");
++    0, 0, sysctl_firefly_vi, kFfSysFmtA, kFfViDescr);
 +
 +extern size_t firefly_boardio_format(char *buf, size_t cap);
 +static int
@@ -1337,5 +1346,17 @@ index 240bbf6..c8381f6 100644
 +    return SYSCTL_OUT(req, bbuf, len + 1);
 +}
 +SYSCTL_PROC(_debug, OID_AUTO, firefly_boardio, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
-+    0, 0, sysctl_firefly_boardio, "A", "Firefly RK3588S GPIO0..4, PWM11/14, I2C0..7, RK806-1 PMIC & WDT0 telemetry");
++    0, 0, sysctl_firefly_boardio, kFfSysFmtA, kFfBoardIoDescr);
++
++extern size_t firefly_fabric_format(char *buf, size_t cap);
++static int
++sysctl_firefly_fabric SYSCTL_HANDLER_ARGS
++{
++    #pragma unused(oidp, arg1, arg2)
++    char fbuf[768] = {};
++    size_t len = firefly_fabric_format(fbuf, sizeof(fbuf));
++    return SYSCTL_OUT(req, fbuf, len + 1);
++}
++SYSCTL_PROC(_debug, OID_AUTO, firefly_fabric, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
++    0, 0, sysctl_firefly_fabric, kFfSysFmtA, kFfFabricDescr);
 +

@@ -34,6 +34,7 @@ extern "C" void firefly_vdpu121_start(void);
 extern "C" void firefly_typecdp_start(void);
 extern "C" void firefly_vi_start(void);
 extern "C" void firefly_boardio_start(void);
+extern "C" void firefly_fabric_start(void);
 extern "C" void firefly_sensors_start(void);
 extern "C" void rk3588_dvfs_start(void);
 extern "C" void firefly_trng_start(void);
@@ -624,5 +625,6 @@ void native_legacy_display_late_probe(void) {
     firefly_typecdp_start();
     firefly_vi_start();
     firefly_boardio_start();
+    firefly_fabric_start();
 }
 }

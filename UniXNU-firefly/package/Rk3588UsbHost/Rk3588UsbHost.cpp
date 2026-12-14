@@ -68,6 +68,8 @@ kern_return_t thread_terminate(thread_t thread);
 thread_t current_thread(void);
 }
 
+extern "C" size_t firefly_usb_format(char *buf, size_t cap);
+
 namespace {
 
 const char FF_KCONST kUsbStrNone[]     = "none";
@@ -783,7 +785,21 @@ void tryEnumerateXhciPort(uint32_t portIdx) {
 }
 
 int usbDiskOpenClose(dev_t, int, int, struct proc *) { return 0; }
-int usbDiskRead(dev_t, struct uio *uio, int) {
+int usbDiskRead(dev_t dev, struct uio *uio, int) {
+  if ((dev & 0xffffff) == 1) {
+    if (!uio) return 22;
+    char kbuf[640];
+    size_t len = firefly_usb_format(kbuf, sizeof(kbuf) - 2u);
+    kbuf[len++] = 0x0a;
+    kbuf[len] = 0;
+    const off_t off = uio_offset(uio);
+    if (off < 0 || static_cast<size_t>(off) >= len) return 0;
+    const user_ssize_t resid = uio_resid(uio);
+    if (resid <= 0) return 0;
+    const size_t avail = len - static_cast<size_t>(off);
+    const int chunk = (static_cast<size_t>(resid) < avail) ? static_cast<int>(resid) : static_cast<int>(avail);
+    return uiomove(kbuf + off, chunk, uio);
+  }
   if (!gMscBlocks || !gUsbLock || !uio || !gMscBlockSize) return 6;
   int64_t byteOff = uio_offset(uio);
   user_ssize_t want = uio_resid(uio);
@@ -815,10 +831,29 @@ int usbDiskRead(dev_t, struct uio *uio, int) {
   }
   return 0;
 }
-int usbStubWrite(dev_t, struct uio *, int) { return 19; }
+int usbStubWrite(dev_t dev, struct uio *uio, int) {
+  if ((dev & 0xffffff) != 1) return 19;
+  if (!uio) return 22;
+  user_ssize_t resid = uio_resid(uio);
+  if (resid <= 0) return 0;
+  if (resid > 4096) return 22;
+  if (!gUsb2Inited && gUsbLock) {
+    IOLockLock(gUsbLock);
+    ensureUsb2HostControllersLocked();
+    IOLockUnlock(gUsbLock);
+  }
+  char sink[256];
+  while (resid > 0) {
+    const int step = (resid > static_cast<user_ssize_t>(sizeof(sink))) ? static_cast<int>(sizeof(sink)) : static_cast<int>(resid);
+    int err = uiomove(sink, step, uio);
+    if (err) return err;
+    resid -= step;
+  }
+  return 0;
+}
 int usbStubStop(void *, int) { return 0; }
 int usbStubReset(int) { return 0; }
-int usbStubSelect(dev_t, int, void *, struct proc *) { return 19; }
+int usbStubSelect(dev_t dev, int, void *, struct proc *) { return ((dev & 0xffffff) == 1 || gMscBlocks) ? 1 : 0; }
 int usbStubMmap(dev_t, int64_t, int) { return 19; }
 void usbStubStrategy(void *) {}
 

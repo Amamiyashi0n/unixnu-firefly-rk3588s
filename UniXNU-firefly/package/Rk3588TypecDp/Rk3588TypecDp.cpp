@@ -47,8 +47,15 @@ struct cdevsw {
 
 int cdevsw_add(int index, const struct cdevsw *csw);
 void *devfs_make_node(dev_t dev, int chrblk, uid_t uid, gid_t gid, int perms, const char *fmt, ...);
+typedef int64_t user_ssize_t;
+typedef int64_t off_t;
+int uiomove(const char *cp, int n, struct uio *uio);
+user_ssize_t uio_resid(struct uio *a_uio);
+off_t uio_offset(struct uio *a_uio);
 bool firefly_sensors_i2c2_read(uint8_t chip, uint8_t reg, uint8_t *out, unsigned count);
 }
+
+extern "C" size_t firefly_typecdp_format(char *buf, size_t cap);
 
 namespace {
 
@@ -172,10 +179,45 @@ bool ensureInitLocked() {
 }
 
 int tcOpenClose(dev_t, int, int, struct proc *) { return 0; }
-int tcReadWrite(dev_t, struct uio *, int) { return 19; }
+int tcRead(dev_t, struct uio *uio, int) {
+  if (!uio || !gLock) return 22;
+  IOLockLock(gLock);
+  if (!ensureInitLocked()) { IOLockUnlock(gLock); return 6; }
+  char kbuf[640];
+  size_t len = firefly_typecdp_format(kbuf, sizeof(kbuf) - 2u);
+  kbuf[len++] = 0x0a;
+  kbuf[len] = 0;
+  IOLockUnlock(gLock);
+  const off_t off = uio_offset(uio);
+  if (off < 0 || static_cast<size_t>(off) >= len) return 0;
+  const user_ssize_t resid = uio_resid(uio);
+  if (resid <= 0) return 0;
+  const size_t avail = len - static_cast<size_t>(off);
+  const int chunk = (static_cast<size_t>(resid) < avail) ? static_cast<int>(resid) : static_cast<int>(avail);
+  return uiomove(kbuf + off, chunk, uio);
+}
+
+int tcWrite(dev_t, struct uio *uio, int) {
+  if (!uio || !gLock) return 22;
+  user_ssize_t resid = uio_resid(uio);
+  if (resid <= 0) return 0;
+  if (resid > 4096) return 22;
+  IOLockLock(gLock);
+  const bool ok = ensureInitLocked();
+  IOLockUnlock(gLock);
+  if (!ok) return 6;
+  char sink[256];
+  while (resid > 0) {
+    const int step = (resid > static_cast<user_ssize_t>(sizeof(sink))) ? static_cast<int>(sizeof(sink)) : static_cast<int>(resid);
+    int err = uiomove(sink, step, uio);
+    if (err) return err;
+    resid -= step;
+  }
+  return 0;
+}
 int tcStop(void *, int) { return 0; }
 int tcReset(int) { return 0; }
-int tcSelect(dev_t, int, void *, struct proc *) { return 19; }
+int tcSelect(dev_t, int, void *, struct proc *) { return 1; }
 int tcMmap(dev_t, int64_t, int) { return 19; }
 void tcStrategy(void *) {}
 
@@ -233,7 +275,7 @@ int tcIoctl(dev_t, unsigned long cmd, char *data, int, struct proc *) {
 }
 
 const struct cdevsw FF_KCONST gTypecDpCdevsw = {
-  tcOpenClose, tcOpenClose, tcReadWrite, tcReadWrite,
+  tcOpenClose, tcOpenClose, tcRead, tcWrite,
   tcIoctl, tcStop, tcReset, nullptr,
   tcSelect, tcMmap, tcStrategy, nullptr, nullptr, 0
 };

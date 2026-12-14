@@ -47,11 +47,18 @@ struct cdevsw {
 
 int cdevsw_add(int index, const struct cdevsw *csw);
 void *devfs_make_node(dev_t dev, int chrblk, uid_t uid, gid_t gid, int perms, const char *fmt, ...);
+typedef int64_t user_ssize_t;
+typedef int64_t off_t;
+int uiomove(const char *cp, int n, struct uio *uio);
+user_ssize_t uio_resid(struct uio *a_uio);
+off_t uio_offset(struct uio *a_uio);
 
 int rk3588_rk806_read(uint8_t reg, uint8_t *value);
 int rk3588_rk806_buck_get_uv(unsigned n, uint32_t *microvolts);
 int rk3588_rk860x_get_uv(unsigned bus, uint8_t address, uint32_t *microvolts, unsigned *id);
 }
+
+extern "C" size_t firefly_boardio_format(char *buf, size_t cap);
 
 namespace {
 
@@ -199,10 +206,45 @@ bool ensureInitLocked() {
 }
 
 int biOpenClose(dev_t, int, int, struct proc *) { return 0; }
-int biReadWrite(dev_t, struct uio *, int) { return 19; }
+int biRead(dev_t, struct uio *uio, int) {
+  if (!uio || !gLock) return 22;
+  IOLockLock(gLock);
+  if (!ensureInitLocked()) { IOLockUnlock(gLock); return 6; }
+  char kbuf[640];
+  size_t len = firefly_boardio_format(kbuf, sizeof(kbuf) - 2u);
+  kbuf[len++] = 0x0a;
+  kbuf[len] = 0;
+  IOLockUnlock(gLock);
+  const off_t off = uio_offset(uio);
+  if (off < 0 || static_cast<size_t>(off) >= len) return 0;
+  const user_ssize_t resid = uio_resid(uio);
+  if (resid <= 0) return 0;
+  const size_t avail = len - static_cast<size_t>(off);
+  const int chunk = (static_cast<size_t>(resid) < avail) ? static_cast<int>(resid) : static_cast<int>(avail);
+  return uiomove(kbuf + off, chunk, uio);
+}
+
+int biWrite(dev_t, struct uio *uio, int) {
+  if (!uio || !gLock) return 22;
+  user_ssize_t resid = uio_resid(uio);
+  if (resid <= 0) return 0;
+  if (resid > 4096) return 22;
+  IOLockLock(gLock);
+  const bool ok = ensureInitLocked();
+  IOLockUnlock(gLock);
+  if (!ok) return 6;
+  char sink[256];
+  while (resid > 0) {
+    const int step = (resid > static_cast<user_ssize_t>(sizeof(sink))) ? static_cast<int>(sizeof(sink)) : static_cast<int>(resid);
+    int err = uiomove(sink, step, uio);
+    if (err) return err;
+    resid -= step;
+  }
+  return 0;
+}
 int biStop(void *, int) { return 0; }
 int biReset(int) { return 0; }
-int biSelect(dev_t, int, void *, struct proc *) { return 19; }
+int biSelect(dev_t, int, void *, struct proc *) { return 1; }
 int biMmap(dev_t, int64_t, int) { return 19; }
 void biStrategy(void *) {}
 
@@ -268,7 +310,7 @@ int biIoctl(dev_t, unsigned long cmd, char *data, int, struct proc *) {
 }
 
 const struct cdevsw FF_KCONST gBoardIoCdevsw = {
-  biOpenClose, biOpenClose, biReadWrite, biReadWrite,
+  biOpenClose, biOpenClose, biRead, biWrite,
   biIoctl, biStop, biReset, nullptr,
   biSelect, biMmap, biStrategy, nullptr, nullptr, 0
 };

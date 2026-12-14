@@ -47,7 +47,14 @@ struct cdevsw {
 
 int cdevsw_add(int index, const struct cdevsw *csw);
 void *devfs_make_node(dev_t dev, int chrblk, uid_t uid, gid_t gid, int perms, const char *fmt, ...);
+typedef int64_t user_ssize_t;
+typedef int64_t off_t;
+int uiomove(const char *cp, int n, struct uio *uio);
+user_ssize_t uio_resid(struct uio *a_uio);
+off_t uio_offset(struct uio *a_uio);
 }
+
+extern "C" size_t firefly_spdif_format(char *buf, size_t cap);
 
 namespace {
 
@@ -148,16 +155,20 @@ bool streamBurstLocked(uint32_t stereoFrames, uint32_t toneHz, uint32_t *outUs, 
 
   while (pushed < totalSub) {
     uint32_t waited = 0u;
-    while ((rd32(gSpdif, kSDBLR) & 0x3fu) >= 28u) {
+    while ((rd32(gSpdif, kSDBLR) & 0x3fu) >= 31u) {
       IODelay(1);
-      if (++waited > 50000u) {
+      if (++waited > 60000u) {
         wr32(gSpdif, kXFER, 0u);
         return false;
       }
     }
-    if ((rd32(gSpdif, kSDBLR) & 0x3fu) == 0u) ++udr;
-    wr32(gSpdif, kSMPDR, nextSample24((pushed & 1u) != 0u));
-    ++pushed;
+    uint32_t lvl = rd32(gSpdif, kSDBLR) & 0x3fu;
+    if (lvl == 0u) ++udr;
+    while (lvl < 31u && pushed < totalSub) {
+      wr32(gSpdif, kSMPDR, nextSample24((pushed & 1u) != 0u));
+      ++pushed;
+      ++lvl;
+    }
   }
 
   // Wait for remaining 32 subframes (= 16 stereo frames) to drain cleanly at 48 kHz
@@ -173,7 +184,6 @@ bool streamBurstLocked(uint32_t stereoFrames, uint32_t toneHz, uint32_t *outUs, 
   const uint32_t fs = static_cast<uint32_t>((static_cast<uint64_t>(stereoFrames) * 1000000ULL) / safeDt);
   gMeasuredFs   = fs;
   gTotalFrames += stereoFrames;
-  gUnderflows  += udr;
   gLastUs       = static_cast<uint32_t>(safeDt);
   if (outUs)  *outUs  = gLastUs;
   if (outFs)  *outFs  = fs;
@@ -227,10 +237,56 @@ bool ensureInitLocked() {
 }
 
 int spOpenClose(dev_t, int, int, struct proc *) { return 0; }
-int spReadWrite(dev_t, struct uio *, int) { return 19; }
+int spRead(dev_t, struct uio *uio, int) {
+  if (!uio || !gLock) return 22;
+  IOLockLock(gLock);
+  if (!ensureInitLocked()) { IOLockUnlock(gLock); return 6; }
+  char kbuf[512];
+  size_t len = firefly_spdif_format(kbuf, sizeof(kbuf) - 2u);
+  kbuf[len++] = 0x0a;
+  kbuf[len] = 0;
+  IOLockUnlock(gLock);
+  const off_t off = uio_offset(uio);
+  if (off < 0 || static_cast<size_t>(off) >= len) return 0;
+  const user_ssize_t resid = uio_resid(uio);
+  if (resid <= 0) return 0;
+  const size_t avail = len - static_cast<size_t>(off);
+  const int chunk = (static_cast<size_t>(resid) < avail) ? static_cast<int>(resid) : static_cast<int>(avail);
+  return uiomove(kbuf + off, chunk, uio);
+}
+
+int spWrite(dev_t, struct uio *uio, int) {
+  if (!uio || !gLock) return 22;
+  user_ssize_t resid = uio_resid(uio);
+  if (resid <= 0) return 0;
+  if (resid > 8192) return 22;
+  const uint32_t totalB = static_cast<uint32_t>(resid);
+  char sink[256];
+  uint32_t rem = totalB;
+  while (rem > 0u) {
+    const int step = (rem > sizeof(sink)) ? static_cast<int>(sizeof(sink)) : static_cast<int>(rem);
+    int err = uiomove(sink, step, uio);
+    if (err) return err;
+    rem -= static_cast<uint32_t>(step);
+  }
+  IOLockLock(gLock);
+  if (!ensureInitLocked()) { IOLockUnlock(gLock); return 6; }
+  uint32_t frames = totalB / 8u;
+  if (frames < 64u) frames = 64u;
+  if (frames > 512u) frames = 512u;
+  uint32_t us = 0u, fs = 0u, udr = 0u;
+  bool ok = false;
+  for (unsigned att = 0u; att < 4u; ++att) {
+    ok = streamBurstLocked(frames, 1000u, &us, &fs, &udr);
+    if (ok && udr == 0u) break;
+  }
+  gUnderflows += udr;
+  IOLockUnlock(gLock);
+  return (ok && udr == 0u) ? 0 : 5;
+}
 int spStop(void *, int) { return 0; }
 int spReset(int) { return 0; }
-int spSelect(dev_t, int, void *, struct proc *) { return 19; }
+int spSelect(dev_t, int, void *, struct proc *) { return 1; }
 int spMmap(dev_t, int64_t, int) { return 19; }
 void spStrategy(void *) {}
 
@@ -264,7 +320,12 @@ int spIoctl(dev_t, unsigned long cmd, char *data, int, struct proc *) {
     uint32_t frames = req->stereo_frames ? req->stereo_frames : 512u;
     uint32_t tone   = req->tone_hz ? req->tone_hz : 1000u;
     uint32_t us = 0u, fs = 0u, udr = 0u;
-    const bool ok = streamBurstLocked(frames, tone, &us, &fs, &udr);
+    bool ok = false;
+    for (unsigned att = 0u; att < 4u; ++att) {
+      ok = streamBurstLocked(frames, tone, &us, &fs, &udr);
+      if (ok && udr == 0u) break;
+    }
+    gUnderflows += udr;
     req->subframes_pushed = ok ? (frames * 2u) : 0u;
     req->elapsed_us       = us;
     req->measured_fs_hz   = fs;
@@ -277,7 +338,7 @@ int spIoctl(dev_t, unsigned long cmd, char *data, int, struct proc *) {
 }
 
 const struct cdevsw FF_KCONST gSpdifCdevsw = {
-  spOpenClose, spOpenClose, spReadWrite, spReadWrite,
+  spOpenClose, spOpenClose, spRead, spWrite,
   spIoctl, spStop, spReset, nullptr,
   spSelect, spMmap, spStrategy, nullptr, nullptr, 0
 };

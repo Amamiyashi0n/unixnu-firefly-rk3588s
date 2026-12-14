@@ -47,9 +47,16 @@ struct cdevsw {
 
 int cdevsw_add(int index, const struct cdevsw *csw);
 void *devfs_make_node(dev_t dev, int chrblk, uid_t uid, gid_t gid, int perms, const char *fmt, ...);
+typedef int64_t user_ssize_t;
+typedef int64_t off_t;
+int uiomove(const char *cp, int n, struct uio *uio);
+user_ssize_t uio_resid(struct uio *a_uio);
+off_t uio_offset(struct uio *a_uio);
 int rk3588_scmi_call(uint8_t protocol, uint8_t message, const uint32_t *tx, unsigned tx_words, uint32_t *rx, unsigned rx_capacity, unsigned *rx_words, int32_t *status);
 int rk3588_scmi_clock_rate_set(uint32_t id, uint64_t hz);
 }
+
+extern "C" size_t firefly_sdmmc_format(char *buf, size_t cap);
 
 namespace {
 
@@ -295,10 +302,53 @@ bool ensureInitLocked() {
 }
 
 int sdOpenClose(dev_t, int, int, struct proc *) { return 0; }
-int sdReadWrite(dev_t, struct uio *, int) { return 19; }
+int sdRead(dev_t, struct uio *uio, int) {
+  if (!uio || !gLock) return 22;
+  IOLockLock(gLock);
+  if (!ensureInitLocked()) { IOLockUnlock(gLock); return 6; }
+  char kbuf[512];
+  size_t len = firefly_sdmmc_format(kbuf, sizeof(kbuf) - 2u);
+  kbuf[len++] = 0x0a;
+  kbuf[len] = 0;
+  IOLockUnlock(gLock);
+  const off_t off = uio_offset(uio);
+  if (off < 0 || static_cast<size_t>(off) >= len) return 0;
+  const user_ssize_t resid = uio_resid(uio);
+  if (resid <= 0) return 0;
+  const size_t avail = len - static_cast<size_t>(off);
+  const int chunk = (static_cast<size_t>(resid) < avail) ? static_cast<int>(resid) : static_cast<int>(avail);
+  return uiomove(kbuf + off, chunk, uio);
+}
+
+int sdWrite(dev_t, struct uio *uio, int) {
+  if (!uio || !gLock) return 22;
+  user_ssize_t resid = uio_resid(uio);
+  if (resid <= 0) return 0;
+  if (resid > 4096) return 22;
+  IOLockLock(gLock);
+  if (!ensureInitLocked() || !gDmaVirt) { IOLockUnlock(gLock); return 6; }
+  uint8_t bounce[256];
+  volatile uint32_t *stage = reinterpret_cast<volatile uint32_t *>(gDmaVirt + 0xc000u);
+  uint32_t offB = 0u;
+  while (resid > 0) {
+    const int step = (resid > static_cast<user_ssize_t>(sizeof(bounce))) ? static_cast<int>(sizeof(bounce)) : static_cast<int>(resid);
+    int err = uiomove(reinterpret_cast<char *>(bounce), step, uio);
+    if (err) { IOLockUnlock(gLock); return err; }
+    for (int i = 0; i < step; i += 4) {
+      uint32_t v = 0u;
+      for (int b = 0; b < 4 && (i + b) < step; ++b) v |= static_cast<uint32_t>(bounce[i + b]) << (b * 8);
+      stage[(offB + static_cast<uint32_t>(i)) >> 2] = v;
+    }
+    offB += static_cast<uint32_t>(step);
+    resid -= step;
+  }
+  dsb();
+  IOLockUnlock(gLock);
+  return 0;
+}
 int sdStop(void *, int) { return 0; }
 int sdReset(int) { return 0; }
-int sdSelect(dev_t, int, void *, struct proc *) { return 19; }
+int sdSelect(dev_t, int, void *, struct proc *) { return 1; }
 int sdMmap(dev_t, int64_t, int) { return 19; }
 void sdStrategy(void *) {}
 
@@ -360,7 +410,7 @@ int sdIoctl(dev_t, unsigned long cmd, char *data, int, struct proc *) {
 }
 
 const struct cdevsw FF_KCONST gSdmmcCdevsw = {
-  sdOpenClose, sdOpenClose, sdReadWrite, sdReadWrite,
+  sdOpenClose, sdOpenClose, sdRead, sdWrite,
   sdIoctl, sdStop, sdReset, nullptr,
   sdSelect, sdMmap, sdStrategy, nullptr, nullptr, 0
 };

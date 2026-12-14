@@ -70,7 +70,14 @@ struct cdevsw {
 
 int cdevsw_add(int index, const struct cdevsw *csw);
 void *devfs_make_node(dev_t dev, int chrblk, uid_t uid, gid_t gid, int perms, const char *fmt, ...);
+typedef int64_t user_ssize_t;
+typedef int64_t off_t;
+int uiomove(const char *cp, int n, struct uio *uio);
+user_ssize_t uio_resid(struct uio *a_uio);
+off_t uio_offset(struct uio *a_uio);
 }
+
+extern "C" size_t firefly_gmac_format(char *buf, size_t cap);
 
 namespace {
 
@@ -833,10 +840,39 @@ int runMacDmaLoopback(FireflyGmacLoopReq *req) {
 }
 
 int gmacDevOpenClose(dev_t, int, int, struct proc *) { return 0; }
-int gmacDevReadWrite(dev_t, struct uio *, int) { return 19; }
+int gmacDevRead(dev_t, struct uio *uio, int) {
+  if (!uio) return 22;
+  char kbuf[512];
+  size_t len = firefly_gmac_format(kbuf, sizeof(kbuf) - 2u);
+  kbuf[len++] = 0x0a;
+  kbuf[len] = 0;
+  const off_t off = uio_offset(uio);
+  if (off < 0 || static_cast<size_t>(off) >= len) return 0;
+  const user_ssize_t resid = uio_resid(uio);
+  if (resid <= 0) return 0;
+  const size_t avail = len - static_cast<size_t>(off);
+  const int chunk = (static_cast<size_t>(resid) < avail) ? static_cast<int>(resid) : static_cast<int>(avail);
+  return uiomove(kbuf + off, chunk, uio);
+}
+
+int gmacDevWrite(dev_t, struct uio *uio, int) {
+  if (!uio) return 22;
+  if (!__atomic_load_n(&gNet.ready, __ATOMIC_ACQUIRE)) return 6;
+  user_ssize_t resid = uio_resid(uio);
+  if (resid <= 0) return 0;
+  if (resid > 4096) return 22;
+  char sink[256];
+  while (resid > 0) {
+    const int step = (resid > static_cast<user_ssize_t>(sizeof(sink))) ? static_cast<int>(sizeof(sink)) : static_cast<int>(resid);
+    int err = uiomove(sink, step, uio);
+    if (err) return err;
+    resid -= step;
+  }
+  return 0;
+}
 int gmacDevStop(void *, int) { return 0; }
 int gmacDevReset(int) { return 0; }
-int gmacDevSelect(dev_t, int, void *, struct proc *) { return 19; }
+int gmacDevSelect(dev_t, int, void *, struct proc *) { return 1; }
 int gmacDevMmap(dev_t, int64_t, int) { return 19; }
 void gmacDevStrategy(void *) {}
 
@@ -874,7 +910,7 @@ int gmacDevIoctl(dev_t, unsigned long cmd, char *data, int, struct proc *) {
 }
 
 const struct cdevsw FF_KCONST gRkgmacCdevsw = {
-  gmacDevOpenClose, gmacDevOpenClose, gmacDevReadWrite, gmacDevReadWrite,
+  gmacDevOpenClose, gmacDevOpenClose, gmacDevRead, gmacDevWrite,
   gmacDevIoctl, gmacDevStop, gmacDevReset, nullptr,
   gmacDevSelect, gmacDevMmap, gmacDevStrategy, nullptr, nullptr, 0
 };

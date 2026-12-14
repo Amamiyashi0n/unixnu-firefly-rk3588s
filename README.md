@@ -52,7 +52,7 @@ Bare-metal **macOS Sequoia 15.8.3 (24H241)** porting workspace for the **Firefly
 | Directory | Description |
 | --- | --- |
 | `uefi-firefly/` | Firefly `edk2-rk3588` platform, ARM64 Image launcher, DarwinBoot Sequoia/entropy/PAuth patches, and local `Vop2Dxe` override |
-| `UniXNU-firefly/` | Firefly board definitions, `firefly.dts`, Sequoia kernel driver packages (`Rk3588Display`, `Rk3588VopDirect`, `Rk3588Hid`, `Rk3588Emmc`, `Rk3588UsbAdb`, `Rk3588Gmac1`, `Rk3588Audio`, `Rk3588Sensors`, `Rk3588Dvfs`, `Rk3588Trng`, `Rk3588UsbHost`, `Rk3588Npu`, `Rk3588Rga`, `Rk3588Vpu`, `Rk3588Jpegd`, `Rk3588Dma`, `Rk3588Rga2`, `Rk3588Iep`, `Rk3588Venc`, `Rk3588Vdec`, `Rk3588Av1d`, `Rk3588Wireless`, `Rk3588PcieSata`, `Rk3588Sdmmc`, `Rk3588Spdif`, `Rk3588Vdpu121`, `Rk3588TypecDp`, `Rk3588CameraVi`, `Rk3588BoardIo`, `Rk3588Net`, `FireflyPlayer`, `FireflyWireless`, `FireflyMonitor`, `FireflyVision`, `FireflyAudioStudio` .. `FireflySiliconStudio` [40 native `arm64e` Aqua apps], `Mali`), and Sequoia root ADT injector |
+| `UniXNU-firefly/` | Firefly board definitions, `firefly.dts`, Sequoia kernel driver packages (`Rk3588Display`, `Rk3588VopDirect`, `Rk3588Hid`, `Rk3588Emmc`, `Rk3588UsbAdb`, `Rk3588Gmac1`, `Rk3588Audio`, `Rk3588Sensors`, `Rk3588Dvfs`, `Rk3588Trng`, `Rk3588UsbHost`, `Rk3588Npu`, `Rk3588Rga`, `Rk3588Vpu`, `Rk3588Jpegd`, `Rk3588Dma`, `Rk3588Rga2`, `Rk3588Iep`, `Rk3588Venc`, `Rk3588Vdec`, `Rk3588Av1d`, `Rk3588Wireless`, `Rk3588PcieSata`, `Rk3588Sdmmc`, `Rk3588Spdif`, `Rk3588Vdpu121`, `Rk3588TypecDp`, `Rk3588CameraVi`, `Rk3588BoardIo`, `Rk3588SysFabric`, `Rk3588Net`, `FireflyPlayer`, `FireflyWireless`, `FireflyMonitor`, `FireflyVision`, `FireflyAudioStudio` .. `FireflyFabricStudio` [41 native `arm64e` Aqua apps], `Mali`), and Sequoia root ADT injector |
 | `tools/` | UART2 (1.5 Mbps) board-control/staging scripts and QARMA5/PRF software PAuth implementation (`tools/pauth/`) |
 | `patches/` | Host toolchain compatibility patches |
 | `.agent/` | Agent handover docs covering architecture, operational workflows, safety rules, and progress/TODOs |
@@ -64,7 +64,7 @@ See [`.agent/README.md`](.agent/README.md) and [`.agent/progress-and-todos.md`](
 ## 模块化零残留工程工具链与仓库治理规范 (`./firefly.sh` / `Makefile`)
 
 本仓库严格执行两项常驻工程铁律（已同步记录于全部 `.agent/` 文档并由 `./firefly.sh doctor` 强制校验）：
-1. **尽量不要我进行手动重启操作**：全程通过软件可控通道（`adb` / Rockusb Loader / Maskrom / UEFI 热复位）完成在线刷写、自愈与实机回归，连续 **118 次** 免物理按键刷写（`0` 次手动重启）。
+1. **尽量不要我进行手动重启操作**：全程通过软件可控通道（`adb` / Rockusb Loader / Maskrom / UEFI 热复位）完成在线刷写、自愈与实机回归，连续 **128 次** 免物理按键刷写（`0` 次手动重启）。
 2. **注意进行仓库文件的管理，不要东西乱放**：严守根目录白名单（`ALLOWED_ROOT_ITEMS`）与宿主机 `/tmp` 零残留规范；所有自动化脚本集中于 `scripts/`，临时目录 `.agent-tmp/run-XXXXXX` 退出即销毁，历史大体积构建产物通过 `SHA256SUMS` 留档并由 `./firefly.sh prune` 按配额滚动管理。
 
 ### 常用命令速览
@@ -75,6 +75,6 @@ See [`.agent/README.md`](.agent/README.md) and [`.agent/progress-and-todos.md`](
 - `./firefly.sh flash [--flash-only|--wait-boot] [IMG]`：零手动物理重启全自动在线刷写与两阶段无超时冷启动就绪确认
 - `./firefly.sh heal-adb`：通过串口控制台自动探测并软恢复 USB ADB 守护进程（零物理重启）
 - `./firefly.sh net --start|--stop|--status|--bench`：管理宿主机零 `sudo` 用户态 SLIRP/NAT 网关并在板端 `UID 501` 下实测 XNU `utun0` IPv4/DNS/TLS 1.3 HTTPS（`59.50 Mbps` TCP，`curl` & `NSURLSession` HTTP/2 200）
-- `./firefly.sh verify --quick|--full`：在板端实机执行快速冒烟或 60/60 全 SoC 硬件与 136/136 DTS 驱动端到端回归测试
+- `./firefly.sh verify --quick|--full`：在板端实机执行快速冒烟或 62/62 全 SoC 硬件、136/136 DTS 驱动与 10/10 `/dev/rk*` POSIX VFS 端到端回归测试
 - `./firefly.sh prune [--keep 5]`：归档 SHA-256 账本并清理历史冗余镜像、日志与临时目录
 - `./firefly.sh sync-git --check`：执行隐私零泄漏审计、16 项预检与洁净推送仓库差异校验
