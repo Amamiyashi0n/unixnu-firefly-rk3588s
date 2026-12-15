@@ -64,7 +64,7 @@ pay.mkdir(parents=True)
 shutil.copyfile(addon_path, pay / "kernel.macho.gpuaddon")
 
 out_img = scratch / "payload.img"
-subprocess.run(["mformat", "-C", "-F", "-T", str(144 * 2048), "-v", "SEQUOIAPRB", "-i", str(out_img), "::"], check=True)
+subprocess.run(["mformat", "-C", "-F", "-d", "1", "-T", str(144 * 2048), "-v", "SEQUOIAPRB", "-i", str(out_img), "::"], check=True)
 subprocess.run(["mcopy", "-i", str(out_img), "-s", str(scratch / "EFI"), "::/"], check=True)
 
 assert subprocess.check_output(["mtype", "-i", str(out_img), "::/EFI/UniXNU/Payloads/kernel.macho"]) == kern_b

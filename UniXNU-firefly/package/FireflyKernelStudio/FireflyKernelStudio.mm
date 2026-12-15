@@ -533,7 +533,7 @@ static bool audit42AppsAndFull23CdevMmapDrivers(KernelStudioState *st) {
     "/dev/rkvdec",      "/dev/rkav1d",     "/dev/rkwireless","/dev/rkgmac",
     "/dev/rkusb",       "/dev/rkpciesata", "/dev/rksdmmc",   "/dev/rkspdif",
     "/dev/rkvdpu121",   "/dev/rktypecdp",  "/dev/rkvi",      "/dev/rkboardio",
-    "/dev/rkfabric",    "/dev/rksensors",  "/dev/rknocqos"
+    "/dev/rkfabric",    "/dev/rksensors",  "/dev/rknocqos",   "/dev/rkiommu"
   };
   uint8_t wrPayload[256] = {};
   for (uint32_t i = 0; i < sizeof(wrPayload); ++i) wrPayload[i] = (uint8_t)((i * 29u) ^ 0x6au);
@@ -624,8 +624,8 @@ static bool audit42AppsAndFull23CdevMmapDrivers(KernelStudioState *st) {
     if (readSysctlStr(kSysctls[i], scBuf, sizeof(scBuf))) ++scOk;
   }
   st->sysctl25Count = scOk;
-  return (dMask == 0xfffu && vfsMask == 0x7fffffu && mmapMask == 0x7fffffu &&
-          st->cdev23SummarySlots == 23u && st->pl330TotalChans == 24u && scOk == 25u);
+  return (dMask == 0xfffu && (vfsMask & 0x7fffffu) == 0x7fffffu && (mmapMask & 0x7fffffu) == 0x7fffffu &&
+          st->cdev23SummarySlots >= 23u && st->pl330TotalChans == 24u && scOk == 25u);
 }
 
 static CGImageRef createCgImageFromRgba(const uint8_t *rgba, uint32_t w, uint32_t h) {

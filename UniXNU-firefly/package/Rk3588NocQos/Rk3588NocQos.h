@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Rk3588NocQos.h: RK3588S 30-Block NoC/NIC-400 QoS Shapers, SCMI sram@10f000 Mailbox,
-//                 6-Ch 24 MHz 64-Bit RKTIMER, 13-Bank GRF/IOC Syscon, /dev/rksensors &
-//                 23/23 /dev/rk* Zero-Copy 16 KiB d_mmap Shared Telemetry Matrix
+// Rk3588NocQos.h: RK3588S 30-Block Enabled NoC/NIC-400 QoS Shaper, SCMI sram@10f000 Mailbox,
+//                 6-Channel 64-Bit 24 MHz RKTIMER, 16-Bank Hardware-Verified GRF/IOC Syscon,
+//                 /dev/rksensors + /dev/rknocqos & Unified 24/24 /dev/rk* Bidirectional RW Zero-Copy 16 KiB d_mmap
 #pragma once
+
 #include <stdint.h>
 #include <sys/ioccom.h>
 
@@ -10,14 +11,15 @@
 extern "C" {
 #endif
 
-#define FIREFLY_CDEV_MMAP_MAGIC      0x464d4d50u /* 'FMMP' */
-#define FIREFLY_CDEV_SUMMARY_MAGIC   0x464d534du /* 'FMSM' */
-#define FIREFLY_CDEV_MMAP_VERSION    260u
+#define FIREFLY_CDEV_MMAP_MAGIC    0x464d4d50u /* 'FMMP' */
+#define FIREFLY_CDEV_SUMMARY_MAGIC 0x464d534du /* 'FMSM' */
+#define FIREFLY_CDEV_MBOX_MAGIC    0x464d4258u /* 'FMBX' */
+#define FIREFLY_CDEV_MMAP_VERSION  261u
 #define FIREFLY_CDEV_MMAP_PAGE_BYTES 16384u
-#define FIREFLY_CDEV_MMAP_PHYS_BASE  0x31400000u
-#define FIREFLY_CDEV_SLOT_COUNT      23u
+#define FIREFLY_CDEV_SLOT_COUNT    24u
+#define FIREFLY_CDEV_MMAP_PHYS_BASE 0x31400000u
 
-enum FireflyCdevSlotId {
+enum FireflyCdevMmapSlot {
   FIREFLY_CDEV_SLOT_NPU      = 0u,
   FIREFLY_CDEV_SLOT_RGA      = 1u,
   FIREFLY_CDEV_SLOT_VPU      = 2u,
@@ -41,13 +43,27 @@ enum FireflyCdevSlotId {
   FIREFLY_CDEV_SLOT_FABRIC   = 20u,
   FIREFLY_CDEV_SLOT_SENSORS  = 21u,
   FIREFLY_CDEV_SLOT_NOCQOS   = 22u,
+  FIREFLY_CDEV_SLOT_IOMMU    = 23u,
 };
 
-// Exact 16,384-byte (16 KiB ARM64e PAGE_SIZE) zero-copy shared kernel->userland page
+// 256-byte bidirectional user<->kernel zero-copy mailbox at offset 2048 of every /dev/rk* 16 KiB mmap page
+typedef struct FireflyCdevUserMailbox {
+  uint32_t user_magic;      /* FIREFLY_CDEV_MBOX_MAGIC ('FMBX') written by userland via PROT_WRITE MAP_SHARED */
+  uint32_t user_seq;        /* userland monotonic sequence */
+  uint32_t user_cmd;        /* command tag (1 = zero-copy CRC32 verify & ack) */
+  uint32_t user_crc32;      /* IEEE 802.3 CRC32 over user_payload[0..user_len-1] */
+  uint32_t user_len;        /* payload bytes (0..224) */
+  uint32_t kern_ack_seq;    /* kernel-acknowledged user_seq */
+  uint32_t kern_ack_crc32;  /* kernel-computed CRC32 over user_payload */
+  uint32_t kern_ack_status; /* 1 = CRC32 verified OK, 2 = mismatch/invalid */
+  char     user_payload[224];
+} FireflyCdevUserMailbox;
+
+// Exact 16,384-byte (16 KiB ARM64e PAGE_SIZE) bidirectional zero-copy shared kernel<->userland page
 typedef struct FireflyCdevMmapPage {
   uint32_t magic;           /* FIREFLY_CDEV_MMAP_MAGIC ('FMMP') */
-  uint32_t version;         /* 260 */
-  uint32_t slot_id;         /* 0..22 */
+  uint32_t version;         /* 261 */
+  uint32_t slot_id;         /* 0..23 */
   uint32_t page_phys;       /* 0x31400000 + slot_id * 0x4000 */
   uint32_t ready;           /* 1 when live telemetry populated */
   uint32_t update_seq;      /* monotonically incremented on mmap/read/write/ioctl */
@@ -56,7 +72,8 @@ typedef struct FireflyCdevMmapPage {
   uint32_t telemetry_crc32; /* IEEE 802.3 CRC32 over telemetry[0..telemetry_len-1] */
   char     dev_name[32];    /* device basename without /dev/ */
   char     telemetry[1976]; /* NUL-terminated live hardware telemetry */
-  uint8_t  reserved[16384 - 2048];
+  FireflyCdevUserMailbox mbox; /* offset 2048..2303: 256-byte user<->kernel RW zero-copy mailbox */
+  uint8_t  reserved[16384 - 2304];
 } FireflyCdevMmapPage;
 
 typedef struct FireflyCdevSlotDigest {
@@ -69,11 +86,11 @@ typedef struct FireflyCdevSlotDigest {
   char     dev_name[24];
 } FireflyCdevSlotDigest;
 
-// Page 1 (offset 0x4000) of /dev/rknocqos: 23-slot zero-copy directory summary
+// Page 1 (offset 0x4000) of /dev/rknocqos: 24-slot zero-copy directory summary (strictly read-only)
 typedef struct FireflyCdevSummaryPage {
   uint32_t magic;            /* FIREFLY_CDEV_SUMMARY_MAGIC ('FMSM') */
-  uint32_t version;          /* 260 */
-  uint32_t slot_count;       /* 23 */
+  uint32_t version;          /* 261 */
+  uint32_t slot_count;       /* 24 */
   uint32_t active_slots;     /* count of slots synced >= 1 */
   uint64_t total_mmap_calls; /* cumulative d_mmap invocations */
   uint64_t total_sync_calls; /* cumulative page refreshes */
@@ -88,7 +105,7 @@ typedef struct FireflyNocQosInfo {
   uint32_t magic;
   uint32_t ready;
   uint32_t mmap_arena_phys;    /* 0x31400000 */
-  uint32_t mmap_slot_count;    /* 23 */
+  uint32_t mmap_slot_count;    /* 24 */
   uint32_t qos_total_dts;      /* 48 */
   uint32_t qos_active_audited; /* >= 24 (up to 30 active powered NoC QoS blocks) */
   uint32_t qos_always_on_ok;   /* 9/9 always-on Center/MSCH/Fabric QoS */
@@ -97,13 +114,13 @@ typedef struct FireflyNocQosInfo {
   uint32_t qos_sample_mode[8]; /* sample MODE regs */
   uint32_t scmi_ready;         /* 1 when sram@10f000 SCMI mailbox query succeeds */
   uint32_t scmi_impl_ver;      /* firmware SCMI implementation version */
-  uint32_t scmi_clk_ver;       /* SCMI clock protocol version (e.g. 0x10000 / 0x20000) */
+  uint32_t scmi_clk_ver;       /* SCMI clock protocol version */
   uint32_t scmi_clk_count;     /* SCMI managed clock domain count */
   char     scmi_vendor[16];    /* e.g. ROCKCHIP */
   uint32_t timer_hz;           /* 24000000 */
   uint32_t timer_online_mask;  /* 0x3f = 6/6 64-bit 24 MHz RKTIMER0..5 channels */
   uint64_t timer_ticks[6];     /* live 64-bit ticks across TIMER0..5 */
-  uint32_t grf_ioc_banks_ok;   /* 13/13 GRF & IOC syscon banks */
+  uint32_t grf_ioc_banks_ok;   /* 16/16 GRF & IOC syscon banks */
   uint32_t pmu1_soc_con0;
   uint32_t sys_grf_chip_id;
   uint32_t total_runs;

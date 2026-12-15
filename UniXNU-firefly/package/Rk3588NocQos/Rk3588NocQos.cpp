@@ -87,6 +87,7 @@ size_t firefly_fabric_format(char *buf, size_t cap);
 size_t firefly_sensors_format(char *buf, size_t cap);
 size_t firefly_dvfs_format(char *buf, size_t cap);
 size_t firefly_nocqos_format(char *buf, size_t cap);
+size_t firefly_iommu_format(char *buf, size_t cap);
 }
 
 namespace {
@@ -126,12 +127,13 @@ const char FF_KCONST kName19[] = "rkboardio";
 const char FF_KCONST kName20[] = "rkfabric";
 const char FF_KCONST kName21[] = "rksensors";
 const char FF_KCONST kName22[] = "rknocqos";
+const char FF_KCONST kName23[] = "rkiommu";
 
 const char * const FF_KCONST kSlotNames[FIREFLY_CDEV_SLOT_COUNT] = {
   kName0,  kName1,  kName2,  kName3,  kName4,  kName5,
   kName6,  kName7,  kName8,  kName9,  kName10, kName11,
   kName12, kName13, kName14, kName15, kName16, kName17,
-  kName18, kName19, kName20, kName21, kName22
+  kName18, kName19, kName20, kName21, kName22, kName23
 };
 
 const uint16_t FF_KCONST kUsb3Gates[13] = {
@@ -149,7 +151,7 @@ constexpr uint64_t kQosArenaSize  = 0x00060000ULL;
 constexpr uint64_t kTimerPhys     = 0xfeae0000ULL;
 constexpr uint32_t kMmapArenaPhys = FIREFLY_CDEV_MMAP_PHYS_BASE;
 constexpr uint32_t kMmapArenaSize = 0x00080000u;
-constexpr uint32_t kSummarySlot   = 23u;
+constexpr uint32_t kSummarySlot   = 24u;
 
 constexpr uint32_t kPmuReq0       = 0x010cu;
 constexpr uint32_t kPmuAck0       = 0x0118u;
@@ -401,6 +403,7 @@ size_t formatBySlot(uint32_t slot, char *buf, size_t cap) {
     case FIREFLY_CDEV_SLOT_FABRIC:   return firefly_fabric_format(buf, cap);
     case FIREFLY_CDEV_SLOT_SENSORS:  return formatRksensorsCombined(buf, cap);
     case FIREFLY_CDEV_SLOT_NOCQOS:   return firefly_nocqos_format(buf, cap);
+    case FIREFLY_CDEV_SLOT_IOMMU:    return firefly_iommu_format(buf, cap);
     default: return 0u;
   }
 }
@@ -448,6 +451,18 @@ void syncSlotUnlocked(uint32_t slot) {
     pg->telemetry_crc32 = crc;
     pg->timestamp_us    = ts;
     pg->ready           = (tlen > 0u) ? 1u : 0u;
+    if (pg->mbox.user_magic == FIREFLY_CDEV_MBOX_MAGIC) {
+      const uint32_t ulen = pg->mbox.user_len;
+      if (ulen <= sizeof(pg->mbox.user_payload)) {
+        const uint32_t mcrc = calcCrc32Bytes(pg->mbox.user_payload, ulen);
+        pg->mbox.kern_ack_crc32  = mcrc;
+        pg->mbox.kern_ack_status = (mcrc == pg->mbox.user_crc32) ? 1u : 2u;
+      } else {
+        pg->mbox.kern_ack_crc32  = 0u;
+        pg->mbox.kern_ack_status = 2u;
+      }
+      pg->mbox.kern_ack_seq = pg->mbox.user_seq;
+    }
     dsb();
     const uint32_t seq = pg->update_seq + 1u;
     pg->update_seq = seq;
@@ -890,12 +905,13 @@ extern "C" void firefly_cdev_sync_slot(uint32_t slot) {
 }
 
 extern "C" int firefly_cdev_mmap_slot(uint32_t slot, int64_t off, int prot) {
-  if ((prot & 2) != 0) return -1;
+  if ((prot & ~3) != 0) return -1;
   if (slot >= FIREFLY_CDEV_SLOT_COUNT) return -1;
   uint32_t pageIdx = slot;
   if (off == 0) {
     pageIdx = slot;
   } else if (off == static_cast<int64_t>(FIREFLY_CDEV_MMAP_PAGE_BYTES) && slot == FIREFLY_CDEV_SLOT_NOCQOS) {
+    if ((prot & 2) != 0) return -1;
     pageIdx = kSummarySlot;
   } else {
     return -1;
