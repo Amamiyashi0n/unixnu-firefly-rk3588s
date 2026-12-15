@@ -79,6 +79,9 @@ off_t uio_offset(struct uio *a_uio);
 
 extern "C" size_t firefly_gmac_format(char *buf, size_t cap);
 
+extern "C" int firefly_cdev_mmap_slot(uint32_t slot, int64_t off, int prot);
+extern "C" void firefly_cdev_sync_slot(uint32_t slot);
+
 namespace {
 
 const char FF_KCONST kStrChosen[]     = "/chosen";
@@ -868,12 +871,13 @@ int gmacDevWrite(dev_t, struct uio *uio, int) {
     if (err) return err;
     resid -= step;
   }
+  firefly_cdev_sync_slot(11u);
   return 0;
 }
 int gmacDevStop(void *, int) { return 0; }
 int gmacDevReset(int) { return 0; }
 int gmacDevSelect(dev_t, int, void *, struct proc *) { return 1; }
-int gmacDevMmap(dev_t, int64_t, int) { return 19; }
+int gmacDevMmap(dev_t, int64_t off, int prot) { return firefly_cdev_mmap_slot(11u, off, prot); }
 void gmacDevStrategy(void *) {}
 
 int gmacDevIoctl(dev_t, unsigned long cmd, char *data, int, struct proc *) {

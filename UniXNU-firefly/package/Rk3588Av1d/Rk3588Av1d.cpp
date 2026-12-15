@@ -53,6 +53,10 @@ kern_return_t thread_terminate(thread_t thread);
 thread_t current_thread(void);
 }
 
+extern "C" int firefly_cdev_mmap_slot(uint32_t slot, int64_t off, int prot);
+extern "C" void firefly_cdev_sync_slot(uint32_t slot);
+extern "C" unsigned long firefly_av1d_format(char *buf, unsigned long cap);
+
 namespace {
 #include "Rk3588Av1dTemplate.inc"
 
@@ -484,12 +488,26 @@ int rkav1dOpenClose(dev_t, int, int, struct proc *) { return 0; }
 int rkav1dStubStop(void *, int) { return 0; }
 int rkav1dStubReset(int) { return 0; }
 int rkav1dStubSelect(dev_t, int, void *, struct proc *) { return 1; }
-int rkav1dStubMmap(dev_t, int64_t, int) { return -1; }
+int rkav1dStubMmap(dev_t, int64_t off, int prot) { if (gMutex) { IOLockLock(gMutex); (void)ensureHwLocked(); IOLockUnlock(gMutex); } return firefly_cdev_mmap_slot(9u, off, prot); }
 void rkav1dStubStrategy(void *) {}
 
 int rkav1dRead(dev_t, struct uio *uio, int) {
   if (!gMutex || !gHeapOut || !gBounce) return 6;
   IOLockLock(gMutex);
+  if (gStagedOutBytes == 0u) {
+    (void)ensureHwLocked();
+    IOLockUnlock(gMutex);
+    char kbuf[640];
+    unsigned long len = firefly_av1d_format(kbuf, sizeof(kbuf) - 2u);
+    kbuf[len++] = 0x0a; kbuf[len] = 0;
+    const off_t off0 = uio_offset(uio);
+    if (off0 < 0 || static_cast<unsigned long>(off0) >= len) return 0;
+    const user_ssize_t r0 = uio_resid(uio);
+    if (r0 <= 0) return 0;
+    const unsigned long av0 = len - static_cast<unsigned long>(off0);
+    const int ch0 = (static_cast<unsigned long>(r0) < av0) ? static_cast<int>(r0) : static_cast<int>(av0);
+    return uiomove(kbuf + off0, ch0, uio);
+  }
   off_t off = uio_offset(uio);
   user_ssize_t resid = uio_resid(uio);
   int err = 0;
@@ -535,6 +553,7 @@ int rkav1dWrite(dev_t, struct uio *uio, int) {
     err = 22;
   }
   IOLockUnlock(gMutex);
+  if (err == 0) firefly_cdev_sync_slot(9u);
   return err;
 }
 

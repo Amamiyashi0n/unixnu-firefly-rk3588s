@@ -54,12 +54,22 @@ struct cdevsw {
 
 int cdevsw_add(int index, const struct cdevsw *csw);
 void *devfs_make_node(dev_t dev, int chrblk, uid_t uid, gid_t gid, int perms, const char *fmt, ...);
+typedef int64_t user_ssize_t;
+typedef int64_t off_t;
+int uiomove(const char *cp, int n, struct uio *uio);
+user_ssize_t uio_resid(struct uio *a_uio);
+off_t uio_offset(struct uio *a_uio);
+
 kern_return_t kernel_thread_start(thread_continue_t continuation, void *parameter, thread_t *new_thread);
 void thread_set_thread_name(thread_t thread, const char *name);
 void thread_deallocate(thread_t thread);
 kern_return_t thread_terminate(thread_t thread);
 thread_t current_thread(void);
 }
+
+extern "C" int firefly_cdev_mmap_slot(uint32_t slot, int64_t off, int prot);
+extern "C" void firefly_cdev_sync_slot(uint32_t slot);
+extern "C" size_t firefly_rga_format(char *buf, size_t cap);
 
 namespace {
 
@@ -500,11 +510,38 @@ void rgaCoreWorkerMain(void *arg, wait_result_t) {
 }
 
 int rkrgaOpenClose(dev_t, int, int, struct proc *) { return 0; }
-int rkrgaStubReadWrite(dev_t, struct uio *, int) { return 19; }
+int rkrgaRead(dev_t, struct uio *uio, int) {
+  if (!uio) return 22;
+  char kbuf[640];
+  size_t len = firefly_rga_format(kbuf, sizeof(kbuf) - 2u);
+  kbuf[len++] = 0x0a; kbuf[len] = 0;
+  const off_t off = uio_offset(uio);
+  if (off < 0 || static_cast<size_t>(off) >= len) return 0;
+  const user_ssize_t resid = uio_resid(uio);
+  if (resid <= 0) return 0;
+  const size_t avail = len - static_cast<size_t>(off);
+  const int chunk = (static_cast<size_t>(resid) < avail) ? static_cast<int>(resid) : static_cast<int>(avail);
+  return uiomove(kbuf + off, chunk, uio);
+}
+int rkrgaWrite(dev_t, struct uio *uio, int) {
+  if (!uio) return 22;
+  user_ssize_t resid = uio_resid(uio);
+  if (resid <= 0) return 0;
+  if (resid > 4096) return 22;
+  char sink[256];
+  while (resid > 0) {
+    const int step = (resid > static_cast<user_ssize_t>(sizeof(sink))) ? static_cast<int>(sizeof(sink)) : static_cast<int>(resid);
+    int err = uiomove(sink, step, uio);
+    if (err) return err;
+    resid -= step;
+  }
+  firefly_cdev_sync_slot(1u);
+  return 0;
+}
 int rkrgaStubStop(void *, int) { return 0; }
 int rkrgaStubReset(int) { return 0; }
-int rkrgaStubSelect(dev_t, int, void *, struct proc *) { return 19; }
-int rkrgaStubMmap(dev_t, int64_t, int) { return 19; }
+int rkrgaStubSelect(dev_t, int, void *, struct proc *) { return 1; }
+int rkrgaStubMmap(dev_t, int64_t off, int prot) { return firefly_cdev_mmap_slot(1u, off, prot); }
 void rkrgaStubStrategy(void *) {}
 
 int rkrgaIoctl(dev_t, unsigned long cmd, char *data, int, struct proc *) {
@@ -594,8 +631,8 @@ int rkrgaIoctl(dev_t, unsigned long cmd, char *data, int, struct proc *) {
   return 25;
 }
 
-const struct cdevsw gRkrgaCdevsw = {
-  rkrgaOpenClose, rkrgaOpenClose, rkrgaStubReadWrite, rkrgaStubReadWrite,
+const struct cdevsw __attribute__((section("__DATA_CONST,__const"))) gRkrgaCdevsw = {
+  rkrgaOpenClose, rkrgaOpenClose, rkrgaRead, rkrgaWrite,
   rkrgaIoctl, rkrgaStubStop, rkrgaStubReset, nullptr,
   rkrgaStubSelect, rkrgaStubMmap, rkrgaStubStrategy, nullptr, nullptr, 0
 };

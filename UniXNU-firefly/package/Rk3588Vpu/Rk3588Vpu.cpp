@@ -68,6 +68,10 @@ user_ssize_t uio_resid(struct uio *a_uio);
 off_t uio_offset(struct uio *a_uio);
 }
 
+extern "C" int firefly_cdev_mmap_slot(uint32_t slot, int64_t off, int prot);
+extern "C" void firefly_cdev_sync_slot(uint32_t slot);
+extern "C" size_t firefly_vpu_format(char *buf, size_t cap);
+
 namespace {
 
 constexpr uint64_t kPmuPhys = 0xfd8d8000ULL;
@@ -742,15 +746,41 @@ void vpuCoreWorkerMain(void *arg, wait_result_t) {
 }
 
 int rkvpuOpenClose(dev_t, int, int, struct proc *) { return 0; }
-int rkvpuStubWrite(dev_t, struct uio *, int) { return 19; }
+int rkvpuStubWrite(dev_t, struct uio *uio, int) {
+  if (!uio) return 22;
+  user_ssize_t resid = uio_resid(uio);
+  if (resid <= 0) return 0;
+  if (resid > 4096) return 22;
+  char sink[256];
+  while (resid > 0) {
+    const int step = (resid > static_cast<user_ssize_t>(sizeof(sink))) ? static_cast<int>(sizeof(sink)) : static_cast<int>(resid);
+    int err = uiomove(sink, step, uio);
+    if (err) return err;
+    resid -= step;
+  }
+  firefly_cdev_sync_slot(2u);
+  return 0;
+}
 int rkvpuStubStop(void *, int) { return 0; }
 int rkvpuStubReset(int) { return 0; }
-int rkvpuStubSelect(dev_t, int, void *, struct proc *) { return 19; }
-int rkvpuStubMmap(dev_t, int64_t, int) { return 19; }
+int rkvpuStubSelect(dev_t, int, void *, struct proc *) { return 1; }
+int rkvpuStubMmap(dev_t, int64_t off, int prot) { return firefly_cdev_mmap_slot(2u, off, prot); }
 void rkvpuStubStrategy(void *) {}
 
 int rkvpuRead(dev_t, struct uio *uio, int) {
-  if (!uio || !gBenchMutex || !gSampleHeap) return 6;
+  if (!uio) return 22;
+  if (!gBenchMutex || !gSampleHeap || gSampleLen == 0u) {
+    char kbuf[640];
+    size_t len = firefly_vpu_format(kbuf, sizeof(kbuf) - 2u);
+    kbuf[len++] = 0x0a; kbuf[len] = 0;
+    const off_t off0 = uio_offset(uio);
+    if (off0 < 0 || static_cast<size_t>(off0) >= len) return 0;
+    const user_ssize_t r0 = uio_resid(uio);
+    if (r0 <= 0) return 0;
+    const size_t av0 = len - static_cast<size_t>(off0);
+    const int ch0 = (static_cast<size_t>(r0) < av0) ? static_cast<int>(r0) : static_cast<int>(av0);
+    return uiomove(kbuf + off0, ch0, uio);
+  }
   IOLockLock(gBenchMutex);
   const uint32_t avail = gSampleLen;
   const off_t off = uio_offset(uio);
@@ -936,7 +966,7 @@ int rkvpuIoctl(dev_t, unsigned long cmd, char *data, int, struct proc *) {
   return 25;
 }
 
-const struct cdevsw gRkvpuCdevsw = {
+const struct cdevsw __attribute__((section("__DATA_CONST,__const"))) gRkvpuCdevsw = {
   rkvpuOpenClose, rkvpuOpenClose, rkvpuRead, rkvpuStubWrite,
   rkvpuIoctl, rkvpuStubStop, rkvpuStubReset, nullptr,
   rkvpuStubSelect, rkvpuStubMmap, rkvpuStubStrategy, nullptr, nullptr, 0

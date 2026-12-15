@@ -43,7 +43,17 @@ struct cdevsw {
 
 int cdevsw_add(int index, const struct cdevsw *csw);
 void *devfs_make_node(dev_t dev, int chrblk, uid_t uid, gid_t gid, int perms, const char *fmt, ...);
+typedef int64_t user_ssize_t;
+typedef int64_t off_t;
+int uiomove(const char *cp, int n, struct uio *uio);
+user_ssize_t uio_resid(struct uio *a_uio);
+off_t uio_offset(struct uio *a_uio);
+
 }
+
+extern "C" int firefly_cdev_mmap_slot(uint32_t slot, int64_t off, int prot);
+extern "C" void firefly_cdev_sync_slot(uint32_t slot);
+extern "C" unsigned long firefly_wireless_format(char *buf, unsigned long cap);
 
 namespace {
 const char __attribute__((section("__DATA_CONST,__const"))) kWlStrDev[]   = "rkwireless";
@@ -547,11 +557,38 @@ bool probeDeviceDescriptorsLocked() {
 }
 
 int rkwlOpenClose(dev_t, int, int, struct proc *) { return 0; }
-int rkwlReadWrite(dev_t, struct uio *, int) { return 0; }
+int rkwlRead(dev_t, struct uio *uio, int) {
+  if (!uio) return 22;
+  char kbuf[768];
+  unsigned long len = firefly_wireless_format(kbuf, sizeof(kbuf) - 2u);
+  kbuf[len++] = 0x0a; kbuf[len] = 0;
+  const off_t off = uio_offset(uio);
+  if (off < 0 || static_cast<unsigned long>(off) >= len) return 0;
+  const user_ssize_t resid = uio_resid(uio);
+  if (resid <= 0) return 0;
+  const unsigned long avail = len - static_cast<unsigned long>(off);
+  const int chunk = (static_cast<unsigned long>(resid) < avail) ? static_cast<int>(resid) : static_cast<int>(avail);
+  return uiomove(kbuf + off, chunk, uio);
+}
+int rkwlWrite(dev_t, struct uio *uio, int) {
+  if (!uio) return 22;
+  user_ssize_t resid = uio_resid(uio);
+  if (resid <= 0) return 0;
+  if (resid > 4096) return 22;
+  char sink[256];
+  while (resid > 0) {
+    const int step = (resid > static_cast<user_ssize_t>(sizeof(sink))) ? static_cast<int>(sizeof(sink)) : static_cast<int>(resid);
+    int err = uiomove(sink, step, uio);
+    if (err) return err;
+    resid -= step;
+  }
+  firefly_cdev_sync_slot(10u);
+  return 0;
+}
 int rkwlStubStop(void *, int) { return 0; }
 int rkwlStubReset(int) { return 0; }
 int rkwlStubSelect(dev_t, int, void *, struct proc *) { return 1; }
-int rkwlStubMmap(dev_t, int64_t, int) { return -1; }
+int rkwlStubMmap(dev_t, int64_t off, int prot) { return firefly_cdev_mmap_slot(10u, off, prot); }
 void rkwlStubStrategy(void *) {}
 
 int rkwlIoctl(dev_t, unsigned long cmd, char *data, int, struct proc *) {
@@ -624,8 +661,8 @@ int rkwlIoctl(dev_t, unsigned long cmd, char *data, int, struct proc *) {
   return 25; // ENOTTY
 }
 
-const struct cdevsw gRkwlCdevsw = {
-  rkwlOpenClose, rkwlOpenClose, rkwlReadWrite, rkwlReadWrite,
+const struct cdevsw __attribute__((section("__DATA_CONST,__const"))) gRkwlCdevsw = {
+  rkwlOpenClose, rkwlOpenClose, rkwlRead, rkwlWrite,
   rkwlIoctl, rkwlStubStop, rkwlStubReset, nullptr,
   rkwlStubSelect, rkwlStubMmap, rkwlStubStrategy, nullptr, nullptr, 0
 };

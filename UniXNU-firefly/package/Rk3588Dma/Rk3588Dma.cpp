@@ -68,6 +68,10 @@ user_ssize_t uio_resid(struct uio *a_uio);
 off_t uio_offset(struct uio *a_uio);
 }
 
+extern "C" int firefly_cdev_mmap_slot(uint32_t slot, int64_t off, int prot);
+extern "C" void firefly_cdev_sync_slot(uint32_t slot);
+extern "C" unsigned long firefly_dma_format(char *buf, unsigned long cap);
+
 namespace {
 const char __attribute__((section("__DATA_CONST,__const"))) kDmaStr0[] = "rk3588-dma: PL330 dmac0(id=0x%x,%ubit,ns=%u,pass=%u) dmac1(id=0x%x,%ubit,ns=%u,pass=%u) hwlock=%u pvtm_mask=0x%x\n";
 const char __attribute__((section("__DATA_CONST,__const"))) kDmaStr1[] = "rk3588-dma: failed to allocate staging buffers or map 0x30900000 carveout\n";
@@ -642,7 +646,7 @@ int rkdmaOpenClose(dev_t, int, int, struct proc *) { return 0; }
 int rkdmaStubStop(void *, int) { return 0; }
 int rkdmaStubReset(int) { return 0; }
 int rkdmaStubSelect(dev_t, int, void *, struct proc *) { return 1; }
-int rkdmaStubMmap(dev_t, int64_t, int) { return -1; }
+int rkdmaStubMmap(dev_t, int64_t off, int prot) { if (gMutex) { IOLockLock(gMutex); (void)ensureHardwareInitializedLocked(); IOLockUnlock(gMutex); } return firefly_cdev_mmap_slot(4u, off, prot); }
 void rkdmaStubStrategy(void *) {}
 
 int rkdmaWrite(dev_t, struct uio *uio, int) {
@@ -653,12 +657,27 @@ int rkdmaWrite(dev_t, struct uio *uio, int) {
   const int err = uiomove(reinterpret_cast<char *>(gUserHeapIn), static_cast<int>(resid), uio);
   if (err == 0) gStagedInLen = static_cast<uint32_t>(resid);
   IOLockUnlock(gMutex);
+  if (err == 0) firefly_cdev_sync_slot(4u);
   return err;
 }
 
 int rkdmaRead(dev_t, struct uio *uio, int) {
   if (!gMutex || !gUserHeapOut) return 6;
   IOLockLock(gMutex);
+  if (gStagedOutLen == 0u) {
+    (void)ensureHardwareInitializedLocked();
+    IOLockUnlock(gMutex);
+    char kbuf[640];
+    unsigned long len = firefly_dma_format(kbuf, sizeof(kbuf) - 2u);
+    kbuf[len++] = 0x0a; kbuf[len] = 0;
+    const off_t off0 = uio_offset(uio);
+    if (off0 < 0 || static_cast<unsigned long>(off0) >= len) return 0;
+    const user_ssize_t r0 = uio_resid(uio);
+    if (r0 <= 0) return 0;
+    const unsigned long av0 = len - static_cast<unsigned long>(off0);
+    const int ch0 = (static_cast<unsigned long>(r0) < av0) ? static_cast<int>(r0) : static_cast<int>(av0);
+    return uiomove(kbuf + off0, ch0, uio);
+  }
   const off_t off = uio_offset(uio);
   if (off < 0 || static_cast<uint64_t>(off) >= gStagedOutLen) {
     IOLockUnlock(gMutex);
@@ -902,7 +921,7 @@ int rkdmaIoctl(dev_t, unsigned long cmd, char *data, int, struct proc *) {
   return 25;
 }
 
-const struct cdevsw gRkdmaCdevsw = {
+const struct cdevsw __attribute__((section("__DATA_CONST,__const"))) gRkdmaCdevsw = {
   rkdmaOpenClose, rkdmaOpenClose, rkdmaRead, rkdmaWrite,
   rkdmaIoctl, rkdmaStubStop, rkdmaStubReset, nullptr,
   rkdmaStubSelect, rkdmaStubMmap, rkdmaStubStrategy, nullptr, nullptr, 0

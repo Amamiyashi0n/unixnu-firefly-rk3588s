@@ -11,6 +11,22 @@ init_scratch
 build_one() {
   local name="$1"
   case "$name" in
+    FireflyKernelStudio)
+      "$FIREFLY_LLVM_CLANG" --driver-mode=g++ \
+        -target arm64e-apple-macos15.0 -isysroot "$SDK_PATH" \
+        -Wl,-syslibroot,"$FIREFLY_SDK_STUBS" \
+        -Wl,-F,"$FIREFLY_SDK_STUBS/System/Library/Frameworks" \
+        -Wl,-L,"$FIREFLY_SDK_STUBS/usr/lib" \
+        -std=gnu++20 -fobjc-arc -fno-exceptions -fno-objc-exceptions -fno-rtti -fno-unwind-tables -fno-asynchronous-unwind-tables -Oz -g0 \
+        -Wall -Wextra -Wno-deprecated-declarations \
+        -stdlib=libc++ -lc++abi -B"$FIREFLY_CLT_BIN" \
+        -Wl,-dead_strip -Wl,-adhoc_codesign -Wl,-S -Wl,-x \
+        -framework AppKit -framework Foundation -framework CoreFoundation \
+        -framework Metal -framework QuartzCore -framework IOSurface \
+        -framework CoreGraphics -framework ImageIO -framework IOKit -framework Security \
+        "$REPO_ROOT/UniXNU-firefly/package/FireflyKernelStudio/FireflyKernelStudio.mm" \
+        -o "$FIREFLY_SCRATCH/FireflyKernelStudio"
+      ;;
     FireflyFabricStudio)
       "$FIREFLY_LLVM_CLANG" --driver-mode=g++ \
         -target arm64e-apple-macos15.0 -isysroot "$SDK_PATH" \
@@ -733,6 +749,15 @@ build_one() {
         "$REPO_ROOT/UniXNU-firefly/package/Rk3588BoardIo/firefly-drivers-e2e.c" \
         -o "$FIREFLY_SCRATCH/firefly-drivers-e2e"
       ;;
+    firefly-cdev-mmap-e2e)
+      "$FIREFLY_LLVM_CLANG" \
+        -target arm64e-apple-macos15.0 -isysroot "$SDK_PATH" \
+        -Wl,-syslibroot,"$FIREFLY_SDK_STUBS" -Wl,-L,"$FIREFLY_SDK_STUBS/usr/lib" \
+        -std=gnu11 -fno-unwind-tables -fno-asynchronous-unwind-tables -Oz -g0 -Wall -Wextra -B"$FIREFLY_CLT_BIN" \
+        -Wl,-dead_strip -Wl,-adhoc_codesign -Wl,-S -Wl,-x \
+        "$REPO_ROOT/UniXNU-firefly/package/Rk3588NocQos/firefly-cdev-mmap-e2e.c" \
+        -o "$FIREFLY_SCRATCH/firefly-cdev-mmap-e2e"
+      ;;
     firefly-fabric-e2e)
       "$FIREFLY_LLVM_CLANG" \
         -target arm64e-apple-macos15.0 -isysroot "$SDK_PATH" \
@@ -743,14 +768,14 @@ build_one() {
         -o "$FIREFLY_SCRATCH/firefly-fabric-e2e"
       ;;
     *)
-      echo "Unknown target: $name (supported: FireflyFabricStudio, FireflySiliconStudio, FireflyMaritimeStudio, FireflyDispatchStudio, FireflyBroadcastStudio, FireflyCinemaStudio, FireflyLithoStudio, FireflyCortexStudio, FireflyGridStudio, FireflyRoboticsStudio, FireflyAeroStudio, FireflyOceanStudio, FireflyAstroStudio, FireflyClimateStudio, FireflyMaterialsStudio, FireflyBioChemStudio, FireflyOrbitStudio, FireflySeismicStudio, FireflyAcousticStudio, FireflyPlasmaStudio, FireflyPhotonicsStudio, FireflyQuantumStudio, FireflyLatticeStudio, FireflyDynamicsStudio, FireflySpatialStudio, FireflySemanticStudio, FireflyScriptStudio, FireflyRenderStudio, FireflySignalLab, FireflyNeuralForge, FireflyVaultHub, FireflyReportStudio, FireflyBenchLab, FireflyEdgeServer, FireflyControlDeck, FireflyMediaForge, FireflyAudioStudio, FireflyVision, FireflyMonitor, FireflyWireless, firefly-wifi-scan, firefly-wireless-bench, firefly-adbd, firefly-netd, firefly-net-bench, firefly-gmac-bench, firefly-usb-bench, firefly-drivers-e2e, firefly-fabric-e2e, all)" >&2
+      echo "Unknown target: $name (supported: FireflyKernelStudio, FireflyFabricStudio, FireflySiliconStudio, FireflyMaritimeStudio, FireflyDispatchStudio, FireflyBroadcastStudio, FireflyCinemaStudio, FireflyLithoStudio, FireflyCortexStudio, FireflyGridStudio, FireflyRoboticsStudio, FireflyAeroStudio, FireflyOceanStudio, FireflyAstroStudio, FireflyClimateStudio, FireflyMaterialsStudio, FireflyBioChemStudio, FireflyOrbitStudio, FireflySeismicStudio, FireflyAcousticStudio, FireflyPlasmaStudio, FireflyPhotonicsStudio, FireflyQuantumStudio, FireflyLatticeStudio, FireflyDynamicsStudio, FireflySpatialStudio, FireflySemanticStudio, FireflyScriptStudio, FireflyRenderStudio, FireflySignalLab, FireflyNeuralForge, FireflyVaultHub, FireflyReportStudio, FireflyBenchLab, FireflyEdgeServer, FireflyControlDeck, FireflyMediaForge, FireflyAudioStudio, FireflyVision, FireflyMonitor, FireflyWireless, firefly-wifi-scan, firefly-wireless-bench, firefly-adbd, firefly-netd, firefly-net-bench, firefly-gmac-bench, firefly-usb-bench, firefly-drivers-e2e, firefly-fabric-e2e, firefly-cdev-mmap-e2e, all)" >&2
       exit 2
       ;;
   esac
 }
 
 if [ "$TARGET" = "all" ]; then
-  TARGETS=(FireflyFabricStudio FireflySiliconStudio FireflyMaritimeStudio FireflyDispatchStudio FireflyBroadcastStudio FireflyCinemaStudio FireflyLithoStudio FireflyCortexStudio FireflyGridStudio FireflyRoboticsStudio FireflyAeroStudio FireflyOceanStudio FireflyAstroStudio FireflyClimateStudio FireflyMaterialsStudio FireflyBioChemStudio FireflyOrbitStudio FireflySeismicStudio FireflyAcousticStudio FireflyPlasmaStudio FireflyPhotonicsStudio FireflyQuantumStudio FireflyLatticeStudio FireflyDynamicsStudio FireflySpatialStudio FireflySemanticStudio FireflyScriptStudio FireflyRenderStudio FireflySignalLab FireflyNeuralForge FireflyVaultHub FireflyReportStudio FireflyBenchLab FireflyEdgeServer FireflyControlDeck FireflyMediaForge FireflyAudioStudio FireflyVision FireflyMonitor FireflyWireless firefly-wifi-scan firefly-wireless-bench firefly-adbd firefly-netd firefly-net-bench firefly-gmac-bench firefly-usb-bench firefly-drivers-e2e firefly-fabric-e2e)
+  TARGETS=(FireflyKernelStudio FireflyFabricStudio FireflySiliconStudio FireflyMaritimeStudio FireflyDispatchStudio FireflyBroadcastStudio FireflyCinemaStudio FireflyLithoStudio FireflyCortexStudio FireflyGridStudio FireflyRoboticsStudio FireflyAeroStudio FireflyOceanStudio FireflyAstroStudio FireflyClimateStudio FireflyMaterialsStudio FireflyBioChemStudio FireflyOrbitStudio FireflySeismicStudio FireflyAcousticStudio FireflyPlasmaStudio FireflyPhotonicsStudio FireflyQuantumStudio FireflyLatticeStudio FireflyDynamicsStudio FireflySpatialStudio FireflySemanticStudio FireflyScriptStudio FireflyRenderStudio FireflySignalLab FireflyNeuralForge FireflyVaultHub FireflyReportStudio FireflyBenchLab FireflyEdgeServer FireflyControlDeck FireflyMediaForge FireflyAudioStudio FireflyVision FireflyMonitor FireflyWireless firefly-wifi-scan firefly-wireless-bench firefly-adbd firefly-netd firefly-net-bench firefly-gmac-bench firefly-usb-bench firefly-drivers-e2e firefly-fabric-e2e firefly-cdev-mmap-e2e)
 else
   TARGETS=("$TARGET")
 fi
@@ -802,7 +827,11 @@ for t in targets:
     cd_map[t] = h
     dest = f"GPUBundles/NativeMaliMetal.bundle/Contents/MacOS/{t}"
     files = [(n, m & 0o777, b) for (n, m, b) in files if n != dest] + [(dest, 0o755, data)]
-    if t == "FireflyFabricStudio":
+    if t == "FireflyKernelStudio":
+        ksplist_b = (root / "UniXNU-firefly/package/FireflyKernelStudio/Info.plist").read_bytes()
+        kspdest = "GPUBundles/NativeMaliMetal.bundle/Contents/Resources/FireflyKernelStudio-Info.plist"
+        files = [(n, m & 0o777, b) for (n, m, b) in files if n != kspdest] + [(kspdest, 0o644, ksplist_b)]
+    elif t == "FireflyFabricStudio":
         fbplist_b = (root / "UniXNU-firefly/package/FireflyFabricStudio/Info.plist").read_bytes()
         fbpdest = "GPUBundles/NativeMaliMetal.bundle/Contents/Resources/FireflyFabricStudio-Info.plist"
         files = [(n, m & 0o777, b) for (n, m, b) in files if n != fbpdest] + [(fbpdest, 0o644, fbplist_b)]
@@ -979,6 +1008,13 @@ if "desktop/setup.sh" in setup_map:
     net_end = "# --- END_FIREFLY_PROBE_220_NET_STACK ---"
     net_block = "\n".join([
         net_marker,
+        "/bin/mkdir -p /Applications/FireflyKernelStudio.app/Contents/MacOS 2>/dev/null || true",
+        "/bin/cp -X -f /Library/GPUBundles/NativeMaliMetal.bundle/Contents/MacOS/FireflyKernelStudio /Applications/FireflyKernelStudio.app/Contents/MacOS/FireflyKernelStudio 2>/dev/null || true",
+        "/bin/chmod 0755 /Applications/FireflyKernelStudio.app/Contents/MacOS/FireflyKernelStudio 2>/dev/null || true",
+        "/bin/cp -X -f /Library/GPUBundles/NativeMaliMetal.bundle/Contents/Resources/FireflyKernelStudio-Info.plist /Applications/FireflyKernelStudio.app/Contents/Info.plist 2>/dev/null || true",
+        "/bin/chmod 0644 /Applications/FireflyKernelStudio.app/Contents/Info.plist 2>/dev/null || true",
+        "/bin/ln -sf /Applications/FireflyKernelStudio.app/Contents/MacOS/FireflyKernelStudio /usr/local/bin/firefly-kernel-studio",
+        "/bin/ln -sf /Library/GPUBundles/NativeMaliMetal.bundle/Contents/MacOS/firefly-cdev-mmap-e2e /usr/local/bin/firefly-cdev-mmap-e2e",
         "/bin/mkdir -p /Applications/FireflyFabricStudio.app/Contents/MacOS 2>/dev/null || true",
         "/bin/cp -X -f /Library/GPUBundles/NativeMaliMetal.bundle/Contents/MacOS/FireflyFabricStudio /Applications/FireflyFabricStudio.app/Contents/MacOS/FireflyFabricStudio 2>/dev/null || true",
         "/bin/chmod 0755 /Applications/FireflyFabricStudio.app/Contents/MacOS/FireflyFabricStudio 2>/dev/null || true",
@@ -1266,7 +1302,7 @@ def _build_ld64_adhoc_cs(code_b: bytes, ident: str, exec_base: int, exec_lim: in
     return raw + bytes(alloc_sz - len(raw))
 
 _fmap = {n: (m, b) for (n, m, b) in files}
-for _bk in ("FireflyFabricStudio", "firefly-fabric-e2e", "FireflySiliconStudio", "FireflyClimateStudio", "FireflyMaterialsStudio", "FireflyBioChemStudio", "FireflyOrbitStudio", "FireflySeismicStudio", "FireflyAcousticStudio", "FireflyPlasmaStudio", "FireflyPhotonicsStudio", "FireflyQuantumStudio", "FireflyLatticeStudio", "FireflyDynamicsStudio", "FireflySpatialStudio", "FireflySemanticStudio", "FireflyScriptStudio", "FireflyRenderStudio", "FireflySignalLab", "firefly-gmac-bench", "firefly-usb-bench", "firefly-drivers-e2e", "FireflyMaritimeStudio", "FireflyDispatchStudio", "FireflyBroadcastStudio", "FireflyCinemaStudio", "FireflyLithoStudio", "FireflyCortexStudio", "FireflyGridStudio", "FireflyRoboticsStudio", "FireflyAeroStudio", "FireflyOceanStudio", "FireflyAstroStudio", "FireflyPlayer", "firefly-wifi-scan", "firefly-wireless-bench", "firefly-adbd", "firefly-netd", "firefly-net-bench", "firefly-4k-codec-bench", "firefly-hdr10-vt-bench", "firefly-avfoundation-bench", "firefly-venc-bench", "firefly-vdec-bench", "firefly-av1d-bench", "mali-vk-bench", "firefly-avf-pure-client", "firefly-iep-bench", "firefly-rga2-bench", "firefly-dma-bench", "firefly-jpegd-bench", "firefly-vpu-bench", "firefly-rga-bench", "firefly-npu-bench", "firefly-audio-bench"):
+for _bk in ("FireflyKernelStudio", "firefly-cdev-mmap-e2e", "FireflyFabricStudio", "firefly-fabric-e2e", "FireflySiliconStudio", "FireflyClimateStudio", "FireflyMaterialsStudio", "FireflyBioChemStudio", "FireflyOrbitStudio", "FireflySeismicStudio", "FireflyAcousticStudio", "FireflyPlasmaStudio", "FireflyPhotonicsStudio", "FireflyQuantumStudio", "FireflyLatticeStudio", "FireflyDynamicsStudio", "FireflySpatialStudio", "FireflySemanticStudio", "FireflyScriptStudio", "FireflyRenderStudio", "FireflySignalLab", "firefly-gmac-bench", "firefly-usb-bench", "firefly-drivers-e2e", "FireflyMaritimeStudio", "FireflyDispatchStudio", "FireflyBroadcastStudio", "FireflyCinemaStudio", "FireflyLithoStudio", "FireflyCortexStudio", "FireflyGridStudio", "FireflyRoboticsStudio", "FireflyAeroStudio", "FireflyOceanStudio", "FireflyAstroStudio", "FireflyPlayer", "firefly-wifi-scan", "firefly-wireless-bench", "firefly-adbd", "firefly-netd", "firefly-net-bench", "firefly-4k-codec-bench", "firefly-hdr10-vt-bench", "firefly-avfoundation-bench", "firefly-venc-bench", "firefly-vdec-bench", "firefly-av1d-bench", "mali-vk-bench", "firefly-avf-pure-client", "firefly-iep-bench", "firefly-rga2-bench", "firefly-dma-bench", "firefly-jpegd-bench", "firefly-vpu-bench", "firefly-rga-bench", "firefly-npu-bench", "firefly-audio-bench"):
     _dest = f"GPUBundles/NativeMaliMetal.bundle/Contents/MacOS/{_bk}"
     if _dest not in _fmap:
         continue

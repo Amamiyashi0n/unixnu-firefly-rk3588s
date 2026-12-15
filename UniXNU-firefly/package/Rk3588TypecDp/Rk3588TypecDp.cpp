@@ -57,6 +57,9 @@ bool firefly_sensors_i2c2_read(uint8_t chip, uint8_t reg, uint8_t *out, unsigned
 
 extern "C" size_t firefly_typecdp_format(char *buf, size_t cap);
 
+extern "C" int firefly_cdev_mmap_slot(uint32_t slot, int64_t off, int prot);
+extern "C" void firefly_cdev_sync_slot(uint32_t slot);
+
 namespace {
 
 const char FF_KCONST kDevName[]   = "rktypecdp";
@@ -213,12 +216,13 @@ int tcWrite(dev_t, struct uio *uio, int) {
     if (err) return err;
     resid -= step;
   }
+  firefly_cdev_sync_slot(17u);
   return 0;
 }
 int tcStop(void *, int) { return 0; }
 int tcReset(int) { return 0; }
 int tcSelect(dev_t, int, void *, struct proc *) { return 1; }
-int tcMmap(dev_t, int64_t, int) { return 19; }
+int tcMmap(dev_t, int64_t off, int prot) { if (gLock) { IOLockLock(gLock); (void)ensureInitLocked(); IOLockUnlock(gLock); } return firefly_cdev_mmap_slot(17u, off, prot); }
 void tcStrategy(void *) {}
 
 int tcIoctl(dev_t, unsigned long cmd, char *data, int, struct proc *) {

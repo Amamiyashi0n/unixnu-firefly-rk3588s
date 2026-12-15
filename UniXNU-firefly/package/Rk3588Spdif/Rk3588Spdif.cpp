@@ -56,6 +56,9 @@ off_t uio_offset(struct uio *a_uio);
 
 extern "C" size_t firefly_spdif_format(char *buf, size_t cap);
 
+extern "C" int firefly_cdev_mmap_slot(uint32_t slot, int64_t off, int prot);
+extern "C" void firefly_cdev_sync_slot(uint32_t slot);
+
 namespace {
 
 const char FF_KCONST kDevName[]   = "rkspdif";
@@ -282,12 +285,13 @@ int spWrite(dev_t, struct uio *uio, int) {
   }
   gUnderflows += udr;
   IOLockUnlock(gLock);
+  if (ok && udr == 0u) firefly_cdev_sync_slot(15u);
   return (ok && udr == 0u) ? 0 : 5;
 }
 int spStop(void *, int) { return 0; }
 int spReset(int) { return 0; }
 int spSelect(dev_t, int, void *, struct proc *) { return 1; }
-int spMmap(dev_t, int64_t, int) { return 19; }
+int spMmap(dev_t, int64_t off, int prot) { if (gLock) { IOLockLock(gLock); (void)ensureInitLocked(); IOLockUnlock(gLock); } return firefly_cdev_mmap_slot(15u, off, prot); }
 void spStrategy(void *) {}
 
 int spIoctl(dev_t, unsigned long cmd, char *data, int, struct proc *) {

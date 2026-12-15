@@ -29,9 +29,10 @@ start_gw() {
   else
     if is_running; then
       kill "$(cat "$PID_FILE")" 2>/dev/null || true
-      sleep 0.3
-      rm -f "$PID_FILE"
     fi
+    pkill -f "$REPO_ROOT/scripts/net-gateway.py" 2>/dev/null || true
+    sleep 0.3
+    rm -f "$PID_FILE"
     "$REPO_ROOT/scripts/device-heal-adb.sh" >/dev/null
     adb -s "$FIREFLY_ADB_SERIAL" forward "tcp:$NET_PORT" "tcp:$NET_PORT" >/dev/null
     nohup python3 "$REPO_ROOT/scripts/net-gateway.py" >"$LOG_FILE" 2>&1 </dev/null &
@@ -54,8 +55,9 @@ start_gw() {
 stop_gw() {
   if is_running; then
     kill "$(cat "$PID_FILE")" 2>/dev/null || true
-    sleep 0.3
   fi
+  pkill -f "$REPO_ROOT/scripts/net-gateway.py" 2>/dev/null || true
+  sleep 0.3
   rm -f "$PID_FILE"
   adb -s "$FIREFLY_ADB_SERIAL" forward --remove "tcp:$NET_PORT" >/dev/null 2>&1 || true
   echo "[net] Stopped host SLIRP gateway."

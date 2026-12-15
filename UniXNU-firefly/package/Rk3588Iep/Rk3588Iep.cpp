@@ -47,6 +47,10 @@ user_ssize_t uio_resid(struct uio *a_uio);
 off_t uio_offset(struct uio *a_uio);
 }
 
+extern "C" int firefly_cdev_mmap_slot(uint32_t slot, int64_t off, int prot);
+extern "C" void firefly_cdev_sync_slot(uint32_t slot);
+extern "C" unsigned long firefly_iep_format(char *buf, unsigned long cap);
+
 namespace {
 const char __attribute__((section("__DATA_CONST,__const"))) kIepStr0[] = "rk3588-iep: IEPv2 @ 0xfdbb0000 clk=%uMHz mmu=0x%x pass=0x%x frm_cnt=%u /dev/rkiep major=%d\n";
 const char __attribute__((section("__DATA_CONST,__const"))) kIepStr1[] = "rk3588-iep: failed to allocate staging buffers or map 0x30c00000 carveout\n";
@@ -421,7 +425,7 @@ int rkiepOpenClose(dev_t, int, int, struct proc *) { return 0; }
 int rkiepStubStop(void *, int) { return 0; }
 int rkiepStubReset(int) { return 0; }
 int rkiepStubSelect(dev_t, int, void *, struct proc *) { return 1; }
-int rkiepStubMmap(dev_t, int64_t, int) { return -1; }
+int rkiepStubMmap(dev_t, int64_t off, int prot) { if (gMutex) { IOLockLock(gMutex); (void)ensureHardwareInitializedLocked(); IOLockUnlock(gMutex); } return firefly_cdev_mmap_slot(6u, off, prot); }
 void rkiepStubStrategy(void *) {}
 
 int rkiepWrite(dev_t, struct uio *uio, int) {
@@ -432,12 +436,27 @@ int rkiepWrite(dev_t, struct uio *uio, int) {
   const int err = uiomove(reinterpret_cast<char *>(gHeapIn), static_cast<int>(resid), uio);
   if (err == 0) gStagedInLen = static_cast<uint32_t>(resid);
   IOLockUnlock(gMutex);
+  if (err == 0) firefly_cdev_sync_slot(6u);
   return err;
 }
 
 int rkiepRead(dev_t, struct uio *uio, int) {
   if (!gMutex || !gHeapOut || !uio) return 6;
   IOLockLock(gMutex);
+  if (gStagedOutLen == 0u) {
+    (void)ensureHardwareInitializedLocked();
+    IOLockUnlock(gMutex);
+    char kbuf[640];
+    unsigned long len = firefly_iep_format(kbuf, sizeof(kbuf) - 2u);
+    kbuf[len++] = 0x0a; kbuf[len] = 0;
+    const off_t off0 = uio_offset(uio);
+    if (off0 < 0 || static_cast<unsigned long>(off0) >= len) return 0;
+    const user_ssize_t r0 = uio_resid(uio);
+    if (r0 <= 0) return 0;
+    const unsigned long av0 = len - static_cast<unsigned long>(off0);
+    const int ch0 = (static_cast<unsigned long>(r0) < av0) ? static_cast<int>(r0) : static_cast<int>(av0);
+    return uiomove(kbuf + off0, ch0, uio);
+  }
   const off_t off = uio_offset(uio);
   if (off < 0 || static_cast<uint64_t>(off) >= gStagedOutLen) {
     IOLockUnlock(gMutex);
@@ -600,7 +619,7 @@ int rkiepIoctl(dev_t, unsigned long cmd, char *data, int, struct proc *) {
   return 25;
 }
 
-const struct cdevsw gRkiepCdevsw = {
+const struct cdevsw __attribute__((section("__DATA_CONST,__const"))) gRkiepCdevsw = {
   rkiepOpenClose, rkiepOpenClose, rkiepRead, rkiepWrite,
   rkiepIoctl, rkiepStubStop, rkiepStubReset, nullptr,
   rkiepStubSelect, rkiepStubMmap, rkiepStubStrategy, nullptr, nullptr, 0

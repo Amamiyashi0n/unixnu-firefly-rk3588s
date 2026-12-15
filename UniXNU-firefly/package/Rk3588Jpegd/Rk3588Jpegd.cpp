@@ -65,6 +65,10 @@ user_ssize_t uio_resid(struct uio *a_uio);
 off_t uio_offset(struct uio *a_uio);
 }
 
+extern "C" int firefly_cdev_mmap_slot(uint32_t slot, int64_t off, int prot);
+extern "C" void firefly_cdev_sync_slot(uint32_t slot);
+extern "C" size_t firefly_jpegd_format(char *buf, size_t cap);
+
 namespace {
 
 constexpr uint64_t kPmuPhys   = 0xfd8d8000ULL;
@@ -728,8 +732,8 @@ bool ensureHardwareInitializedLocked() {
 int rkjpegdOpenClose(dev_t, int, int, struct proc *) { return 0; }
 int rkjpegdStubStop(void *, int) { return 0; }
 int rkjpegdStubReset(int) { return 0; }
-int rkjpegdStubSelect(dev_t, int, void *, struct proc *) { return 19; }
-int rkjpegdStubMmap(dev_t, int64_t, int) { return 19; }
+int rkjpegdStubSelect(dev_t, int, void *, struct proc *) { return 1; }
+int rkjpegdStubMmap(dev_t, int64_t off, int prot) { if (gMutex) { IOLockLock(gMutex); (void)ensureHardwareInitializedLocked(); IOLockUnlock(gMutex); } return firefly_cdev_mmap_slot(3u, off, prot); }
 void rkjpegdStubStrategy(void *) {}
 
 int rkjpegdWrite(dev_t, struct uio *uio, int) {
@@ -748,12 +752,27 @@ int rkjpegdWrite(dev_t, struct uio *uio, int) {
     if (endPos > gStagedInLen) gStagedInLen = endPos;
   }
   IOLockUnlock(gMutex);
+  if (err == 0) firefly_cdev_sync_slot(3u);
   return err;
 }
 
 int rkjpegdRead(dev_t, struct uio *uio, int) {
   if (!uio || !gMutex || !gOutHeap) return 6;
   IOLockLock(gMutex);
+  if (gStagedOutLen == 0u) {
+    (void)ensureHardwareInitializedLocked();
+    IOLockUnlock(gMutex);
+    char kbuf[640];
+    size_t len = firefly_jpegd_format(kbuf, sizeof(kbuf) - 2u);
+    kbuf[len++] = 0x0a; kbuf[len] = 0;
+    const off_t off0 = uio_offset(uio);
+    if (off0 < 0 || static_cast<size_t>(off0) >= len) return 0;
+    const user_ssize_t r0 = uio_resid(uio);
+    if (r0 <= 0) return 0;
+    const size_t av0 = len - static_cast<size_t>(off0);
+    const int ch0 = (static_cast<size_t>(r0) < av0) ? static_cast<int>(r0) : static_cast<int>(av0);
+    return uiomove(kbuf + off0, ch0, uio);
+  }
   const uint32_t avail = gStagedOutLen;
   const off_t off = uio_offset(uio);
   int err = 0;
@@ -853,7 +872,7 @@ int rkjpegdIoctl(dev_t, unsigned long cmd, char *data, int, struct proc *) {
   return 25;
 }
 
-const struct cdevsw gRkjpegdCdevsw = {
+const struct cdevsw __attribute__((section("__DATA_CONST,__const"))) gRkjpegdCdevsw = {
   rkjpegdOpenClose, rkjpegdOpenClose, rkjpegdRead, rkjpegdWrite,
   rkjpegdIoctl, rkjpegdStubStop, rkjpegdStubReset, nullptr,
   rkjpegdStubSelect, rkjpegdStubMmap, rkjpegdStubStrategy, nullptr, nullptr, 0

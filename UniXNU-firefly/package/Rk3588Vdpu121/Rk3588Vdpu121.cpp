@@ -57,6 +57,9 @@ off_t uio_offset(struct uio *a_uio);
 
 extern "C" size_t firefly_vdpu121_format(char *buf, size_t cap);
 
+extern "C" int firefly_cdev_mmap_slot(uint32_t slot, int64_t off, int prot);
+extern "C" void firefly_cdev_sync_slot(uint32_t slot);
+
 namespace {
 
 const char FF_KCONST kDevName[]   = "rkvdpu121";
@@ -370,12 +373,13 @@ int vdWrite(dev_t, struct uio *uio, int) {
     if (err) return err;
     resid -= step;
   }
+  firefly_cdev_sync_slot(16u);
   return 0;
 }
 int vdStop(void *, int) { return 0; }
 int vdReset(int) { return 0; }
 int vdSelect(dev_t, int, void *, struct proc *) { return 1; }
-int vdMmap(dev_t, int64_t, int) { return 19; }
+int vdMmap(dev_t, int64_t off, int prot) { if (gLock) { IOLockLock(gLock); (void)ensureInitLocked(); IOLockUnlock(gLock); } return firefly_cdev_mmap_slot(16u, off, prot); }
 void vdStrategy(void *) {}
 
 int vdIoctl(dev_t, unsigned long cmd, char *data, int, struct proc *) {

@@ -60,6 +60,9 @@ int rk3588_rk860x_get_uv(unsigned bus, uint8_t address, uint32_t *microvolts, un
 
 extern "C" size_t firefly_boardio_format(char *buf, size_t cap);
 
+extern "C" int firefly_cdev_mmap_slot(uint32_t slot, int64_t off, int prot);
+extern "C" void firefly_cdev_sync_slot(uint32_t slot);
+
 namespace {
 
 const char FF_KCONST kDevName[]   = "rkboardio";
@@ -240,12 +243,13 @@ int biWrite(dev_t, struct uio *uio, int) {
     if (err) return err;
     resid -= step;
   }
+  firefly_cdev_sync_slot(19u);
   return 0;
 }
 int biStop(void *, int) { return 0; }
 int biReset(int) { return 0; }
 int biSelect(dev_t, int, void *, struct proc *) { return 1; }
-int biMmap(dev_t, int64_t, int) { return 19; }
+int biMmap(dev_t, int64_t off, int prot) { if (gLock) { IOLockLock(gLock); (void)ensureInitLocked(); IOLockUnlock(gLock); } return firefly_cdev_mmap_slot(19u, off, prot); }
 void biStrategy(void *) {}
 
 int biIoctl(dev_t, unsigned long cmd, char *data, int, struct proc *) {

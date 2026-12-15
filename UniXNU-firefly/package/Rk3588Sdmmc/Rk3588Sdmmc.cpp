@@ -58,6 +58,9 @@ int rk3588_scmi_clock_rate_set(uint32_t id, uint64_t hz);
 
 extern "C" size_t firefly_sdmmc_format(char *buf, size_t cap);
 
+extern "C" int firefly_cdev_mmap_slot(uint32_t slot, int64_t off, int prot);
+extern "C" void firefly_cdev_sync_slot(uint32_t slot);
+
 namespace {
 
 const char FF_KCONST kDevName[]   = "rksdmmc";
@@ -344,12 +347,13 @@ int sdWrite(dev_t, struct uio *uio, int) {
   }
   dsb();
   IOLockUnlock(gLock);
+  firefly_cdev_sync_slot(14u);
   return 0;
 }
 int sdStop(void *, int) { return 0; }
 int sdReset(int) { return 0; }
 int sdSelect(dev_t, int, void *, struct proc *) { return 1; }
-int sdMmap(dev_t, int64_t, int) { return 19; }
+int sdMmap(dev_t, int64_t off, int prot) { if (gLock) { IOLockLock(gLock); (void)ensureInitLocked(); IOLockUnlock(gLock); } return firefly_cdev_mmap_slot(14u, off, prot); }
 void sdStrategy(void *) {}
 
 int sdIoctl(dev_t, unsigned long cmd, char *data, int, struct proc *) {

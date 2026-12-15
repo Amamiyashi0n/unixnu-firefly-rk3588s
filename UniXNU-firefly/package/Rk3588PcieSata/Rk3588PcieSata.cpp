@@ -56,6 +56,9 @@ off_t uio_offset(struct uio *a_uio);
 
 extern "C" size_t firefly_pciesata_format(char *buf, size_t cap);
 
+extern "C" int firefly_cdev_mmap_slot(uint32_t slot, int64_t off, int prot);
+extern "C" void firefly_cdev_sync_slot(uint32_t slot);
+
 namespace {
 
 const char FF_KCONST kDevName[]   = "rkpciesata";
@@ -296,12 +299,13 @@ int psWrite(dev_t, struct uio *uio, int) {
     if (err) return err;
     resid -= step;
   }
+  firefly_cdev_sync_slot(13u);
   return 0;
 }
 int psStop(void *, int) { return 0; }
 int psReset(int) { return 0; }
 int psSelect(dev_t, int, void *, struct proc *) { return 1; }
-int psMmap(dev_t, int64_t, int) { return 19; }
+int psMmap(dev_t, int64_t off, int prot) { if (gLock) { IOLockLock(gLock); (void)ensureInitLocked(); IOLockUnlock(gLock); } return firefly_cdev_mmap_slot(13u, off, prot); }
 void psStrategy(void *) {}
 
 int psIoctl(dev_t, unsigned long cmd, char *data, int, struct proc *) {

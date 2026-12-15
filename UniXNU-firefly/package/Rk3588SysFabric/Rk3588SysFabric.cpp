@@ -56,6 +56,9 @@ user_ssize_t uio_resid(struct uio *a_uio);
 off_t uio_offset(struct uio *a_uio);
 }
 
+extern "C" int firefly_cdev_mmap_slot(uint32_t slot, int64_t off, int prot);
+extern "C" void firefly_cdev_sync_slot(uint32_t slot);
+
 namespace {
 
 const char FF_KCONST kDevName[] = "rkfabric";
@@ -654,7 +657,7 @@ int fbOpenClose(dev_t, int, int, struct proc *) { return 0; }
 int fbStop(void *, int) { return 0; }
 int fbReset(int) { return 0; }
 int fbSelect(dev_t, int, void *, struct proc *) { return 1; }
-int fbMmap(dev_t, int64_t, int) { return 19; }
+int fbMmap(dev_t, int64_t off, int prot) { if (gLock) { IOLockLock(gLock); (void)ensureInitLocked(); IOLockUnlock(gLock); } return firefly_cdev_mmap_slot(20u, off, prot); }
 void fbStrategy(void *) {}
 
 int fbRead(dev_t, struct uio *uio, int) {
@@ -748,6 +751,7 @@ int fbWrite(dev_t, struct uio *uio, int) {
     (void)streamI2s5BurstLocked(frames, 1000u, pcmStage, nullptr, nullptr, nullptr);
   }
   IOLockUnlock(gLock);
+  firefly_cdev_sync_slot(20u);
   return 0;
 }
 

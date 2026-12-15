@@ -1,7 +1,7 @@
 #include "pauth.h"
 #include "PauthHandoff.h"
 
-#define PAUTH_SITE_CAPACITY 280000
+#define PAUTH_SITE_CAPACITY 302000
 #define PAUTH_SITE_MAGIC 0x46504143
 #define PAUTH_UDF 0xf15f
 
