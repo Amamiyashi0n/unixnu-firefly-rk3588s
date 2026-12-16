@@ -214,7 +214,7 @@ subprocess.Popen(["adb", "-s", adb_ser, "shell",
 time.sleep(1.0)
 ser.close()
 if mode in ("flash-only", "await-reset"):
-    subprocess.run(["notify-send", "Firefly Probe 258", "Flashed sequoia-probe-258.img & triggered macOS Sequoia 15.8.3 cold-boot"], check=False)
+    subprocess.run(["notify-send", f"Firefly {img_path.stem}", f"Flashed {img_path.name} & triggered macOS Sequoia 15.8.3 cold-boot"], check=False)
     print(f"[flash] Triggered Darwin cold-boot (--{mode} complete, 0 additional resets)", flush=True)
     raise SystemExit(0)
 PY

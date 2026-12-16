@@ -1,0 +1,4 @@
+# FireflyEmmcStudio.app — 46th Native arm64e (PAC00) macOS Sequoia Aqua Workstation (Probe 264, 128 Frameworks)
+
+- Audits all 46/46 native `arm64e` (`PAC00`) `/Applications/Firefly*.app` bundles, `/dev/rkemmcphy` (Synopsys DWCMSHC eMMC 5.1 HS400ES & 6-Tap Strobe DLL + Type-C0 SuperSpeed+ `USBDP_PHY0` 4-Lane PMA/PCS + 10-bank Cluster/Accelerator/Display-CSI GRF `26/26` + 12-block VI/ISP/NPU/SDMMC NoC QoS `42/42`), and 100% (`27/27`) `/dev/rk*` POSIX `*at()`/`F_DUPFD_CLOEXEC`/`flock` (`216/216`) + Darwin GCD `dispatch_source` (`54/54`) + scatter-gather `iovec` (`162/162`) + BSD `fctl` (`108/108`) + `54/54` `kqueue` + `v264` RW zero-copy `16 KiB` `d_mmap` + `29/29` `sysctl`.
+- Exercises `#125 MetalPerformanceShaders`, `#126 MetalPerformanceShadersGraph`, `#127 ScreenCaptureKit`, and `#128 OSAKit` (`zero_clutter=1`, `OVERLAP=0`, cumulative `128` frameworks) + Mali-G610 `256x256` 64-step 2D HS400ES Strobe DLL Eye-Opening & USBDP 4-Lane Dispersion PDE solver.

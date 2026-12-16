@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Rk3588NocQos.h: RK3588S 30-Block Enabled NoC/NIC-400 QoS Shaper, SCMI sram@10f000 Mailbox,
 //                 6-Channel 64-Bit 24 MHz RKTIMER, 16-Bank Hardware-Verified GRF/IOC Syscon,
-//                 /dev/rksensors + /dev/rknocqos & Unified 26/26 /dev/rk* Bidirectional RW Zero-Copy 16 KiB d_mmap
+//                 /dev/rksensors + /dev/rknocqos & Unified 27/27 /dev/rk* Bidirectional RW Zero-Copy 16 KiB d_mmap
 #pragma once
 
 #include <stdint.h>
@@ -14,9 +14,9 @@ extern "C" {
 #define FIREFLY_CDEV_MMAP_MAGIC    0x464d4d50u /* 'FMMP' */
 #define FIREFLY_CDEV_SUMMARY_MAGIC 0x464d534du /* 'FMSM' */
 #define FIREFLY_CDEV_MBOX_MAGIC    0x464d4258u /* 'FMBX' */
-#define FIREFLY_CDEV_MMAP_VERSION  263u
+#define FIREFLY_CDEV_MMAP_VERSION  264u
 #define FIREFLY_CDEV_MMAP_PAGE_BYTES 16384u
-#define FIREFLY_CDEV_SLOT_COUNT    26u
+#define FIREFLY_CDEV_SLOT_COUNT    27u
 #define FIREFLY_CDEV_MMAP_PHYS_BASE 0x31400000u
 
 enum FireflyCdevMmapSlot {
@@ -46,6 +46,7 @@ enum FireflyCdevMmapSlot {
   FIREFLY_CDEV_SLOT_IOMMU    = 23u,
   FIREFLY_CDEV_SLOT_PMUCRU   = 24u,
   FIREFLY_CDEV_SLOT_GICPHY   = 25u,
+  FIREFLY_CDEV_SLOT_EMMCPHY  = 26u,
 };
 
 // 256-byte bidirectional user<->kernel zero-copy mailbox at offset 2048 of every /dev/rk* 16 KiB mmap page

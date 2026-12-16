@@ -87,7 +87,7 @@ int main(void) {
     "/dev/rkusb",      "/dev/rkpciesata","/dev/rksdmmc",  "/dev/rkspdif",
     "/dev/rkvdpu121",  "/dev/rktypecdp", "/dev/rkvi",     "/dev/rkboardio",
     "/dev/rkfabric",   "/dev/rksensors", "/dev/rknocqos",  "/dev/rkiommu",
-    "/dev/rkpmucru",   "/dev/rkgicphy"
+    "/dev/rkpmucru",   "/dev/rkgicphy",   "/dev/rkemmcphy"
   };
 
   uint8_t wrPayload[512];
@@ -186,7 +186,7 @@ int main(void) {
   }
   if (!sumOk) ++fails;
 
-  static const char *kSysctls[28] = {
+  static const char *kSysctls[29] = {
     "debug.firefly_sensors",  "debug.firefly_dvfs",     "debug.firefly_trng",
     "debug.firefly_wireless", "debug.firefly_usb",      "debug.firefly_gmac",
     "debug.firefly_npu",      "debug.firefly_rga",      "debug.firefly_rga2",
@@ -195,16 +195,16 @@ int main(void) {
     "debug.firefly_av1d",     "debug.firefly_pciesata", "debug.firefly_sdmmc",
     "debug.firefly_spdif",    "debug.firefly_vdpu121",  "debug.firefly_typecdp",
     "debug.firefly_vi",       "debug.firefly_boardio",  "debug.firefly_fabric",
-    "debug.firefly_nocqos", "debug.firefly_iommu", "debug.firefly_pmucru", "debug.firefly_gicphy"
+    "debug.firefly_nocqos", "debug.firefly_iommu", "debug.firefly_pmucru", "debug.firefly_gicphy", "debug.firefly_emmcphy"
   };
   int scOk = 0;
-  for (int i = 0; i < 28; ++i) {
+  for (int i = 0; i < 29; ++i) {
     if (check_sysctl_ok(kSysctls[i])) ++scOk;
     else fprintf(stderr, "Missing sysctl: %s\n", kSysctls[i]);
   }
-  printf("[e2e 4/4] MATRIX_AUDIT  cdevs_vfs_mmap=%d/25 summary=%d sysctl=%d/28 fails=%d\n",
+  printf("[e2e 4/4] MATRIX_AUDIT  cdevs_vfs_mmap=%d/25 summary=%d sysctl=%d/29 fails=%d\n",
          vfsMmapPass, sumOk, scOk, fails);
-  if (vfsMmapPass != (int)FIREFLY_CDEV_SLOT_COUNT || !sumOk || scOk != 28 || fails != 0) return 11;
+  if (vfsMmapPass != (int)FIREFLY_CDEV_SLOT_COUNT || !sumOk || scOk != 29 || fails != 0) return 11;
   printf("FIREFLY_ALL_23_RK_CDEVS_VFS_MMAP_E2E_PASS\n");
   return 0;
 }

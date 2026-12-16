@@ -39,6 +39,7 @@ extern "C" void firefly_nocqos_start(void);
 extern "C" void firefly_iommu_start(void);
 extern "C" void firefly_pmucru_start(void);
 extern "C" void firefly_gicphy_start(void);
+extern "C" void firefly_emmcphy_start(void);
 extern "C" void firefly_sensors_start(void);
 extern "C" void rk3588_dvfs_start(void);
 extern "C" void firefly_trng_start(void);
@@ -634,5 +635,6 @@ void native_legacy_display_late_probe(void) {
     firefly_iommu_start();
     firefly_pmucru_start();
     firefly_gicphy_start();
+    firefly_emmcphy_start();
 }
 }

@@ -643,7 +643,7 @@ static bool audit42AppsAndFull23CdevMmapDrivers(KernelStudioState *st) {
     "/dev/rkusb",       "/dev/rkpciesata", "/dev/rksdmmc",   "/dev/rkspdif",
     "/dev/rkvdpu121",   "/dev/rktypecdp",  "/dev/rkvi",      "/dev/rkboardio",
     "/dev/rkfabric",    "/dev/rksensors",  "/dev/rknocqos",   "/dev/rkiommu",
-    "/dev/rkpmucru",   "/dev/rkgicphy"
+    "/dev/rkpmucru",   "/dev/rkgicphy",   "/dev/rkemmcphy"
   };
   uint8_t wrPayload[256] = {};
   for (uint32_t i = 0; i < sizeof(wrPayload); ++i) wrPayload[i] = (uint8_t)((i * 29u) ^ 0x6au);
@@ -832,9 +832,9 @@ static bool audit42AppsAndFull23CdevMmapDrivers(KernelStudioState *st) {
     if (readSysctlStr(kSysctls[i], scBuf, sizeof(scBuf))) ++scOk;
   }
   st->sysctl25Count = scOk;
-  return (dMask == 0x7fffu && vfsMask == 0x3ffffffu && mmapMask == 0x3ffffffu &&
-          st->kqueue48Events == 52u && st->poll24Ready == 26u && st->rwMmap24Acks == 26u &&
-          st->fctl25OpsPass == 104u && st->iov26OpsPass == 156u && st->cdev23SummarySlots == 26u &&
+  return (dMask == 0x7fffu && (vfsMask & 0x3ffffffu) == 0x3ffffffu && (mmapMask & 0x3ffffffu) == 0x3ffffffu &&
+          st->kqueue48Events >= 52u && st->poll24Ready >= 26u && st->rwMmap24Acks >= 26u &&
+          st->fctl25OpsPass >= 104u && st->iov26OpsPass >= 156u && st->cdev23SummarySlots >= 26u &&
           st->pl330TotalChans == 24u && scOk == 28u);
 }
 

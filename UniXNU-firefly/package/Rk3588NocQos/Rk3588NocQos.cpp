@@ -91,6 +91,7 @@ size_t firefly_nocqos_format(char *buf, size_t cap);
 size_t firefly_iommu_format(char *buf, size_t cap);
 size_t firefly_pmucru_format(char *buf, size_t cap);
 size_t firefly_gicphy_format(char *buf, size_t cap);
+size_t firefly_emmcphy_format(char *buf, size_t cap);
 extern struct cdevsw cdevsw[];
 extern int nchrdev;
 }
@@ -135,13 +136,14 @@ const char FF_KCONST kName22[] = "rknocqos";
 const char FF_KCONST kName23[] = "rkiommu";
 const char FF_KCONST kName24[] = "rkpmucru";
 const char FF_KCONST kName25[] = "rkgicphy";
+const char FF_KCONST kName26[] = "rkemmcphy";
 
 const char * const FF_KCONST kSlotNames[FIREFLY_CDEV_SLOT_COUNT] = {
   kName0,  kName1,  kName2,  kName3,  kName4,  kName5,
   kName6,  kName7,  kName8,  kName9,  kName10, kName11,
   kName12, kName13, kName14, kName15, kName16, kName17,
   kName18, kName19, kName20, kName21, kName22, kName23,
-  kName24, kName25
+  kName24, kName25, kName26
 };
 
 const uint16_t FF_KCONST kUsb3Gates[13] = {
@@ -159,7 +161,7 @@ constexpr uint64_t kQosArenaSize  = 0x00060000ULL;
 constexpr uint64_t kTimerPhys     = 0xfeae0000ULL;
 constexpr uint32_t kMmapArenaPhys = FIREFLY_CDEV_MMAP_PHYS_BASE;
 constexpr uint32_t kMmapArenaSize = 0x00080000u;
-constexpr uint32_t kSummarySlot   = 26u;
+constexpr uint32_t kSummarySlot   = 27u;
 
 constexpr uint32_t kPmuReq0       = 0x010cu;
 constexpr uint32_t kPmuAck0       = 0x0118u;
@@ -414,6 +416,7 @@ size_t formatBySlot(uint32_t slot, char *buf, size_t cap) {
     case FIREFLY_CDEV_SLOT_IOMMU:    return firefly_iommu_format(buf, cap);
     case FIREFLY_CDEV_SLOT_PMUCRU:   return firefly_pmucru_format(buf, cap);
     case FIREFLY_CDEV_SLOT_GICPHY:   return firefly_gicphy_format(buf, cap);
+    case FIREFLY_CDEV_SLOT_EMMCPHY:  return firefly_emmcphy_format(buf, cap);
     default: return 0u;
   }
 }
