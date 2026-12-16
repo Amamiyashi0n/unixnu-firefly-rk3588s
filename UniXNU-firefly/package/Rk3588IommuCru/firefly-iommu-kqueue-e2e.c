@@ -48,17 +48,18 @@ static const char *kCdevs[FIREFLY_CDEV_SLOT_COUNT] = {
   "/dev/rkvdec",     "/dev/rkav1d",    "/dev/rkwireless","/dev/rkgmac",
   "/dev/rkusb",      "/dev/rkpciesata","/dev/rksdmmc",  "/dev/rkspdif",
   "/dev/rkvdpu121",  "/dev/rktypecdp", "/dev/rkvi",     "/dev/rkboardio",
-  "/dev/rkfabric",   "/dev/rksensors", "/dev/rknocqos", "/dev/rkiommu"
+  "/dev/rkfabric",   "/dev/rksensors", "/dev/rknocqos", "/dev/rkiommu",
+  "/dev/rkpmucru"
 };
 
-static const char *kSysctls[26] = {
+static const char *kSysctls[27] = {
   "debug.firefly_npu",      "debug.firefly_rga",     "debug.firefly_vpu",      "debug.firefly_jpegd",
   "debug.firefly_dma",      "debug.firefly_rga2",    "debug.firefly_iep",      "debug.firefly_venc",
   "debug.firefly_vdec",     "debug.firefly_av1d",    "debug.firefly_wireless", "debug.firefly_iommu",
   "debug.firefly_sensors",  "debug.firefly_dvfs",    "debug.firefly_trng",     "debug.firefly_usb",
   "debug.firefly_gmac",     "debug.firefly_pciesata","debug.firefly_sdmmc",    "debug.firefly_spdif",
   "debug.firefly_vdpu121",  "debug.firefly_typecdp", "debug.firefly_vi",       "debug.firefly_boardio",
-  "debug.firefly_fabric",   "debug.firefly_nocqos"
+  "debug.firefly_fabric",   "debug.firefly_nocqos",  "debug.firefly_pmucru"
 };
 
 int main(void) {
@@ -66,7 +67,7 @@ int main(void) {
 
   // Stage 1: Rk3588IommuCru 19-Node (28-Port) IOMMU + 48-Page 2-Level Walk + HDPTX + 6-PLL CRU
   {
-    for (uint32_t s = 0; s + 1u < FIREFLY_CDEV_SLOT_COUNT; ++s) {
+    for (uint32_t s = 0; s < FIREFLY_CDEV_SLOT_COUNT; ++s) {
       int wfd = open(kCdevs[s], O_RDWR);
       if (wfd >= 0) { char b[16]; (void)pread(wfd, b, sizeof(b), 0); close(wfd); }
     }
@@ -123,7 +124,7 @@ int main(void) {
       EV_SET(&chg[nchg++], (uintptr_t)fds[s], EVFILT_WRITE, EV_ADD | EV_ENABLE, 0, 0, (void *)(uintptr_t)s);
     }
     struct timespec ts = { 0, 200000000L };
-    int nev = (kq >= 0 && nchg == 48u) ? kevent(kq, chg, (int)nchg, evs, (int)(FIREFLY_CDEV_SLOT_COUNT * 2u), &ts) : -1;
+    int nev = (kq >= 0 && nchg == FIREFLY_CDEV_SLOT_COUNT * 2u) ? kevent(kq, chg, (int)nchg, evs, (int)(FIREFLY_CDEV_SLOT_COUNT * 2u), &ts) : -1;
     int kqErrs = 0, rdHits = 0, wrHits = 0;
     for (int i = 0; i < nev; ++i) {
       if (evs[i].flags & EV_ERROR) ++kqErrs;
@@ -177,8 +178,8 @@ int main(void) {
     for (uint32_t s = 0; s < FIREFLY_CDEV_SLOT_COUNT; ++s) {
       if (fds[s] >= 0) close(fds[s]);
     }
-    int ok = (opened == 24 && nev == 48 && kqErrs == 0 && rdHits == 24 && wrHits == 24 &&
-              gcdHits == 2 && npoll == 24 && pollOkCnt == 24 && preadOkCnt == 24);
+    int ok = (opened == 25 && nev == 50 && kqErrs == 0 && rdHits == 25 && wrHits == 25 &&
+              gcdHits == 2 && npoll == 25 && pollOkCnt == 25 && preadOkCnt == 25);
     printf("[e2e 2/4] KQUEUE_POLL_24  ok=%d open=%d/24 kevent=%d/48(rd=%d,wr=%d,err=%d) gcd=%d/2 poll=%d/24 pread=%d/24\n",
            ok, opened, nev, rdHits, wrHits, kqErrs, gcdHits, pollOkCnt, preadOkCnt);
     if (!ok) ++fails;
@@ -235,7 +236,7 @@ int main(void) {
         uint32_t tCrc = calc_crc32(pg->telemetry, pg->telemetry_len);
         if (wn == 1 &&
             pg->magic == FIREFLY_CDEV_MMAP_MAGIC &&
-            pg->version == 261u &&
+            pg->version == FIREFLY_CDEV_MMAP_VERSION &&
             pg->slot_id == s &&
             pg->ready == 1u &&
             pg->telemetry_crc32 == tCrc &&
@@ -248,7 +249,7 @@ int main(void) {
       }
       close(fd);
     }
-    int ok = (secGatesOk == 4 && mboxOkCnt == 24);
+    int ok = (secGatesOk == 4 && mboxOkCnt == 25);
     printf("[e2e 3/4] RW_MMAP_MBOX_24 ok=%d sec_gates=%d/4 mbox_roundtrip=%d/24\n", ok, secGatesOk, mboxOkCnt);
     if (!ok) ++fails;
   }
@@ -256,7 +257,7 @@ int main(void) {
   // Stage 4: 24-Slot Summary Page (0x4000) + All 26 debug.firefly_* Sysctl Domains
   {
     int sysOk = 0;
-    for (unsigned i = 0; i < 26u; ++i) {
+    for (unsigned i = 0; i < 27u; ++i) {
       if (check_sysctl_ok(kSysctls[i])) ++sysOk;
     }
     int sumOk = 0;
@@ -268,14 +269,14 @@ int main(void) {
       if (sum != MAP_FAILED) {
         actSlots = sum->active_slots;
         sumOk = (sum->magic == FIREFLY_CDEV_SUMMARY_MAGIC &&
-                 sum->version == 261u &&
-                 sum->slot_count == 24u &&
-                 sum->active_slots == 24u);
+                 sum->version == FIREFLY_CDEV_MMAP_VERSION &&
+                 sum->slot_count == 25u &&
+                 sum->active_slots == 25u);
         munmap((void *)sum, FIREFLY_CDEV_MMAP_PAGE_BYTES);
       }
       close(fd);
     }
-    int ok = (sysOk == 26 && sumOk == 1);
+    int ok = (sysOk == 27 && sumOk == 1);
     printf("[e2e 4/4] SUMMARY_SYSCTL  ok=%d summary_slots=%u/24 sysctl_ok=%d/26\n",
            ok, actSlots, sysOk);
     if (!ok) ++fails;

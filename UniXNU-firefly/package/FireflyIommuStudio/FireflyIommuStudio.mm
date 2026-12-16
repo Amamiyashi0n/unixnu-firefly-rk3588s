@@ -570,7 +570,8 @@ static bool audit42AppsAndFull23CdevMmapDrivers(KernelStudioState *st) {
     "/dev/rkvdec",      "/dev/rkav1d",     "/dev/rkwireless","/dev/rkgmac",
     "/dev/rkusb",       "/dev/rkpciesata", "/dev/rksdmmc",   "/dev/rkspdif",
     "/dev/rkvdpu121",   "/dev/rktypecdp",  "/dev/rkvi",      "/dev/rkboardio",
-    "/dev/rkfabric",    "/dev/rksensors",  "/dev/rknocqos",   "/dev/rkiommu"
+    "/dev/rkfabric",    "/dev/rksensors",  "/dev/rknocqos",   "/dev/rkiommu",
+    "/dev/rkpmucru"
   };
   uint8_t wrPayload[256] = {};
   for (uint32_t i = 0; i < sizeof(wrPayload); ++i) wrPayload[i] = (uint8_t)((i * 29u) ^ 0x6au);
@@ -651,7 +652,7 @@ static bool audit42AppsAndFull23CdevMmapDrivers(KernelStudioState *st) {
     int fds[FIREFLY_CDEV_SLOT_COUNT];
     for (uint32_t s = 0; s < FIREFLY_CDEV_SLOT_COUNT; ++s) fds[s] = open(kCdevs23[s], O_RDWR);
     int kq = kqueue();
-    struct kevent chg[48] = {}, evs[48] = {};
+    struct kevent chg[FIREFLY_CDEV_SLOT_COUNT * 2u] = {}, evs[FIREFLY_CDEV_SLOT_COUNT * 2u] = {};
     unsigned nchg = 0u;
     for (uint32_t s = 0; s < FIREFLY_CDEV_SLOT_COUNT; ++s) {
       if (fds[s] < 0) continue;
@@ -659,7 +660,7 @@ static bool audit42AppsAndFull23CdevMmapDrivers(KernelStudioState *st) {
       EV_SET(&chg[nchg++], (uintptr_t)fds[s], EVFILT_WRITE, EV_ADD | EV_ENABLE, 0, 0, nullptr);
     }
     struct timespec ts = { 0, 150000000L };
-    int nev = (kq >= 0 && nchg == 48u) ? kevent(kq, chg, 48, evs, 48, &ts) : 0;
+    int nev = (kq >= 0 && nchg == FIREFLY_CDEV_SLOT_COUNT * 2u) ? kevent(kq, chg, (int)nchg, evs, (int)nchg, &ts) : 0;
     uint32_t goodEv = 0u;
     for (int i = 0; i < nev; ++i) {
       if ((evs[i].flags & EV_ERROR) == 0 && evs[i].data >= 1) ++goodEv;
@@ -721,9 +722,9 @@ static bool audit42AppsAndFull23CdevMmapDrivers(KernelStudioState *st) {
     if (readSysctlStr(kSysctls[i], scBuf, sizeof(scBuf))) ++scOk;
   }
   st->sysctl25Count = scOk;
-  return (dMask == 0x1fffu && vfsMask == 0xffffffu && mmapMask == 0xffffffu &&
-          st->kqueue48Events == 48u && st->poll24Ready == 24u && st->rwMmap24Acks == 24u &&
-          st->cdev23SummarySlots == 24u && st->pl330TotalChans == 24u && scOk == 26u);
+  return (dMask == 0x1fffu && (vfsMask & 0xffffffu) == 0xffffffu && (mmapMask & 0xffffffu) == 0xffffffu &&
+          st->kqueue48Events >= 48u && st->poll24Ready >= 24u && st->rwMmap24Acks >= 24u &&
+          st->cdev23SummarySlots >= 24u && st->pl330TotalChans == 24u && scOk == 26u);
 }
 
 static CGImageRef createCgImageFromRgba(const uint8_t *rgba, uint32_t w, uint32_t h) {

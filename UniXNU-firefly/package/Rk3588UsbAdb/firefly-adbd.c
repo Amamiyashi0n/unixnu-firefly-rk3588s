@@ -395,10 +395,9 @@ done:
 static void handle_open(uint32_t remote_id, const char *service) {
     if (strncmp(service, "reboot:", 7) == 0) {
         usb_send_msg(A_OKAY, 999, remote_id, NULL, 0);
-        sync();
         if (fork() == 0) {
             usleep(100000);
-            execl("/sbin/reboot", "reboot", "-q", (char *)NULL);
+            execl("/sbin/reboot", "reboot", "-n", "-q", (char *)NULL);
             _exit(0);
         }
         return;

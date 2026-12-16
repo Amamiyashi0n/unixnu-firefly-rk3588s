@@ -1,0 +1,5 @@
+# FireflyPmuStudio.app (Probe 262 — 44th Native `arm64e` `PAC00` Aqua Workstation, Milestone `120` Cumulative Frameworks)
+
+- **44/44 App Ecosystem Attestation + 28-Node (`26`-Domain) `SYS_PMU`, 78-Bank `CRU`, Non-Secure `OTPC` OPP/Leakage, `WDT0` & `64 KiB` Pstore Audit**: Verifies `/dev/rkpmucru`, all `25/25` `/dev/rk*` BSD generic file-control semantics (`FIONREAD`, `O_NONBLOCK`/`FIONBIO`, `O_ASYNC`/`FIOASYNC`, `F_SETOWN`/`TIOCGPGRP`, `FIODTYPE`), `50/50` live-byte-count `kqueue`/`kevent`, bidirectional RW zero-copy `16 KiB` `SYS_mmap` mailbox (`25/25`), and all `27/27` `debug.firefly_*` `sysctl` domains.
+- **4 New Zero-Overlap Pure In-Process Frameworks (`#117..#120` -> Milestone Cumulative `120`, `OVERLAP=0`, `zero_clutter=1`)**: `OpenDirectory.framework` (`#117`), `LocalAuthentication.framework` (`#118`), `AdSupport.framework` (`#119`), `AppTrackingTransparency.framework` (`#120`).
+- **`Mali-G610` `256x256` 64-Step 2D Silicon Power-Domain Electro-Thermal & OTP Leakage Reaction-Diffusion Compute + 4-Panel Aqua Studio (`1380x770`)**.

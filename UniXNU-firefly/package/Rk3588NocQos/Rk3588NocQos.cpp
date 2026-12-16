@@ -1,3 +1,4 @@
+#include <ptrauth.h>
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Rk3588NocQos.cpp: Lazy Zero-g_io_map RK3588S 30-Block Enabled NoC/NIC-400 QoS Shapers,
 //                   SCMI sram@10f000 Mailbox, 6/6-Ch 24 MHz 64-Bit RKTIMER,
@@ -88,6 +89,9 @@ size_t firefly_sensors_format(char *buf, size_t cap);
 size_t firefly_dvfs_format(char *buf, size_t cap);
 size_t firefly_nocqos_format(char *buf, size_t cap);
 size_t firefly_iommu_format(char *buf, size_t cap);
+size_t firefly_pmucru_format(char *buf, size_t cap);
+extern struct cdevsw cdevsw[];
+extern int nchrdev;
 }
 
 namespace {
@@ -128,12 +132,14 @@ const char FF_KCONST kName20[] = "rkfabric";
 const char FF_KCONST kName21[] = "rksensors";
 const char FF_KCONST kName22[] = "rknocqos";
 const char FF_KCONST kName23[] = "rkiommu";
+const char FF_KCONST kName24[] = "rkpmucru";
 
 const char * const FF_KCONST kSlotNames[FIREFLY_CDEV_SLOT_COUNT] = {
   kName0,  kName1,  kName2,  kName3,  kName4,  kName5,
   kName6,  kName7,  kName8,  kName9,  kName10, kName11,
   kName12, kName13, kName14, kName15, kName16, kName17,
-  kName18, kName19, kName20, kName21, kName22, kName23
+  kName18, kName19, kName20, kName21, kName22, kName23,
+  kName24
 };
 
 const uint16_t FF_KCONST kUsb3Gates[13] = {
@@ -151,7 +157,7 @@ constexpr uint64_t kQosArenaSize  = 0x00060000ULL;
 constexpr uint64_t kTimerPhys     = 0xfeae0000ULL;
 constexpr uint32_t kMmapArenaPhys = FIREFLY_CDEV_MMAP_PHYS_BASE;
 constexpr uint32_t kMmapArenaSize = 0x00080000u;
-constexpr uint32_t kSummarySlot   = 24u;
+constexpr uint32_t kSummarySlot   = 25u;
 
 constexpr uint32_t kPmuReq0       = 0x010cu;
 constexpr uint32_t kPmuAck0       = 0x0118u;
@@ -404,6 +410,7 @@ size_t formatBySlot(uint32_t slot, char *buf, size_t cap) {
     case FIREFLY_CDEV_SLOT_SENSORS:  return formatRksensorsCombined(buf, cap);
     case FIREFLY_CDEV_SLOT_NOCQOS:   return firefly_nocqos_format(buf, cap);
     case FIREFLY_CDEV_SLOT_IOMMU:    return firefly_iommu_format(buf, cap);
+    case FIREFLY_CDEV_SLOT_PMUCRU:   return firefly_pmucru_format(buf, cap);
     default: return 0u;
   }
 }
@@ -904,7 +911,145 @@ extern "C" void firefly_cdev_sync_slot(uint32_t slot) {
   syncSlotUnlocked(slot);
 }
 
+namespace {
+constexpr int64_t  kSlotProbeSentinelOff = -0x464d534cLL;
+constexpr unsigned long kFfFionread  = 0x4004667fUL;
+constexpr unsigned long kFfFionbio   = 0x8004667eUL;
+constexpr unsigned long kFfFioasync  = 0x8004667dUL;
+constexpr unsigned long kFfFiosetown = 0x8004667cUL;
+constexpr unsigned long kFfFiogetown = 0x4004667bUL;
+constexpr unsigned long kFfFiodtype  = 0x4004667aUL;
+constexpr unsigned long kFfTiocspgrp = 0x80047476UL;
+constexpr unsigned long kFfTiocgpgrp = 0x40047477UL;
+
+volatile int8_t   gDevSlotCache[256][2] = {}; // 0 = unknown, -1 = non-rk, 1..25 = slot + 1
+volatile uint32_t gSlotNonblock[FIREFLY_CDEV_SLOT_COUNT] = {};
+volatile uint32_t gSlotAsync[FIREFLY_CDEV_SLOT_COUNT]    = {};
+volatile int32_t  gSlotPgrp[FIREFLY_CDEV_SLOT_COUNT]     = {};
+volatile uint32_t gSlotFctlCnt[FIREFLY_CDEV_SLOT_COUNT]  = {};
+
+int resolveFireflySlotByDev(dev_t dev, bool allowProbe) {
+  const int maj = (static_cast<uint32_t>(dev) >> 24) & 0xff;
+  const uint32_t minRaw = static_cast<uint32_t>(dev) & 0xffffffu;
+  if (maj < 0 || maj >= nchrdev || maj >= 256 || minRaw > 1u) return -1;
+  const int8_t cached = gDevSlotCache[maj][minRaw];
+  if (cached < 0) return -1;
+  if (cached > 0) return static_cast<int>(cached - 1);
+  if (!allowProbe) return -1;
+  uintptr_t rawDm = 0;
+  memcpy(&rawDm, &cdevsw[maj].d_mmap, sizeof(rawDm));
+  uintptr_t fnDm = reinterpret_cast<uintptr_t>(ptrauth_strip(reinterpret_cast<void *>(rawDm), ptrauth_key_function_pointer));
+  extern const char firefly_enodev_fctl_sym[] __asm("_enodev");
+  const uintptr_t enoFn = reinterpret_cast<uintptr_t>(firefly_enodev_fctl_sym);
+  if (rawDm == 0 || fnDm == 0 || fnDm == enoFn) {
+    gDevSlotCache[maj][minRaw] = -1;
+    return -1;
+  }
+  mmap_fcn_t *dmFn = nullptr;
+  memcpy(&dmFn, &rawDm, sizeof(dmFn));
+  const int pr = dmFn(dev, kSlotProbeSentinelOff, 0);
+  if ((pr & 0x7fffff00) == 0x40000000) {
+    const uint32_t sl = static_cast<uint32_t>(pr & 0xff);
+    if (sl < FIREFLY_CDEV_SLOT_COUNT) {
+      gDevSlotCache[maj][minRaw] = static_cast<int8_t>(sl + 1u);
+      return static_cast<int>(sl);
+    }
+  }
+  gDevSlotCache[maj][minRaw] = -1;
+  return -1;
+}
+
+void reflectFctlToMmapLocked(uint32_t slot) {
+  if (!gMmapVirt || slot >= FIREFLY_CDEV_SLOT_COUNT) return;
+  auto *pg = reinterpret_cast<FireflyCdevMmapPage *>(gMmapVirt + slot * FIREFLY_CDEV_MMAP_PAGE_BYTES);
+  pg->fctl_nonblock    = gSlotNonblock[slot];
+  pg->fctl_async       = gSlotAsync[slot];
+  pg->fctl_owner_pgrp  = gSlotPgrp[slot];
+  pg->fctl_ioctl_calls = gSlotFctlCnt[slot];
+  dsb();
+}
+} // namespace
+
+extern "C" int firefly_cdev_kqueue_avail_bytes(dev_t dev) {
+  const int sl = resolveFireflySlotByDev(dev, false);
+  if (sl < 0 || !gMmapVirt) return 1;
+  const auto *pg = reinterpret_cast<const FireflyCdevMmapPage *>(gMmapVirt + static_cast<uint32_t>(sl) * FIREFLY_CDEV_MMAP_PAGE_BYTES);
+  const uint32_t tlen = pg->telemetry_len;
+  return (pg->magic == FIREFLY_CDEV_MMAP_MAGIC && tlen > 0u) ? static_cast<int>(tlen + 1u) : 1;
+}
+
+extern "C" int firefly_cdev_spec_ioctl_fallback(dev_t dev, unsigned long cmd, char *data, int, struct proc *) {
+  if (cmd != kFfFionread && cmd != kFfFionbio && cmd != kFfFioasync &&
+      cmd != kFfFiosetown && cmd != kFfFiogetown && cmd != kFfFiodtype &&
+      cmd != kFfTiocspgrp && cmd != kFfTiocgpgrp) {
+    return 25;
+  }
+  if (!data) return 22;
+  const int sl = resolveFireflySlotByDev(dev, true);
+  if (sl < 0) return 25;
+  const uint32_t slot = static_cast<uint32_t>(sl);
+  if (!gMmapLock) gMmapLock = IOLockAlloc();
+  __atomic_add_fetch(&gSlotFctlCnt[slot], 1u, __ATOMIC_RELAXED);
+  switch (cmd) {
+    case kFfFionread: {
+      syncSlotUnlocked(slot);
+      int avail = 1;
+      IOLockLock(gMmapLock);
+      if (ensureMmapArenaLocked()) {
+        reflectFctlToMmapLocked(slot);
+        auto *pg = reinterpret_cast<FireflyCdevMmapPage *>(gMmapVirt + slot * FIREFLY_CDEV_MMAP_PAGE_BYTES);
+        avail = static_cast<int>(pg->telemetry_len + 1u);
+      }
+      IOLockUnlock(gMmapLock);
+      *reinterpret_cast<int *>(data) = avail;
+      return 0;
+    }
+    case kFfFionbio: {
+      const int v = *reinterpret_cast<const int *>(data);
+      gSlotNonblock[slot] = (v != 0) ? 1u : 0u;
+      IOLockLock(gMmapLock);
+      if (ensureMmapArenaLocked()) reflectFctlToMmapLocked(slot);
+      IOLockUnlock(gMmapLock);
+      return 0;
+    }
+    case kFfFioasync: {
+      const int v = *reinterpret_cast<const int *>(data);
+      gSlotAsync[slot] = (v != 0) ? 1u : 0u;
+      IOLockLock(gMmapLock);
+      if (ensureMmapArenaLocked()) reflectFctlToMmapLocked(slot);
+      IOLockUnlock(gMmapLock);
+      return 0;
+    }
+    case kFfTiocspgrp:
+    case kFfFiosetown: {
+      const int pgrp = *reinterpret_cast<const int *>(data);
+      gSlotPgrp[slot] = (pgrp < 0) ? -pgrp : pgrp;
+      IOLockLock(gMmapLock);
+      if (ensureMmapArenaLocked()) reflectFctlToMmapLocked(slot);
+      IOLockUnlock(gMmapLock);
+      return 0;
+    }
+    case kFfTiocgpgrp: {
+      *reinterpret_cast<int *>(data) = gSlotPgrp[slot];
+      return 0;
+    }
+    case kFfFiogetown: {
+      *reinterpret_cast<int *>(data) = -gSlotPgrp[slot];
+      return 0;
+    }
+    case kFfFiodtype: {
+      *reinterpret_cast<int *>(data) = 0;
+      return 0;
+    }
+    default:
+      return 25;
+  }
+}
+
 extern "C" int firefly_cdev_mmap_slot(uint32_t slot, int64_t off, int prot) {
+  if (off == kSlotProbeSentinelOff) {
+    return (slot < FIREFLY_CDEV_SLOT_COUNT) ? static_cast<int>(0x40000000u | slot) : -1;
+  }
   if ((prot & ~3) != 0) return -1;
   if (slot >= FIREFLY_CDEV_SLOT_COUNT) return -1;
   uint32_t pageIdx = slot;

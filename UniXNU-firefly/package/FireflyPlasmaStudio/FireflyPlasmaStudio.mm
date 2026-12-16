@@ -1495,10 +1495,21 @@ static int runGuiWorker(bool interactiveLoop) {
         }
         CGImageRef selfWinImg = fnWinImg ? fnWinImg(CGRectNull, 8u, (uint32_t)window.windowNumber, 0u) : nullptr;
         NSRect wf = [window frame];
+        bool usedCgWin = false;
         if (selfWinImg && CGImageGetWidth(selfWinImg) >= 600u) {
           CGContextDrawImage(ctx, CGRectMake(wf.origin.x, wf.origin.y, wf.size.width, wf.size.height), selfWinImg);
-          capSrc = haveBase ? "screencapture+cgwin" : "cgwindow";
-        } else {
+          size_t cgNonBlack = 0;
+          for (uint32_t y = 220; y < 840; y += 16) {
+            for (uint32_t x = 340; x < 1580; x += 16) {
+              if ((px[y * 1920u + x] & 0x00ffffffu) != 0u) ++cgNonBlack;
+            }
+          }
+          if (cgNonBlack >= 2400u) {
+            capSrc = haveBase ? "screencapture+cgwin" : "cgwindow";
+            usedCgWin = true;
+          }
+        }
+        if (!usedCgWin) {
           CGContextSaveGState(ctx);
           CGContextTranslateCTM(ctx, wf.origin.x, wf.origin.y);
           renderPlasmaStudioToContext(ctx, winW, winH, vpCg, mhdCg, fwCg, &st);

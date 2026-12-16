@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Rk3588NocQos.h: RK3588S 30-Block Enabled NoC/NIC-400 QoS Shaper, SCMI sram@10f000 Mailbox,
 //                 6-Channel 64-Bit 24 MHz RKTIMER, 16-Bank Hardware-Verified GRF/IOC Syscon,
-//                 /dev/rksensors + /dev/rknocqos & Unified 24/24 /dev/rk* Bidirectional RW Zero-Copy 16 KiB d_mmap
+//                 /dev/rksensors + /dev/rknocqos & Unified 25/25 /dev/rk* Bidirectional RW Zero-Copy 16 KiB d_mmap
 #pragma once
 
 #include <stdint.h>
@@ -14,9 +14,9 @@ extern "C" {
 #define FIREFLY_CDEV_MMAP_MAGIC    0x464d4d50u /* 'FMMP' */
 #define FIREFLY_CDEV_SUMMARY_MAGIC 0x464d534du /* 'FMSM' */
 #define FIREFLY_CDEV_MBOX_MAGIC    0x464d4258u /* 'FMBX' */
-#define FIREFLY_CDEV_MMAP_VERSION  261u
+#define FIREFLY_CDEV_MMAP_VERSION  262u
 #define FIREFLY_CDEV_MMAP_PAGE_BYTES 16384u
-#define FIREFLY_CDEV_SLOT_COUNT    24u
+#define FIREFLY_CDEV_SLOT_COUNT    25u
 #define FIREFLY_CDEV_MMAP_PHYS_BASE 0x31400000u
 
 enum FireflyCdevMmapSlot {
@@ -44,6 +44,7 @@ enum FireflyCdevMmapSlot {
   FIREFLY_CDEV_SLOT_SENSORS  = 21u,
   FIREFLY_CDEV_SLOT_NOCQOS   = 22u,
   FIREFLY_CDEV_SLOT_IOMMU    = 23u,
+  FIREFLY_CDEV_SLOT_PMUCRU   = 24u,
 };
 
 // 256-byte bidirectional user<->kernel zero-copy mailbox at offset 2048 of every /dev/rk* 16 KiB mmap page
@@ -73,7 +74,11 @@ typedef struct FireflyCdevMmapPage {
   char     dev_name[32];    /* device basename without /dev/ */
   char     telemetry[1976]; /* NUL-terminated live hardware telemetry */
   FireflyCdevUserMailbox mbox; /* offset 2048..2303: 256-byte user<->kernel RW zero-copy mailbox */
-  uint8_t  reserved[16384 - 2304];
+  uint32_t fctl_nonblock;      /* FIONBIO / O_NONBLOCK active flag */
+  uint32_t fctl_async;         /* FIOASYNC / O_ASYNC active flag */
+  int32_t  fctl_owner_pgrp;    /* TIOCSPGRP / F_SETOWN owner pgrp */
+  uint32_t fctl_ioctl_calls;   /* cumulative BSD generic file-control ioctl count */
+  uint8_t  reserved[16384 - 2320];
 } FireflyCdevMmapPage;
 
 typedef struct FireflyCdevSlotDigest {
