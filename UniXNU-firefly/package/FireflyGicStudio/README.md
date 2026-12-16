@@ -1,0 +1,4 @@
+# FireflyGicStudio.app — 45th Native arm64e (PAC00) macOS Sequoia Aqua Workstation (Probe 263, 124 Frameworks)
+
+- Audits all 45/45 native `arm64e` (`PAC00`) `/Applications/Firefly*.app` bundles, `/dev/rkgicphy` (ARM GIC-600 `GICD` + `5/5` online `GICR` + 5-bank `160`-pin `GPIO0..4` / 8-subbank `IOC` + `5/5` `MCLKOUT` + `3/3` `USB2PHY` + `2/2` `CombPHY`), and 100% (`26/26`) `/dev/rk*` POSIX scatter-gather `iovec` (`readv`/`preadv`/`writev`/`pwritev`) + `fcntl(F_GETPATH)` + BSD `fctl` + `52/52` `kqueue` + `v263` RW zero-copy `16 KiB` `d_mmap` + `28/28` `sysctl`.
+- Exercises `#121 ParavirtualizedGraphics`, `#122 MetalFX`, `#123 Virtualization`, and `#124 Accounts` (`zero_clutter=1`, `OVERLAP=0`, cumulative `124` frameworks) + Mali-G610 `256x256` 64-step 2D GIC-600 Interrupt Wavefront & Multi-PHY Signal-Integrity PDE solver.

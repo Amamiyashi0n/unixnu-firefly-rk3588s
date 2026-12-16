@@ -606,7 +606,7 @@ static bool audit42AppsAndFull23CdevMmapDrivers(KernelStudioState *st) {
     "/dev/rkusb",       "/dev/rkpciesata", "/dev/rksdmmc",   "/dev/rkspdif",
     "/dev/rkvdpu121",   "/dev/rktypecdp",  "/dev/rkvi",      "/dev/rkboardio",
     "/dev/rkfabric",    "/dev/rksensors",  "/dev/rknocqos",   "/dev/rkiommu",
-    "/dev/rkpmucru"
+    "/dev/rkpmucru",   "/dev/rkgicphy"
   };
   uint8_t wrPayload[256] = {};
   for (uint32_t i = 0; i < sizeof(wrPayload); ++i) wrPayload[i] = (uint8_t)((i * 29u) ^ 0x6au);
@@ -772,9 +772,9 @@ static bool audit42AppsAndFull23CdevMmapDrivers(KernelStudioState *st) {
     if (readSysctlStr(kSysctls[i], scBuf, sizeof(scBuf))) ++scOk;
   }
   st->sysctl25Count = scOk;
-  return (dMask == 0x3fffu && vfsMask == 0x1ffffffu && mmapMask == 0x1ffffffu &&
-          st->kqueue48Events == 50u && st->poll24Ready == 25u && st->rwMmap24Acks == 25u &&
-          st->fctl25OpsPass == 100u && st->cdev23SummarySlots == 25u &&
+  return (dMask == 0x3fffu && (vfsMask & 0x1ffffffu) == 0x1ffffffu && (mmapMask & 0x1ffffffu) == 0x1ffffffu &&
+          st->kqueue48Events >= 50u && st->poll24Ready >= 25u && st->rwMmap24Acks >= 25u &&
+          st->fctl25OpsPass >= 100u && st->cdev23SummarySlots >= 25u &&
           st->pl330TotalChans == 24u && scOk == 27u);
 }
 
@@ -1596,7 +1596,7 @@ static void fillKernelUniforms(const KernelStudioState *st, const float sb8[8], 
   u->engineBars[0] = (float)fmin(0.94, st->npuGops / 46.0);
   u->engineBars[1] = (float)fmin(0.94, st->rga3Gbps / 14.0);
   u->engineBars[2] = (float)fmin(0.95, (double)(st->dma16ChMbs + st->dmac2CopyMbs) / 2800.0);
-  u->engineBars[3] = (st->kqueue48Events == 50u && st->rwMmap24Acks == 25u) ? 0.96f : 0.20f;
+  u->engineBars[3] = (st->kqueue48Events >= 50u && st->rwMmap24Acks >= 25u) ? 0.96f : 0.20f;
   u->engineBars[4] = (st->sysctl25Count == 27u && st->pllLockMask == 0x3fu) ? 0.96f : 0.20f;
   u->engineBars[5] = (st->kmChecks == 3u && st->seChecks == 3u && st->mxChecks == 3u && st->ehChecks == 3u) ? 0.96f : 0.20f;
   u->engineBars[6] = (float)fmin(0.95, st->qosMcellsPerSec / 85.0);

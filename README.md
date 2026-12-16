@@ -60,11 +60,13 @@ Bare-metal **macOS Sequoia 15.8.3 (24H241)** porting workspace for the **Firefly
 
 See [`.agent/README.md`](.agent/README.md) and [`.agent/progress-and-todos.md`](.agent/progress-and-todos.md) for full architecture, build/flash workflows, and verified probe telemetry.
 
+- **ARM GIC-600 (`GICD` + `5/5` `GICR`), 5-Bank `160`-Pin `GPIO0..4` & `8/8` `IOC`, Multi-PHY (`3x USB2PHY` + `2x Naneng CombPHY`), 100% (`26/26`) `/dev/rk*` POSIX Scatter-Gather `iovec` & 45th Native `arm64e` (`PAC00`) Workstation (`Rk3588GicPinPhy`, `FireflyGicStudio.app`, Probe 263):** Zero-`g_io_map`-growth kernel driver (`0` B prelinked kernel growth `129,892,352 B`, `-mgeneral-regs-only`, zero `__cstring`, `/dev/rkgicphy` `0666` slot `25`, 28th `sysctl debug.firefly_gicphy`) auditing ARM GIC-600 (`iidr=0x0201743b`, `intids=512`, `5/5` online `GICR` `0x1f` combining `armcpu_boot_mpidr` + 4 secondaries with `75` active NS SGI/PPIs), `160` pins across `GPIO0..4` (`ver_id=0x0101157c`) & `8/8` `IOC` sub-banks, `5/5` `MCLKOUT`, `3/3` `USB2PHY` (`0x7`), and `2/2` Naneng `CombPHY` (`0x3`), paired with `100%` (`26/26`) `/dev/rk*` 4-segment `readv`/`preadv`/`writev`/`pwritev` + `fcntl(F_GETPATH)` + `fstat` (`156/156`), BSD file-control (`156/156`), `52/52` `kqueue`, `v263` 26-slot RW `16 KiB` `d_mmap`, `firefly-gicphy-iov-e2e` (`FIREFLY_ALL_26_RK_CDEVS_GICPHY_IOV_E2E_PASS`), `FireflyGicStudio.app` (`#121 ParavirtualizedGraphics`, `#122 MetalFX`, `#123 Virtualization`, `#124 Accounts` -> cumulative **124** pure in-process frameworks `OVERLAP=0`, `65.60–72.72 MCells/s` Mali-G610 PDE, `209.2–216.6 FPS`), and **70/70** cold-boot E2E (`ALL_70_OF_70_DONE FAILS=0`).
+
 <!-- PROBE_219_TOOLKIT_SECTION -->
 ## 模块化零残留工程工具链与仓库治理规范 (`./firefly.sh` / `Makefile`)
 
 本仓库严格执行两项常驻工程铁律（已同步记录于全部 `.agent/` 文档并由 `./firefly.sh doctor` 强制校验）：
-1. **尽量不要我进行手动重启操作**：全程通过软件可控通道（`adb` / Rockusb Loader / Maskrom / UEFI 热复位）完成在线刷写、自愈与实机回归，连续 **147 次** 免物理按键刷写与纯净冷启动（`0` 次手动重启）。
+1. **尽量不要我进行手动重启操作**：全程通过软件可控通道（`adb` / Rockusb Loader / Maskrom / UEFI 热复位）完成在线刷写、自愈与实机回归，连续 **154 次** 免物理按键刷写与纯净冷启动（`0` 次手动重启）。
 2. **注意进行仓库文件的管理，不要东西乱放**：严守根目录白名单（`ALLOWED_ROOT_ITEMS`）与宿主机 `/tmp` 零残留规范；所有自动化脚本集中于 `scripts/`，临时目录 `.agent-tmp/run-XXXXXX` 退出即销毁，历史大体积构建产物通过 `SHA256SUMS` 留档并由 `./firefly.sh prune` 按配额滚动管理。
 
 ### 常用命令速览
@@ -75,6 +77,6 @@ See [`.agent/README.md`](.agent/README.md) and [`.agent/progress-and-todos.md`](
 - `./firefly.sh flash [--flash-only|--wait-boot] [IMG]`：零手动物理重启全自动在线刷写与两阶段无超时冷启动就绪确认
 - `./firefly.sh heal-adb`：通过串口控制台自动探测并软恢复 USB ADB 守护进程（零物理重启）
 - `./firefly.sh net --start|--stop|--status|--bench`：管理宿主机零 `sudo` 用户态 SLIRP/NAT 网关并在板端 `UID 501` 下实测 XNU `utun0` IPv4/DNS/TLS 1.3 HTTPS（`59.50 Mbps` TCP，`curl` & `NSURLSession` HTTP/2 200）
-- `./firefly.sh verify --quick|--full`：在板端实机执行快速冒烟或 68/68 全 SoC 硬件、136/136 DTS 驱动、28/28 PMU 电源域 + 78 组 CRU 时钟复位 + 非敏感 OTPC/WDT0/Pstore、19/19 IOMMU（28 端口）+ 6 路 PLL CRU + HDPTX 与 25/25 `/dev/rk*` BSD 通用文件控制 + 原生 `kqueue` + 双向 RW 零拷贝 16 KiB `d_mmap` 端到端回归测试
+- `./firefly.sh verify --quick|--full`：在板端实机执行快速冒烟或 70/70 全 SoC 硬件、136/136 DTS 驱动、28/28 PMU 电源域 + 78 组 CRU 时钟复位 + 非敏感 OTPC/WDT0/Pstore、19/19 IOMMU（28 端口）+ 6 路 PLL CRU + HDPTX 与 25/25 `/dev/rk*` BSD 通用文件控制 + 原生 `kqueue` + 双向 RW 零拷贝 16 KiB `d_mmap` 端到端回归测试
 - `./firefly.sh prune [--keep 5]`：归档 SHA-256 账本并清理历史冗余镜像、日志与临时目录
 - `./firefly.sh sync-git --check`：执行隐私零泄漏审计、16 项预检与洁净推送仓库差异校验
