@@ -42,6 +42,7 @@ extern "C" void firefly_gicphy_start(void);
 extern "C" void firefly_emmcphy_start(void);
 extern "C" void firefly_sramcpu_start(void);
 extern "C" void firefly_vodphy_start(void);
+extern "C" void firefly_vopusb_start(void);
 extern "C" void firefly_sensors_start(void);
 extern "C" void rk3588_dvfs_start(void);
 extern "C" void firefly_trng_start(void);
@@ -640,5 +641,6 @@ void native_legacy_display_late_probe(void) {
     firefly_emmcphy_start();
     firefly_sramcpu_start();
     firefly_vodphy_start();
+    firefly_vopusb_start();
 }
 }

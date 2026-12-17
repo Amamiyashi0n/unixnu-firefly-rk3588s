@@ -537,7 +537,7 @@ index 240bbf6..7258998 100644
  	}
  #endif
  
-@@ -7132,6 +7179,772 @@ create_unix_stack(vm_map_t map, load_result_t* load_result,
+@@ -7132,6 +7179,774 @@ create_unix_stack(vm_map_t map, load_result_t* load_result,
   *		word width of the kernel. Once the self-exec completes, the
   *		initproc might be different.
   */
@@ -1182,6 +1182,7 @@ index 240bbf6..7258998 100644
 +extern void firefly_emmcphy_register_dev(void);
 +extern void firefly_sramcpu_register_dev(void);
 +extern void firefly_vodphy_register_dev(void);
++extern void firefly_vopusb_register_dev(void);
 +			extern void firefly_wireless_register_dev(void);
 +			firefly_usb_adb_register_dev();
 +			firefly_hid_register_dev();
@@ -1212,6 +1213,7 @@ index 240bbf6..7258998 100644
 +		firefly_emmcphy_register_dev();
 +		firefly_sramcpu_register_dev();
 +		firefly_vodphy_register_dev();
++		firefly_vopusb_register_dev();
 +			firefly_wireless_register_dev();
 +			{
 +				extern const char firefly_enodev_kq_sym[] __asm("_enodev");
@@ -1391,7 +1393,7 @@ index 240bbf6..7258998 100644
  
  #if DEBUG || DEVELOPMENT
  	/* Check for boot-arg suffix first */
-@@ -8254,3 +9097,472 @@ sysctl_setup_ensure_pidversion_changes_on_exec(__unused int64_t in, int64_t *out
+@@ -8254,3 +9097,486 @@ sysctl_setup_ensure_pidversion_changes_on_exec(__unused int64_t in, int64_t *out
  
  SYSCTL_TEST_REGISTER(setup_ensure_pidversion_changes_on_exec, sysctl_setup_ensure_pidversion_changes_on_exec);
  #endif /* DEBUG || DEVELOPMENT */
@@ -1864,6 +1866,20 @@ index 240bbf6..7258998 100644
 +}
 +SYSCTL_PROC(_debug, OID_AUTO, firefly_vodphy, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
 +    0, 0, sysctl_firefly_vodphy, kFfSysFmtA, kFfVoDphyDescr);
++
++static const char __attribute__((section("__DATA_CONST,__const"))) kFfVopUsbDescr[] =
++    "Firefly RK3588S VOP2 1080p60/vop_mmu, DW-HDMI 2.1 QP/HDPTX (30/30 GRF), Dual MIPI-DCPHY & 6/6 USB telemetry";
++extern size_t firefly_vopusb_format(char *buf, size_t cap);
++static int
++sysctl_firefly_vopusb SYSCTL_HANDLER_ARGS
++{
++    #pragma unused(oidp, arg1, arg2)
++    char ubuf[768] = {};
++    size_t len = firefly_vopusb_format(ubuf, sizeof(ubuf));
++    return SYSCTL_OUT(req, ubuf, len + 1);
++}
++SYSCTL_PROC(_debug, OID_AUTO, firefly_vopusb, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
++    0, 0, sysctl_firefly_vopusb, kFfSysFmtA, kFfVopUsbDescr);
 diff --git a/bsd/kern/kern_exit.c b/bsd/kern/kern_exit.c
 index d5d5b16..d4b8ecb 100644
 --- a/bsd/kern/kern_exit.c
