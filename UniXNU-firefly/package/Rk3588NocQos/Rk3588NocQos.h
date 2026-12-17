@@ -14,9 +14,9 @@ extern "C" {
 #define FIREFLY_CDEV_MMAP_MAGIC    0x464d4d50u /* 'FMMP' */
 #define FIREFLY_CDEV_SUMMARY_MAGIC 0x464d534du /* 'FMSM' */
 #define FIREFLY_CDEV_MBOX_MAGIC    0x464d4258u /* 'FMBX' */
-#define FIREFLY_CDEV_MMAP_VERSION  264u
+#define FIREFLY_CDEV_MMAP_VERSION  265u
 #define FIREFLY_CDEV_MMAP_PAGE_BYTES 16384u
-#define FIREFLY_CDEV_SLOT_COUNT    27u
+#define FIREFLY_CDEV_SLOT_COUNT    28u
 #define FIREFLY_CDEV_MMAP_PHYS_BASE 0x31400000u
 
 enum FireflyCdevMmapSlot {
@@ -47,6 +47,7 @@ enum FireflyCdevMmapSlot {
   FIREFLY_CDEV_SLOT_PMUCRU   = 24u,
   FIREFLY_CDEV_SLOT_GICPHY   = 25u,
   FIREFLY_CDEV_SLOT_EMMCPHY  = 26u,
+  FIREFLY_CDEV_SLOT_SRAMCPU  = 27u,
 };
 
 // 256-byte bidirectional user<->kernel zero-copy mailbox at offset 2048 of every /dev/rk* 16 KiB mmap page

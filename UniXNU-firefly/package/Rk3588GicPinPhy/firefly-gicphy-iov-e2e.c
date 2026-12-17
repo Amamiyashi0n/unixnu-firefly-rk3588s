@@ -56,17 +56,17 @@ static const char *kCdevs[FIREFLY_CDEV_SLOT_COUNT] = {
   "/dev/rkusb",      "/dev/rkpciesata","/dev/rksdmmc",  "/dev/rkspdif",
   "/dev/rkvdpu121",  "/dev/rktypecdp", "/dev/rkvi",     "/dev/rkboardio",
   "/dev/rkfabric",   "/dev/rksensors", "/dev/rknocqos", "/dev/rkiommu",
-  "/dev/rkpmucru",   "/dev/rkgicphy",   "/dev/rkemmcphy"
+  "/dev/rkpmucru",   "/dev/rkgicphy",   "/dev/rkemmcphy", "/dev/rksramcpu"
 };
 
-static const char *kSysctls[29] = {
+static const char *kSysctls[30] = {
   "debug.firefly_npu",      "debug.firefly_rga",     "debug.firefly_vpu",      "debug.firefly_jpegd",
   "debug.firefly_dma",      "debug.firefly_rga2",    "debug.firefly_iep",      "debug.firefly_venc",
   "debug.firefly_vdec",     "debug.firefly_av1d",    "debug.firefly_wireless", "debug.firefly_iommu",
   "debug.firefly_sensors",  "debug.firefly_dvfs",    "debug.firefly_trng",     "debug.firefly_usb",
   "debug.firefly_gmac",     "debug.firefly_pciesata","debug.firefly_sdmmc",    "debug.firefly_spdif",
   "debug.firefly_vdpu121",  "debug.firefly_typecdp", "debug.firefly_vi",       "debug.firefly_boardio",
-  "debug.firefly_fabric",   "debug.firefly_nocqos",  "debug.firefly_pmucru",   "debug.firefly_gicphy",   "debug.firefly_emmcphy"
+  "debug.firefly_fabric",   "debug.firefly_nocqos",  "debug.firefly_pmucru",   "debug.firefly_gicphy",   "debug.firefly_emmcphy", "debug.firefly_sramcpu"
 };
 
 int main(void) {
@@ -321,7 +321,7 @@ int main(void) {
   // Stage 4: 26-Slot Summary Page (0x4000) + All 28 debug.firefly_* Sysctl Domains
   {
     int sysOk = 0;
-    for (unsigned i = 0; i < 29u; ++i) {
+    for (unsigned i = 0; i < 30u; ++i) {
       if (check_sysctl_ok(kSysctls[i])) ++sysOk;
     }
     int sumOk = 0;
@@ -340,7 +340,7 @@ int main(void) {
       }
       close(fd);
     }
-    int ok = (sysOk == 29 && sumOk == 1);
+    int ok = (sysOk == 30 && sumOk == 1);
     printf("[e2e 4/4] SUMMARY_SYSCTL  ok=%d summary_slots=%u/26 sysctl_ok=%d/28\n",
            ok, actSlots, sysOk);
     if (!ok) ++fails;

@@ -40,6 +40,7 @@ extern "C" void firefly_iommu_start(void);
 extern "C" void firefly_pmucru_start(void);
 extern "C" void firefly_gicphy_start(void);
 extern "C" void firefly_emmcphy_start(void);
+extern "C" void firefly_sramcpu_start(void);
 extern "C" void firefly_sensors_start(void);
 extern "C" void rk3588_dvfs_start(void);
 extern "C" void firefly_trng_start(void);
@@ -449,7 +450,7 @@ void native_legacy_display_probe(void) {
 
     PE_Video video = {};
     int vret = PE_current_console(&video);
-    IOLog("FireflyDisplay: PE_current_console ret=%d base=0x%lx %lux%lu depth=%lu row=%lu disp=%lu rot=%lu\n",
+    IOLog(([]() -> const char * { static const char __attribute__((section("__DATA_CONST,__const"))) s[] = "FireflyDisplay: PE_current_console ret=%d base=0x%lx %lux%lu depth=%lu row=%lu disp=%lu rot=%lu\n"; return s; }()),
           vret, video.v_baseAddr, video.v_width, video.v_height, video.v_depth, video.v_rowBytes, video.v_display, (unsigned long)video.v_rotate);
     if (vret || !video.v_baseAddr || !video.v_width || !video.v_height || video.v_depth != 32) return;
 
@@ -636,5 +637,6 @@ void native_legacy_display_late_probe(void) {
     firefly_pmucru_start();
     firefly_gicphy_start();
     firefly_emmcphy_start();
+    firefly_sramcpu_start();
 }
 }

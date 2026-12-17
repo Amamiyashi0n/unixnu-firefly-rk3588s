@@ -70,9 +70,9 @@ if loc is not None:
         if cur is not None and cur[1] != dev0 and cur[2] == "1":
             break
         time.sleep(0.2)
-time.sleep(1.5)
+time.sleep(2.5)
 subprocess.run(["adb", "start-server"], check=True, timeout=5)
-for _ in range(8):
+for _ in range(3):
     if check_adb():
         print(f"[heal-adb] {adb_ser} restored non-destructively via single-step SETCONFIGURATION(0) (0 reboots).")
         raise SystemExit(0)

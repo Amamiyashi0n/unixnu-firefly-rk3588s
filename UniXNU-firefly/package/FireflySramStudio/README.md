@@ -1,0 +1,5 @@
+# FireflySramStudio.app — 47th Native arm64e (PAC00) macOS Sequoia Aqua Workstation (Probe 265, 132 Frameworks)
+
+- Audits all 47/47 native `arm64e` (`PAC00`) `/Applications/Firefly*.app` bundles, `/dev/rksramcpu` (956 KiB On-Die System Multimedia SRAM `0xff001000..0xff0effff` dual-partition + non-destructive 4 KiB march benchmark, ARMv8.2-A DSU-110 3,072 KiB L3 / Cache / ISA + 4 Cluster GRFs, all 6/6 `MIPI-CSI2` Packet Host Receivers `0xfdd10000..0xfdd60000`, and 6/6 `24 MHz` `RKTIMER` vs `CNTPCT_EL0`), and 100% (`28/28`) `/dev/rk*` POSIX `dup`/`dup2`/`fpathconf` + Darwin Mach VM (`vm_region_64`/`madvise`/`msync`/`mincore`/`FMBX` `224/224`), `*at()`/`flock` (`224/224`), Darwin GCD (`56/56`), `iovec` (`168/168`), `kqueue` (`56/56`), `v265` RW `16 KiB` `d_mmap`, and `30/30` `sysctl`.
+- Validates 4 zero-overlap pure in-process macOS Sequoia frameworks (`#129 FSKit`, `#130 CoreAudioKit`, `#131 DeviceCheck`, `#132 FinderSync` -> cumulative **132** frameworks `OVERLAP=0`, `zero_clutter=1`).
+- Runs Mali-G610 `256x256` 64-step 2D On-Die 956 KiB System SRAM Thermal-IR & DSU-110 L3 Coherency Wavefront PDE solver + 4-panel `CAMetalLayer` Aqua workstation @ >200 FPS.

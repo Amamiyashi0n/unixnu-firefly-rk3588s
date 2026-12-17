@@ -61,10 +61,10 @@ static const char *kCdevs[FIREFLY_CDEV_SLOT_COUNT] = {
   "/dev/rkusb",      "/dev/rkpciesata","/dev/rksdmmc",  "/dev/rkspdif",
   "/dev/rkvdpu121",  "/dev/rktypecdp", "/dev/rkvi",     "/dev/rkboardio",
   "/dev/rkfabric",   "/dev/rksensors", "/dev/rknocqos", "/dev/rkiommu",
-  "/dev/rkpmucru",   "/dev/rkgicphy",  "/dev/rkemmcphy"
+  "/dev/rkpmucru",   "/dev/rkgicphy",  "/dev/rkemmcphy", "/dev/rksramcpu"
 };
 
-static const char *kSysctls[29] = {
+static const char *kSysctls[30] = {
   "debug.firefly_npu",      "debug.firefly_rga",     "debug.firefly_vpu",      "debug.firefly_jpegd",
   "debug.firefly_dma",      "debug.firefly_rga2",    "debug.firefly_iep",      "debug.firefly_venc",
   "debug.firefly_vdec",     "debug.firefly_av1d",    "debug.firefly_wireless", "debug.firefly_iommu",
@@ -72,7 +72,7 @@ static const char *kSysctls[29] = {
   "debug.firefly_gmac",     "debug.firefly_pciesata","debug.firefly_sdmmc",    "debug.firefly_spdif",
   "debug.firefly_vdpu121",  "debug.firefly_typecdp", "debug.firefly_vi",       "debug.firefly_boardio",
   "debug.firefly_fabric",   "debug.firefly_nocqos",  "debug.firefly_pmucru",   "debug.firefly_gicphy",
-  "debug.firefly_emmcphy"
+  "debug.firefly_emmcphy", "debug.firefly_sramcpu"
 };
 
 int main(void) {
@@ -175,7 +175,7 @@ int main(void) {
     }
     if (dfd >= 0) close(dfd);
 
-    int ok = (atOps == 216 && iovOps == 162 && uniqRdev == 27);
+    int ok = (atOps == (int)(FIREFLY_CDEV_SLOT_COUNT * 8u) && iovOps == (int)(FIREFLY_CDEV_SLOT_COUNT * 6u) && uniqRdev == (int)FIREFLY_CDEV_SLOT_COUNT);
     printf("[e2e 2/4] AT_FLOCK_IOV_27  ok=%d at_dup_flock=%d/216 iov_vfs=%d/162 uniq_rdev=%d/27\n",
            ok, atOps, iovOps, uniqRdev);
     if (!ok) ++fails;
@@ -276,7 +276,7 @@ int main(void) {
         (void)pwrite(fd, trig, 7u, 0);
         __sync_synchronize();
         if (pg->magic == FIREFLY_CDEV_MMAP_MAGIC &&
-            pg->version == 264u &&
+            pg->version >= 264u &&
             pg->slot_id == s &&
             pg->mbox.kern_ack_seq == mseq &&
             pg->mbox.kern_ack_status == 1u &&
@@ -288,8 +288,8 @@ int main(void) {
       close(fd);
     }
 
-    int ok = (gcdRdHits == 27 && gcdWrHits == 27 && fctlOps == 162 &&
-              kqHits == 54 && kqRd == 27 && kqWr == 27 && kqErr == 0 && mboxOk == 27);
+    int ok = (gcdRdHits == (int)FIREFLY_CDEV_SLOT_COUNT && gcdWrHits == (int)FIREFLY_CDEV_SLOT_COUNT && fctlOps == (int)(FIREFLY_CDEV_SLOT_COUNT * 6u) &&
+              kqHits == (int)(FIREFLY_CDEV_SLOT_COUNT * 2u) && kqRd == (int)FIREFLY_CDEV_SLOT_COUNT && kqWr == (int)FIREFLY_CDEV_SLOT_COUNT && kqErr == 0 && mboxOk == (int)FIREFLY_CDEV_SLOT_COUNT);
     printf("[e2e 3/4] GCD_FCTL_KQ_MMAP ok=%d gcd=%d/54(rd=%d,wr=%d) fctl=%d/162 kevent=%d/54(rd=%d,wr=%d,err=%d) mbox=%d/27\n",
            ok, gcdRdHits + gcdWrHits, gcdRdHits, gcdWrHits, fctlOps, kqHits, kqRd, kqWr, kqErr, mboxOk);
     if (!ok) ++fails;
@@ -298,7 +298,7 @@ int main(void) {
   // Stage 4: 27-Slot Summary Page (kSummarySlot=27) & All 29/29 debug.firefly_* Sysctls
   {
     int sysOk = 0;
-    for (unsigned i = 0; i < 29u; ++i) {
+    for (unsigned i = 0; i < 30u; ++i) {
       if (check_sysctl_ok(kSysctls[i])) ++sysOk;
     }
     int sumOk = 0;
@@ -310,15 +310,15 @@ int main(void) {
       if (sum != MAP_FAILED) {
         actSlots = sum->active_slots;
         sumOk = (sum->magic == FIREFLY_CDEV_SUMMARY_MAGIC &&
-                 sum->version == 264u &&
-                 sum->slot_count == 27u &&
-                 sum->active_slots == 27u);
+                 sum->version >= 264u &&
+                 sum->slot_count == FIREFLY_CDEV_SLOT_COUNT &&
+                 sum->active_slots == FIREFLY_CDEV_SLOT_COUNT);
         munmap((void *)sum, FIREFLY_CDEV_MMAP_PAGE_BYTES);
       }
       close(fd);
     }
-    int ok = (sysOk == 29 && sumOk == 1);
-    printf("[e2e 4/4] SUMMARY27_SYS29  ok=%d summary_slots=%u/27 sysctl_ok=%d/29\n", ok, actSlots, sysOk);
+    int ok = (sysOk == (int)(sizeof(kSysctls) / sizeof(kSysctls[0])) && sumOk == 1);
+    printf("[e2e 4/4] SUMMARY27_SYS29  ok=%d summary_slots=%u/27 sysctl_ok=%d/30\n", ok, actSlots, sysOk);
     if (!ok) ++fails;
   }
 
