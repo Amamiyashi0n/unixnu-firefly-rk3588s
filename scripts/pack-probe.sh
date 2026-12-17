@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: BSD-2-Clause-Patent
-# Deterministic 144 MiB SEQUOIAPRB FAT32 image packager with frozen-kernel bit-identity enforcement.
+# Deterministic 148 MiB SEQUOIAPRB FAT32 image packager with frozen-kernel bit-identity enforcement.
 set -euo pipefail
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib/common.sh"
 
@@ -64,7 +64,7 @@ pay.mkdir(parents=True)
 shutil.copyfile(addon_path, pay / "kernel.macho.gpuaddon")
 
 out_img = scratch / "payload.img"
-subprocess.run(["mformat", "-C", "-F", "-d", "1", "-T", str(144 * 2048), "-v", "SEQUOIAPRB", "-i", str(out_img), "::"], check=True)
+subprocess.run(["mformat", "-C", "-F", "-d", "1", "-T", str(148 * 2048), "-v", "SEQUOIAPRB", "-i", str(out_img), "::"], check=True)
 subprocess.run(["mcopy", "-i", str(out_img), "-s", str(scratch / "EFI"), "::/"], check=True)
 
 assert subprocess.check_output(["mtype", "-i", str(out_img), "::/EFI/UniXNU/Payloads/kernel.macho"]) == kern_b
@@ -77,9 +77,9 @@ shutil.copyfile(out_img, base_img)
 if probe_id:
     numbered = root / f"build/sequoia-xnu/sequoia-probe-{probe_id}.img"
     shutil.copyfile(out_img, numbered)
-    print(f"[pack-probe] Wrote {numbered.name} (144 MiB, sha256={img_sha})")
+    print(f"[pack-probe] Wrote {numbered.name} (148 MiB, sha256={img_sha})")
 else:
-    print(f"[pack-probe] Updated sequoia-probe.img (144 MiB, sha256={img_sha})")
+    print(f"[pack-probe] Updated sequoia-probe.img (148 MiB, sha256={img_sha})")
 PY
 
 if [ -n "$PROBE_ID" ]; then

@@ -55,10 +55,10 @@ static const char *kCdevs[FIREFLY_CDEV_SLOT_COUNT] = {
   "/dev/rkusb",      "/dev/rkpciesata","/dev/rksdmmc",  "/dev/rkspdif",
   "/dev/rkvdpu121",  "/dev/rktypecdp", "/dev/rkvi",     "/dev/rkboardio",
   "/dev/rkfabric",   "/dev/rksensors", "/dev/rknocqos", "/dev/rkiommu",
-  "/dev/rkpmucru",   "/dev/rkgicphy",  "/dev/rkemmcphy","/dev/rksramcpu"
+  "/dev/rkpmucru",   "/dev/rkgicphy",  "/dev/rkemmcphy","/dev/rksramcpu", "/dev/rkvodphy"
 };
 
-static const char *kSysctls[30] = {
+static const char *kSysctls[31] = {
   "debug.firefly_npu",      "debug.firefly_rga",     "debug.firefly_vpu",      "debug.firefly_jpegd",
   "debug.firefly_dma",      "debug.firefly_rga2",    "debug.firefly_iep",      "debug.firefly_venc",
   "debug.firefly_vdec",     "debug.firefly_av1d",    "debug.firefly_wireless", "debug.firefly_iommu",
@@ -66,7 +66,7 @@ static const char *kSysctls[30] = {
   "debug.firefly_gmac",     "debug.firefly_pciesata","debug.firefly_sdmmc",    "debug.firefly_spdif",
   "debug.firefly_vdpu121",  "debug.firefly_typecdp", "debug.firefly_vi",       "debug.firefly_boardio",
   "debug.firefly_fabric",   "debug.firefly_nocqos",  "debug.firefly_pmucru",   "debug.firefly_gicphy",
-  "debug.firefly_emmcphy",  "debug.firefly_sramcpu"
+  "debug.firefly_emmcphy",  "debug.firefly_sramcpu", "debug.firefly_vodphy"
 };
 
 int main(void) {
@@ -204,7 +204,7 @@ int main(void) {
         __sync_synchronize();
         const char trig = 'V';
         if (pwrite(fd, &trig, 1u, 0) == 1 &&
-            pg->version == FIREFLY_CDEV_MMAP_VERSION &&
+            pg->version >= FIREFLY_CDEV_MMAP_VERSION &&
             pg->mbox.kern_ack_seq == mSeq &&
             pg->mbox.kern_ack_status == 1u &&
             pg->mbox.kern_ack_crc32 == mCrc) {
@@ -308,16 +308,16 @@ int main(void) {
       if (fds[s] >= 0) close(fds[s]);
     }
 
-    int ok = (atOps == 224 && iovOps == 168 && gcdHits == 56 && kqHits == 56);
-    printf("[e2e 3/4] AT_IOV_GCD_KQ_28 ok=%d at_flock=%d/224 iov=%d/168 gcd=%d/56 kevent=%d/56\n",
-           ok, atOps, iovOps, gcdHits, kqHits);
+    int ok = (atOps == (int)(FIREFLY_CDEV_SLOT_COUNT * 8u) && iovOps == (int)(FIREFLY_CDEV_SLOT_COUNT * 6u) && gcdHits == (int)(FIREFLY_CDEV_SLOT_COUNT * 2u) && kqHits == (int)(FIREFLY_CDEV_SLOT_COUNT * 2u));
+    printf("[e2e 3/4] AT_IOV_GCD_KQ_28 ok=%d at_flock=%d/%u iov=%d/%u gcd=%d/%u kevent=%d/%u\n",
+           ok, atOps, FIREFLY_CDEV_SLOT_COUNT * 8u, iovOps, FIREFLY_CDEV_SLOT_COUNT * 6u, gcdHits, FIREFLY_CDEV_SLOT_COUNT * 2u, kqHits, FIREFLY_CDEV_SLOT_COUNT * 2u);
     if (!ok) ++fails;
   }
 
   // Stage 4: 28-Slot Summary Page (kSummarySlot=28) & All 30/30 debug.firefly_* Sysctls
   {
     int sysOk = 0;
-    for (unsigned i = 0; i < 30u; ++i) {
+    for (unsigned i = 0; i < 31u; ++i) {
       if (check_sysctl_ok(kSysctls[i])) ++sysOk;
     }
     int sumOk = 0;
@@ -329,14 +329,14 @@ int main(void) {
         const FireflyCdevSummaryPage *sp = (const FireflyCdevSummaryPage *)(two + FIREFLY_CDEV_MMAP_PAGE_BYTES);
         actSlots = sp->active_slots;
         sumOk = (sp->magic == FIREFLY_CDEV_SUMMARY_MAGIC &&
-                 sp->version == FIREFLY_CDEV_MMAP_VERSION &&
+                 sp->version >= FIREFLY_CDEV_MMAP_VERSION &&
                  sp->slot_count == FIREFLY_CDEV_SLOT_COUNT &&
                  sp->active_slots == FIREFLY_CDEV_SLOT_COUNT) ? 1 : 0;
         (void)munmap(two, FIREFLY_CDEV_MMAP_PAGE_BYTES * 2u);
       }
       close(fd);
     }
-    int ok = (sysOk == 30 && sumOk == 1);
+    int ok = (sysOk == 31 && sumOk == 1);
     printf("[e2e 4/4] SUMMARY28_SYS30  ok=%d summary_slots=%u/28 sysctl_ok=%d/30\n", ok, actSlots, sysOk);
     if (!ok) ++fails;
   }

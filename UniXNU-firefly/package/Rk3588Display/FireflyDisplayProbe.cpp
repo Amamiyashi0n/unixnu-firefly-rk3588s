@@ -41,6 +41,7 @@ extern "C" void firefly_pmucru_start(void);
 extern "C" void firefly_gicphy_start(void);
 extern "C" void firefly_emmcphy_start(void);
 extern "C" void firefly_sramcpu_start(void);
+extern "C" void firefly_vodphy_start(void);
 extern "C" void firefly_sensors_start(void);
 extern "C" void rk3588_dvfs_start(void);
 extern "C" void firefly_trng_start(void);
@@ -64,10 +65,10 @@ static void firefly_hid_late_probe(void) {
     if (hidInitDone) return;
     hidInitDone = true;
     int st = OSKextLoadKextWithIdentifier("com.apple.iokit.IOHIDFamily");
-    IOLog("FireflyHid: load IOHIDFamily=%d\n", st);
+    IOLog(([]() -> const char * { static const char __attribute__((section("__DATA_CONST,__const"))) s[] = "FireflyHid: load IOHIDFamily=%d\n"; return s; }()), st);
     if (st != 0) return;
     void *h = OSMetaClass::preModLoad(g_kernel_kmod_info.name);
-    if (!h) { IOLog("FireflyHid: preModLoad failed\n"); return; }
+    if (!h) { IOLog(([]() -> const char * { static const char __attribute__((section("__DATA_CONST,__const"))) s[] = "FireflyHid: preModLoad failed\n"; return s; }())); return; }
     firefly_hid_static_init();
     OSMetaClass::postModLoad(h);
     firefly_hid_create_and_start();
@@ -638,5 +639,6 @@ void native_legacy_display_late_probe(void) {
     firefly_gicphy_start();
     firefly_emmcphy_start();
     firefly_sramcpu_start();
+    firefly_vodphy_start();
 }
 }

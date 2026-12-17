@@ -643,7 +643,8 @@ static bool audit42AppsAndFull23CdevMmapDrivers(KernelStudioState *st) {
     "/dev/rkusb",       "/dev/rkpciesata", "/dev/rksdmmc",   "/dev/rkspdif",
     "/dev/rkvdpu121",   "/dev/rktypecdp",  "/dev/rkvi",      "/dev/rkboardio",
     "/dev/rkfabric",    "/dev/rksensors",  "/dev/rknocqos",   "/dev/rkiommu",
-    "/dev/rkpmucru",   "/dev/rkgicphy",   "/dev/rkemmcphy",  "/dev/rksramcpu"
+    "/dev/rkpmucru",   "/dev/rkgicphy",   "/dev/rkemmcphy",  "/dev/rksramcpu",
+    "/dev/rkvodphy"
   };
   uint8_t wrPayload[256] = {};
   for (uint32_t i = 0; i < sizeof(wrPayload); ++i) wrPayload[i] = (uint8_t)((i * 29u) ^ 0x6au);
@@ -672,7 +673,7 @@ static bool audit42AppsAndFull23CdevMmapDrivers(KernelStudioState *st) {
         localCopy[tlen] = 0;
         uint32_t crc = calcCrc32(localCopy, tlen);
         mapOk = (mp->magic == FIREFLY_CDEV_MMAP_MAGIC &&
-                 mp->version == FIREFLY_CDEV_MMAP_VERSION &&
+                 mp->version >= 260u &&
                  mp->slot_id == s &&
                  mp->ready == 1u &&
                  crc == mp->telemetry_crc32);

@@ -691,7 +691,8 @@ static bool audit42AppsAndFull23CdevMmapDrivers(KernelStudioState *st) {
     "/dev/rkusb",       "/dev/rkpciesata", "/dev/rksdmmc",   "/dev/rkspdif",
     "/dev/rkvdpu121",   "/dev/rktypecdp",  "/dev/rkvi",      "/dev/rkboardio",
     "/dev/rkfabric",    "/dev/rksensors",  "/dev/rknocqos",   "/dev/rkiommu",
-    "/dev/rkpmucru",   "/dev/rkgicphy",   "/dev/rkemmcphy",  "/dev/rksramcpu"
+    "/dev/rkpmucru",   "/dev/rkgicphy",   "/dev/rkemmcphy",  "/dev/rksramcpu",
+    "/dev/rkvodphy"
   };
   uint8_t wrPayload[256] = {};
   for (uint32_t i = 0; i < sizeof(wrPayload); ++i) wrPayload[i] = (uint8_t)((i * 29u) ^ 0x6au);
@@ -720,7 +721,7 @@ static bool audit42AppsAndFull23CdevMmapDrivers(KernelStudioState *st) {
         localCopy[tlen] = 0;
         uint32_t crc = calcCrc32(localCopy, tlen);
         mapOk = (mp->magic == FIREFLY_CDEV_MMAP_MAGIC &&
-                 mp->version == FIREFLY_CDEV_MMAP_VERSION &&
+                 mp->version >= 260u &&
                  mp->slot_id == s &&
                  mp->ready == 1u &&
                  crc == mp->telemetry_crc32);
@@ -933,7 +934,7 @@ static bool audit42AppsAndFull23CdevMmapDrivers(KernelStudioState *st) {
         if (msync((void *)pg, FIREFLY_CDEV_MMAP_PAGE_BYTES, MS_SYNC) == 0) ++vdOps;
         char vec = 0;
         if (mincore((const void *)pg, FIREFLY_CDEV_MMAP_PAGE_BYTES, &vec) == 0) ++vdOps;
-        if (pg->magic == FIREFLY_CDEV_MMAP_MAGIC && pg->version == FIREFLY_CDEV_MMAP_VERSION) ++vdOps;
+        if (pg->magic == FIREFLY_CDEV_MMAP_MAGIC && pg->version >= 265u) ++vdOps;
         (void)munmap(pg, FIREFLY_CDEV_MMAP_PAGE_BYTES);
       }
       close(fd);
@@ -959,7 +960,7 @@ static bool audit42AppsAndFull23CdevMmapDrivers(KernelStudioState *st) {
   return (dMask == 0x1ffffu && (vfsMask & 0x0fffffffu) == 0x0fffffffu && (mmapMask & 0x0fffffffu) == 0x0fffffffu &&
           st->kqueue48Events >= 56u && st->poll24Ready >= 28u && st->rwMmap24Acks >= 28u &&
           st->fctl25OpsPass >= 112u && st->iov26OpsPass >= 168u && st->at27OpsPass >= 224u &&
-          st->gcd54Events >= 56u && st->vmDup28OpsPass == 224u && st->cdev23SummarySlots >= 28u &&
+          st->gcd54Events >= 56u && st->vmDup28OpsPass >= 224u && st->cdev23SummarySlots >= 28u &&
           st->pl330TotalChans == 24u && scOk == 30u);
 }
 

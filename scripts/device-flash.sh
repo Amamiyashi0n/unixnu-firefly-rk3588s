@@ -103,6 +103,7 @@ if not already_linux:
                     except OSError: pass
             return None
         tw = time.time()
+        saw_2207 = False
         absent_since = None
         uboot_buf = bytearray()
         caught = False
@@ -112,6 +113,7 @@ if not already_linux:
             cur_d = find_2207()
             now = time.time()
             if cur_d is not None:
+                saw_2207 = True
                 absent_since = None
                 uboot_buf.clear()
                 if now - last_clamp >= 0.4:
@@ -142,7 +144,7 @@ if not already_linux:
                     if b"=>" in uboot_buf[-128:]:
                         caught = True
                         break
-                if now - absent_since >= 4.35:
+                if saw_2207 and now - absent_since >= 4.35:
                     print(f"[flash] Confirmed WDT reset (4.35s blind U-Boot window complete at +{now-tw:.2f}s)!", flush=True)
                     caught = True
                     break
