@@ -1,0 +1,9 @@
+# Rk3588GpuAudSpi — RK3588S Mali-G610 MC4 Valhall CSF, Dual 8-Ch I2S-TDM, SPI2/RK806, 6xI2C, Dual PWMv4 & 64-Slot HWSPINLOCK Driver
+
+- **Character Device & Sysctl**: `/dev/rkgpuaud` (`0666`, `FIREFLY_CDEV_SLOT_GPUAUD = 30`) and 33rd sysctl `debug.firefly_gpuaud`.
+- **Zero `g_io_map` / Zero Prelinked Kernel Growth**: Built with `-Oz -fno-jump-tables -mgeneral-regs-only` and `__DATA_CONST,__const` (`0 B` `__cstring`), mapping all `< 4 GiB` MMIO windows lazily on `kernel_map` at first userland access.
+- **Hardware Domains**:
+  1. **ARM Mali-G610 MC4 Valhall CSF GPU (`gpu@fb000000`, `gpu_grf@fd5a0000`)**: Passive read-only introspection of `GPU_ID` (`0xa8670005`), 4-core `SHADER_PRESENT` (`0x00050005`), `L2_FEATURES`, `MMU_FEATURES`, `AS_PRESENT`, `CSF_ID`, `MCU_STATUS`, `STACK_PRESENT` (`0x55`), and `GPU_GRF`.
+  2. **Dual 8-Channel `I2S-TDM` Audio Controllers (`i2s0_8ch@fe470000` ES8388 & `i2s5_8ch@fddf0000` HDMI0)**: Passive read-only introspection of `TXCR`, `RXCR`, `CKR`, `XFER`, and `CLKDIV` across both `PD_AUDIO` and `PD_VO1`.
+  3. **Rockchip `SPI2` PMIC Master (`spi@feb20000` + `RK806`), `6/6` Active `I2C` Masters, Dual `PWMv4` (`PWM11` Fan & `PWM14`), and `64`-Slot `HWSPINLOCK` (`0xfe5a0000`)**: Lock-serialized `RK806` chip ID & `BUCK1 VDD_GPU` readout, `SPI2` MMIO telemetry, `6/6` `I2C` clock-divider audit, live `PWM11`/`PWM14` duty/period readout, and non-destructive atomic contention/handoff test on `HWSPINLOCK` slot `62`.
+- **Userspace E2E Suite**: `firefly-gpuaud-vnode-e2e` verifies all `31/31` `/dev/rk*` devices across `statfs`/`fstatfs`/devfs vnode attributes + POSIX `poll`/`select`/`SIGIO` + Mach VM (`248/248`), `*at()`/`flock` (`248/248`), `iovec` (`186/186`), Darwin GCD (`62/62`), `kqueue` (`62/62`), `v268` 31-slot RW `16 KiB` `d_mmap` (`31/31`), and `33/33` `sysctl` nodes.
