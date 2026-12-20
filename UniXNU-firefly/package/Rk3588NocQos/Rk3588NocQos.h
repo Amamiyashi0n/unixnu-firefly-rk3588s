@@ -14,11 +14,19 @@ extern "C" {
 #define FIREFLY_CDEV_MMAP_MAGIC    0x464d4d50u /* 'FMMP' */
 #define FIREFLY_CDEV_SUMMARY_MAGIC 0x464d534du /* 'FMSM' */
 #define FIREFLY_CDEV_MBOX_MAGIC    0x464d4258u /* 'FMBX' */
-#define FIREFLY_CDEV_MMAP_VERSION  269u
+#define FIREFLY_CDEV_MMAP_VERSION  270u
 #define FIREFLY_CDEV_MMAP_PAGE_BYTES 16384u
-#define FIREFLY_CDEV_SLOT_COUNT    32u
+#define FIREFLY_CDEV_SLOT_COUNT    33u
 #define FIREFLY_CDEV_MMAP_PHYS_BASE 0x31400000u
+#define FIREFLY_CDEV_MMAP_PHYS_EXT  0x31500000u
 #define FIREFLY_CDEV_SUMMARY_PHYS   0x314d0000u
+#define FIREFLY_CDEV_FULL_MASK_U64  ((FIREFLY_CDEV_SLOT_COUNT >= 64u) ? ~0ULL : ((1ULL << FIREFLY_CDEV_SLOT_COUNT) - 1ULL))
+
+static inline uint32_t firefly_cdev_slot_phys(uint32_t slot) {
+  return (slot < 32u)
+             ? (FIREFLY_CDEV_MMAP_PHYS_BASE + slot * FIREFLY_CDEV_MMAP_PAGE_BYTES)
+             : (FIREFLY_CDEV_MMAP_PHYS_EXT + (slot - 32u) * FIREFLY_CDEV_MMAP_PAGE_BYTES);
+}
 
 enum FireflyCdevMmapSlot {
   FIREFLY_CDEV_SLOT_NPU      = 0u,
@@ -53,6 +61,7 @@ enum FireflyCdevMmapSlot {
   FIREFLY_CDEV_SLOT_VOPUSB   = 29u,
   FIREFLY_CDEV_SLOT_GPUAUD   = 30u,
   FIREFLY_CDEV_SLOT_PVTMCAP  = 31u,
+  FIREFLY_CDEV_SLOT_MIPIVI64 = 32u,
 };
 
 // 256-byte bidirectional user<->kernel zero-copy mailbox at offset 2048 of every /dev/rk* 16 KiB mmap page
@@ -107,8 +116,8 @@ typedef struct FireflyCdevSummaryPage {
   uint32_t active_slots;     /* count of slots synced >= 1 */
   uint64_t total_mmap_calls; /* cumulative d_mmap invocations */
   uint64_t total_sync_calls; /* cumulative page refreshes */
-  FireflyCdevSlotDigest slots[32];
-  uint8_t  reserved[16384 - 32 - 32 * sizeof(FireflyCdevSlotDigest)];
+  FireflyCdevSlotDigest slots[64];
+  uint8_t  reserved[16384 - 32 - 64 * sizeof(FireflyCdevSlotDigest)];
 } FireflyCdevSummaryPage;
 
 #define FIREFLY_NOCQOS_MAGIC  0x524b4e51u /* 'RKNQ' */

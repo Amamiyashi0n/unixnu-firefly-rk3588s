@@ -61,10 +61,10 @@ static const char *kCdevs[FIREFLY_CDEV_SLOT_COUNT] = {
   "/dev/rkusb",      "/dev/rkpciesata","/dev/rksdmmc",  "/dev/rkspdif",
   "/dev/rkvdpu121",  "/dev/rktypecdp", "/dev/rkvi",     "/dev/rkboardio",
   "/dev/rkfabric",   "/dev/rksensors", "/dev/rknocqos", "/dev/rkiommu",
-  "/dev/rkpmucru",   "/dev/rkgicphy",  "/dev/rkemmcphy", "/dev/rksramcpu", "/dev/rkvodphy", "/dev/rkvopusb", "/dev/rkgpuaud", "/dev/rkpvtmcap"
+  "/dev/rkpmucru",   "/dev/rkgicphy",  "/dev/rkemmcphy", "/dev/rksramcpu", "/dev/rkvodphy", "/dev/rkvopusb", "/dev/rkgpuaud", "/dev/rkpvtmcap", "/dev/rkmipivi64"
 };
 
-static const char *kSysctls[34] = {
+static const char *kSysctls[35] = {
   "debug.firefly_npu",      "debug.firefly_rga",     "debug.firefly_vpu",      "debug.firefly_jpegd",
   "debug.firefly_dma",      "debug.firefly_rga2",    "debug.firefly_iep",      "debug.firefly_venc",
   "debug.firefly_vdec",     "debug.firefly_av1d",    "debug.firefly_wireless", "debug.firefly_iommu",
@@ -72,7 +72,7 @@ static const char *kSysctls[34] = {
   "debug.firefly_gmac",     "debug.firefly_pciesata","debug.firefly_sdmmc",    "debug.firefly_spdif",
   "debug.firefly_vdpu121",  "debug.firefly_typecdp", "debug.firefly_vi",       "debug.firefly_boardio",
   "debug.firefly_fabric",   "debug.firefly_nocqos",  "debug.firefly_pmucru",   "debug.firefly_gicphy",
-  "debug.firefly_emmcphy", "debug.firefly_sramcpu", "debug.firefly_vodphy", "debug.firefly_vopusb", "debug.firefly_gpuaud", "debug.firefly_pvtmcap"
+  "debug.firefly_emmcphy", "debug.firefly_sramcpu", "debug.firefly_vodphy", "debug.firefly_vopusb", "debug.firefly_gpuaud", "debug.firefly_pvtmcap", "debug.firefly_mipivi64"
 };
 
 int main(void) {
@@ -243,9 +243,9 @@ int main(void) {
       dispatch_source_cancel(wSrc);
     }
 
-    struct kevent evs[64];
+    struct kevent evs[FIREFLY_CDEV_SLOT_COUNT * 2u];
     struct timespec ts = { 0, 100000000L };
-    int nev = (kq >= 0) ? kevent(kq, NULL, 0, evs, 64, &ts) : -1;
+    int nev = (kq >= 0) ? kevent(kq, NULL, 0, evs, (int)(FIREFLY_CDEV_SLOT_COUNT * 2u), &ts) : -1;
     for (int i = 0; i < nev; ++i) {
       if (evs[i].flags & EV_ERROR) ++kqErr;
       else if (evs[i].filter == EVFILT_READ) { ++kqRd; ++kqHits; }

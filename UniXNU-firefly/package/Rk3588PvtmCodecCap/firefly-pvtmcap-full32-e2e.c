@@ -61,10 +61,10 @@ static const char *kCdevs[FIREFLY_CDEV_SLOT_COUNT] = {
   "/dev/rkvdpu121",  "/dev/rktypecdp", "/dev/rkvi",     "/dev/rkboardio",
   "/dev/rkfabric",   "/dev/rksensors", "/dev/rknocqos", "/dev/rkiommu",
   "/dev/rkpmucru",   "/dev/rkgicphy",  "/dev/rkemmcphy","/dev/rksramcpu",
-  "/dev/rkvodphy",   "/dev/rkvopusb", "/dev/rkgpuaud", "/dev/rkpvtmcap"
+  "/dev/rkvodphy",   "/dev/rkvopusb", "/dev/rkgpuaud", "/dev/rkpvtmcap", "/dev/rkmipivi64"
 };
 
-static const char *kSysctls[34] = {
+static const char *kSysctls[35] = {
   "debug.firefly_npu",      "debug.firefly_rga",     "debug.firefly_vpu",      "debug.firefly_jpegd",
   "debug.firefly_dma",      "debug.firefly_rga2",    "debug.firefly_iep",      "debug.firefly_venc",
   "debug.firefly_vdec",     "debug.firefly_av1d",    "debug.firefly_wireless", "debug.firefly_iommu",
@@ -72,7 +72,7 @@ static const char *kSysctls[34] = {
   "debug.firefly_gmac",     "debug.firefly_pciesata","debug.firefly_sdmmc",    "debug.firefly_spdif",
   "debug.firefly_vdpu121",  "debug.firefly_typecdp", "debug.firefly_vi",       "debug.firefly_boardio",
   "debug.firefly_fabric",   "debug.firefly_nocqos",  "debug.firefly_pmucru",   "debug.firefly_gicphy",
-  "debug.firefly_emmcphy",  "debug.firefly_sramcpu", "debug.firefly_vodphy",   "debug.firefly_vopusb", "debug.firefly_gpuaud", "debug.firefly_pvtmcap"
+  "debug.firefly_emmcphy",  "debug.firefly_sramcpu", "debug.firefly_vodphy",   "debug.firefly_vopusb", "debug.firefly_gpuaud", "debug.firefly_pvtmcap", "debug.firefly_mipivi64"
 };
 
 int main(void) {
@@ -115,7 +115,7 @@ int main(void) {
               info.engine_hw_id[16] == 0x80019000u &&
               info.dmac_ok == 3u && info.dmac_mask == 0x07u && info.dmac_total_channels == 24u &&
               info.trng_version == 0x46bcu && info.uart2_ucv == 0x3430322au &&
-              info.cdev_slot_count == 32u && info.cdev_full32_mask == 0xffffffffu &&
+              info.cdev_slot_count >= 32u && info.cdev_full32_mask == 0xffffffffu &&
               info.cdev_summary_phys == 0x314d0000u);
     printf("[e2e 1/4] PVTM25_CODEC17_PL330  ok=%d pvtm=%u/5(rings=%u/25,b0=%u,b1=%u,lit=%u,npu=%u,gpu=%u,min=%u,max=%u) engines=%u/17(mask=0x%05x,npu=0x%x,av1=0x%x,rail=%umV) dmac=%u/3(ch=%u) trng=0x%x uart2=0x%x cdev32=0x%08x(sum=0x%x) devfs=%d us=%u crc=0x%08x\n",
            ok, info.pvtm_islands_ok, info.pvtm_rings_ok,

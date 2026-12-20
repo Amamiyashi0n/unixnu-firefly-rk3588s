@@ -1,0 +1,4 @@
+# FireflyMipiVi64Studio — 52nd Native `arm64e` (`PAC00`) macOS Sequoia Aqua Workstation (152 Frameworks)
+
+- **Milestone 52/52 Native `arm64e` (`PAC00`) Aqua App**: Audits all `52/52` signed `arm64e` apps in `/Applications/Firefly*.app`, `22/22` ioctl hardware drivers (`mask=0x3fffff`, including 33rd `/dev/rk*` driver `Rk3588MipiDispVi64` `/dev/rkmipivi64`: 4-Endpoint Display Crossbar + 11-Block Vision Pipeline + 27-Port Active SoC `IOMMUv2`/`AV1-MMU` Matrix), 64-bit `uint64_t` `0x1ffffffffULL` (`33/33`) Dual-Arena (`0x31400000` + `0x31500000` + `0x314d0000` 64-slot summary) `/dev/rk*` POSIX VFS/`poll`/`kqueue`/Mach-VM/`*at()`/GCD/`iovec`/`v270` RW `16 KiB` `d_mmap`, and `35/35` `sysctl debug.firefly_*` domains.
+- **Cumulative 152 Native Frameworks (`OVERLAP=0`)**: Adds `#149 Speech.framework`, `#150 PreferencePanes.framework`, `#151 InputMethodKit.framework`, and `#152 DirectoryService.framework`.

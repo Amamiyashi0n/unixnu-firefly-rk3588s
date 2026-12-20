@@ -65,11 +65,21 @@ if loc is not None:
     except OSError:
         pass
     t0 = time.time()
-    while time.time() - t0 < 22.0:
+    while time.time() - t0 < 4.0:
         cur = find_rk_usb()
         if cur is not None and cur[1] != dev0 and cur[2] == "1":
             break
         time.sleep(0.2)
+    cur = find_rk_usb()
+    if cur is not None and cur[2] != "1":
+        try:
+            fd2 = os.open(f"/dev/bus/usb/{cur[0]:03d}/{cur[1]:03d}", os.O_RDWR)
+            try:
+                fcntl.ioctl(fd2, 0x80045505, struct.pack("i", 1))
+            finally:
+                os.close(fd2)
+        except OSError:
+            pass
 time.sleep(2.5)
 subprocess.run(["adb", "start-server"], check=True, timeout=5)
 for _ in range(3):

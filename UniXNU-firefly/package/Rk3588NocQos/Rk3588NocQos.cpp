@@ -97,6 +97,7 @@ size_t firefly_vodphy_format(char *buf, size_t cap);
 size_t firefly_vopusb_format(char *buf, size_t cap);
 size_t firefly_gpuaud_format(char *buf, size_t cap);
 size_t firefly_pvtmcap_format(char *buf, size_t cap);
+size_t firefly_mipivi64_format(char *buf, size_t cap);
 extern struct cdevsw cdevsw[];
 extern int nchrdev;
 }
@@ -147,6 +148,7 @@ const char FF_KCONST kName28[] = "rkvodphy";
 const char FF_KCONST kName29[] = "rkvopusb";
 const char FF_KCONST kName30[] = "rkgpuaud";
 const char FF_KCONST kName31[] = "rkpvtmcap";
+const char FF_KCONST kName32[] = "rkmipivi64";
 
 const char * const FF_KCONST kSlotNames[FIREFLY_CDEV_SLOT_COUNT] = {
   kName0,  kName1,  kName2,  kName3,  kName4,  kName5,
@@ -154,7 +156,7 @@ const char * const FF_KCONST kSlotNames[FIREFLY_CDEV_SLOT_COUNT] = {
   kName12, kName13, kName14, kName15, kName16, kName17,
   kName18, kName19, kName20, kName21, kName22, kName23,
   kName24, kName25, kName26, kName27, kName28, kName29,
-  kName30, kName31
+  kName30, kName31, kName32
 };
 
 const uint16_t FF_KCONST kUsb3Gates[13] = {
@@ -170,8 +172,9 @@ constexpr uint64_t kGrfArenaSize  = 0x00078000ULL;
 constexpr uint64_t kQosArenaPhys  = 0xfdf30000ULL;
 constexpr uint64_t kQosArenaSize  = 0x00060000ULL;
 constexpr uint64_t kTimerPhys     = 0xfeae0000ULL;
-constexpr uint32_t kMmapArenaPhys = FIREFLY_CDEV_MMAP_PHYS_BASE;
-constexpr uint32_t kMmapArenaSize = 0x00080000u;
+constexpr uint32_t kMmapArenaPhys    = FIREFLY_CDEV_MMAP_PHYS_BASE;
+constexpr uint32_t kMmapArenaExtPhys = FIREFLY_CDEV_MMAP_PHYS_EXT;
+constexpr uint32_t kMmapArenaSize    = 0x00080000u;
 constexpr uint32_t kSummaryPagePhys = FIREFLY_CDEV_SUMMARY_PHYS;
 
 constexpr uint32_t kPmuReq0       = 0x010cu;
@@ -281,8 +284,19 @@ volatile uint32_t *gPmu       = nullptr;
 volatile uint32_t *gGrf       = nullptr;
 volatile uint32_t *gQos       = nullptr;
 volatile uint32_t *gTimer     = nullptr;
-uint8_t *gMmapVirt                  = nullptr;
+uint8_t *gMmapVirt                   = nullptr;
+uint8_t *gMmapVirtExt                = nullptr;
 FireflyCdevSummaryPage *gSummaryVirt = nullptr;
+
+inline FireflyCdevMmapPage *slotPagePtr(uint32_t slot) {
+  if (slot < 32u) {
+    return gMmapVirt ? reinterpret_cast<FireflyCdevMmapPage *>(gMmapVirt + slot * FIREFLY_CDEV_MMAP_PAGE_BYTES) : nullptr;
+  }
+  if (slot < 64u) {
+    return gMmapVirtExt ? reinterpret_cast<FireflyCdevMmapPage *>(gMmapVirtExt + (slot - 32u) * FIREFLY_CDEV_MMAP_PAGE_BYTES) : nullptr;
+  }
+  return nullptr;
+}
 
 FireflyNocQosInfo gInfo = {};
 uint64_t gTotalMmapCalls = 0ULL;
@@ -434,17 +448,24 @@ size_t formatBySlot(uint32_t slot, char *buf, size_t cap) {
     case FIREFLY_CDEV_SLOT_VOPUSB:   return firefly_vopusb_format(buf, cap);
     case FIREFLY_CDEV_SLOT_GPUAUD:   return firefly_gpuaud_format(buf, cap);
     case FIREFLY_CDEV_SLOT_PVTMCAP:  return firefly_pvtmcap_format(buf, cap);
+    case FIREFLY_CDEV_SLOT_MIPIVI64: return firefly_mipivi64_format(buf, cap);
     default: return 0u;
   }
 }
 
 bool ensureMmapArenaLocked() {
-  if (gMmapVirt && gSummaryVirt) return true;
+  if (gMmapVirt && gMmapVirtExt && gSummaryVirt) return true;
   if (!gMmapVirt) {
     gMmapVirt = reinterpret_cast<uint8_t *>(
         mapKernelPhys(kMmapArenaPhys, kMmapArenaSize, kIOMapWriteCombineCache));
     if (!gMmapVirt) return false;
     bzero(gMmapVirt, kMmapArenaSize);
+  }
+  if (!gMmapVirtExt) {
+    gMmapVirtExt = reinterpret_cast<uint8_t *>(
+        mapKernelPhys(kMmapArenaExtPhys, kMmapArenaSize, kIOMapWriteCombineCache));
+    if (!gMmapVirtExt) return false;
+    bzero(gMmapVirtExt, kMmapArenaSize);
   }
   if (!gSummaryVirt) {
     gSummaryVirt = reinterpret_cast<FireflyCdevSummaryPage *>(
@@ -457,11 +478,12 @@ bool ensureMmapArenaLocked() {
   sum->version    = FIREFLY_CDEV_MMAP_VERSION;
   sum->slot_count = FIREFLY_CDEV_SLOT_COUNT;
   for (uint32_t s = 0; s < FIREFLY_CDEV_SLOT_COUNT; ++s) {
-    auto *pg = reinterpret_cast<FireflyCdevMmapPage *>(gMmapVirt + s * FIREFLY_CDEV_MMAP_PAGE_BYTES);
+    auto *pg = slotPagePtr(s);
+    if (!pg) return false;
     pg->magic     = FIREFLY_CDEV_MMAP_MAGIC;
     pg->version   = FIREFLY_CDEV_MMAP_VERSION;
     pg->slot_id   = s;
-    pg->page_phys = kMmapArenaPhys + s * FIREFLY_CDEV_MMAP_PAGE_BYTES;
+    pg->page_phys = firefly_cdev_slot_phys(s);
     strlcpy(pg->dev_name, kSlotNames[s], sizeof(pg->dev_name));
     sum->slots[s].slot_id   = s;
     sum->slots[s].page_phys = pg->page_phys;
@@ -482,7 +504,8 @@ void syncSlotUnlocked(uint32_t slot) {
   if (!gMmapLock) return;
   IOLockLock(gMmapLock);
   if (ensureMmapArenaLocked()) {
-    auto *pg  = reinterpret_cast<FireflyCdevMmapPage *>(gMmapVirt + slot * FIREFLY_CDEV_MMAP_PAGE_BYTES);
+    auto *pg  = slotPagePtr(slot);
+    if (!pg) { IOLockUnlock(gMmapLock); return; }
     auto *sum = gSummaryVirt;
     memcpy(pg->telemetry, tmp, tlen + 1u);
     pg->telemetry_len   = static_cast<uint32_t>(tlen);
@@ -991,8 +1014,9 @@ int resolveFireflySlotByDev(dev_t dev, bool allowProbe) {
 }
 
 void reflectFctlToMmapLocked(uint32_t slot) {
-  if (!gMmapVirt || slot >= FIREFLY_CDEV_SLOT_COUNT) return;
-  auto *pg = reinterpret_cast<FireflyCdevMmapPage *>(gMmapVirt + slot * FIREFLY_CDEV_MMAP_PAGE_BYTES);
+  if (slot >= FIREFLY_CDEV_SLOT_COUNT) return;
+  auto *pg = slotPagePtr(slot);
+  if (!pg) return;
   pg->fctl_nonblock    = gSlotNonblock[slot];
   pg->fctl_async       = gSlotAsync[slot];
   pg->fctl_owner_pgrp  = gSlotPgrp[slot];
@@ -1003,8 +1027,9 @@ void reflectFctlToMmapLocked(uint32_t slot) {
 
 extern "C" int firefly_cdev_kqueue_avail_bytes(dev_t dev) {
   const int sl = resolveFireflySlotByDev(dev, false);
-  if (sl < 0 || !gMmapVirt) return 1;
-  const auto *pg = reinterpret_cast<const FireflyCdevMmapPage *>(gMmapVirt + static_cast<uint32_t>(sl) * FIREFLY_CDEV_MMAP_PAGE_BYTES);
+  if (sl < 0) return 1;
+  const auto *pg = slotPagePtr(static_cast<uint32_t>(sl));
+  if (!pg) return 1;
   const uint32_t tlen = pg->telemetry_len;
   return (pg->magic == FIREFLY_CDEV_MMAP_MAGIC && tlen > 0u) ? static_cast<int>(tlen + 1u) : 1;
 }
@@ -1028,8 +1053,8 @@ extern "C" int firefly_cdev_spec_ioctl_fallback(dev_t dev, unsigned long cmd, ch
       IOLockLock(gMmapLock);
       if (ensureMmapArenaLocked()) {
         reflectFctlToMmapLocked(slot);
-        auto *pg = reinterpret_cast<FireflyCdevMmapPage *>(gMmapVirt + slot * FIREFLY_CDEV_MMAP_PAGE_BYTES);
-        avail = static_cast<int>(pg->telemetry_len + 1u);
+        auto *pg = slotPagePtr(slot);
+        if (pg) avail = static_cast<int>(pg->telemetry_len + 1u);
       }
       IOLockUnlock(gMmapLock);
       *reinterpret_cast<int *>(data) = avail;
@@ -1085,7 +1110,7 @@ extern "C" int firefly_cdev_mmap_slot(uint32_t slot, int64_t off, int prot) {
   if (slot >= FIREFLY_CDEV_SLOT_COUNT) return -1;
   uint32_t targetPhys = 0u;
   if (off == 0) {
-    targetPhys = kMmapArenaPhys + slot * FIREFLY_CDEV_MMAP_PAGE_BYTES;
+    targetPhys = firefly_cdev_slot_phys(slot);
   } else if (off == static_cast<int64_t>(FIREFLY_CDEV_MMAP_PAGE_BYTES) && slot == FIREFLY_CDEV_SLOT_NOCQOS) {
     if ((prot & 2) != 0) return -1;
     targetPhys = kSummaryPagePhys;

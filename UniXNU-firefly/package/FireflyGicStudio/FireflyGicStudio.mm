@@ -122,8 +122,8 @@ struct KernelStudioState {
 
   // Full-SoC 12 Peripheral/Fabric/NocQos/Sensors + 23/23 /dev/rk* POSIX VFS & Zero-Copy 16 KiB SYS_mmap + 25 Sysctl
   uint32_t drivers12Mask;
-  uint32_t cdev23VfsMask;
-  uint32_t cdev23MmapMask;
+  uint64_t cdev23VfsMask;
+  uint64_t cdev23MmapMask;
   uint32_t cdev23SummarySlots;
   uint32_t sysctl25Count;
   uint32_t iommuNodesOnline;
@@ -644,12 +644,12 @@ static bool audit42AppsAndFull23CdevMmapDrivers(KernelStudioState *st) {
     "/dev/rkvdpu121",   "/dev/rktypecdp",  "/dev/rkvi",      "/dev/rkboardio",
     "/dev/rkfabric",    "/dev/rksensors",  "/dev/rknocqos",   "/dev/rkiommu",
     "/dev/rkpmucru",   "/dev/rkgicphy",   "/dev/rkemmcphy",  "/dev/rksramcpu",
-    "/dev/rkvodphy", "/dev/rkvopusb", "/dev/rkgpuaud", "/dev/rkpvtmcap"
+    "/dev/rkvodphy", "/dev/rkvopusb", "/dev/rkgpuaud", "/dev/rkpvtmcap", "/dev/rkmipivi64"
   };
   uint8_t wrPayload[256] = {};
   for (uint32_t i = 0; i < sizeof(wrPayload); ++i) wrPayload[i] = (uint8_t)((i * 29u) ^ 0x6au);
   static uint8_t drainBuf[65536];
-  uint32_t vfsMask = 0u, mmapMask = 0u;
+  uint64_t vfsMask = 0ULL, mmapMask = 0ULL;
   for (uint32_t s = 0; s < FIREFLY_CDEV_SLOT_COUNT; ++s) {
     int fd = open(kCdevs23[s], O_RDWR);
     if (fd < 0) continue;
@@ -698,8 +698,8 @@ static bool audit42AppsAndFull23CdevMmapDrivers(KernelStudioState *st) {
       if (munmap((void *)(uintptr_t)mp, FIREFLY_CDEV_MMAP_PAGE_BYTES) != 0) cohOk = false;
     }
     close(fd);
-    if (selOk && rFirst > 0 && rEof == 0 && wBytes == (ssize_t)sizeof(wrPayload)) vfsMask |= (1u << s);
-    if (mapOk && cohOk) mmapMask |= (1u << s);
+    if (selOk && rFirst > 0 && rEof == 0 && wBytes == (ssize_t)sizeof(wrPayload)) vfsMask |= (1ULL << s);
+    if (mapOk && cohOk) mmapMask |= (1ULL << s);
   }
   st->cdev23VfsMask  = vfsMask;
   st->cdev23MmapMask = mmapMask;
@@ -1697,16 +1697,16 @@ static int runGuiWorker(bool interactiveLoop) {
     collectThermalAndBusHealth(&st);
 
     if (!audit42AppsAndFull23CdevMmapDrivers(&st)) {
-      fprintf(stderr, "FAIL [1/6]: 45/45 App audit or 26/26 cdev iovec+fctl+kqueue+mmap check failed (apps=%u/45 drv=0x%04x vfs=0x%07x mmap=0x%07x sum=%u/26 sysctl=%u/28)\n",
-              st.appsVerified, st.drivers12Mask, st.cdev23VfsMask, st.cdev23MmapMask, st.cdev23SummarySlots, st.sysctl25Count);
+      fprintf(stderr, "FAIL [1/6]: 45/45 App audit or 26/26 cdev iovec+fctl+kqueue+mmap check failed (apps=%u/45 drv=0x%04x vfs=0x%09llx mmap=0x%09llx sum=%u/26 sysctl=%u/28)\n",
+              st.appsVerified, st.drivers12Mask, (unsigned long long)st.cdev23VfsMask, (unsigned long long)st.cdev23MmapMask, st.cdev23SummarySlots, st.sysctl25Count);
       return 11;
     }
     printf("[1/6] 45-App Ecosystem, GIC-600/160-Pin GPIO-IOC/Multi-PHY & 26/26 Scatter-Gather iovec+RW-mmap E2E (UID=%u): apps=%u/45(arm64e=%u,CS=%u) "
-           "drivers=15/15(mask=0x%04x) cdev26(vfs=0x%07x,mmap=0x%07x,summary=%u/26) sysctl=%u/28 "
+           "drivers=15/15(mask=0x%04x) cdev26(vfs=0x%09llx,mmap=0x%09llx,summary=%u/26) sysctl=%u/28 "
            "QoS=%u/48(always=%u) SCMI=%uclks TMR=0x%x GRF=%u/16 PL330=%u/24ch I2S5=%uHz ITS=0x%x GMAC=%uMbps USB5=%uns SPDIF=%uHz RK806=0x%04x "
            "NPU=%.2fGOPS RGA3=%.2fGB/s DMA16=%uMiB/s VEPU->JPEGD=%uB(%uus) TRNG=%uB(%u/512)\n",
            (unsigned)geteuid(), st.appsVerified, st.appsArm64eCount, st.appsSignedCount,
-           st.drivers12Mask, st.cdev23VfsMask, st.cdev23MmapMask, st.cdev23SummarySlots, st.sysctl25Count,
+           st.drivers12Mask, (unsigned long long)st.cdev23VfsMask, (unsigned long long)st.cdev23MmapMask, st.cdev23SummarySlots, st.sysctl25Count,
            st.qosAudited, st.qosAlwaysOn, st.scmiClkCount, st.timerOnlineMask, st.grfBanksOk,
            st.pl330TotalChans, st.i2s5MeasHz, st.itsOnlineMask, st.gmacLoopMbps, st.usbTrbRttNs, st.spdifMeasHz, st.rk806ChipVer,
            st.npuGops, st.rga3Gbps, st.dma16ChMbs, st.vepuSampleBytes, st.jpegdDecodeUs, st.trngBytesRead, st.trngEntropyOnes);
@@ -2067,9 +2067,9 @@ static int runGuiWorker(bool interactiveLoop) {
     if (!stage5Ok) return 52;
 
     collectThermalAndBusHealth(&st);
-    printf("[6/6] Final RK3588S GIC Studio Sign-Off: SoC=%.1fC throttle=%d apps=%u/45 drv=0x%04x cdev26(vfs=0x%07x,rwmmap=0x%07x,sum=%u/26) sysctl=%u/28 QoS=%u/48 SCMI=%uclks TMR=0x%x PG=%uB(%u/3) FX=%uB(%u/3) VZ=%uB(%u/3) AC=%uB(%u/3) PDE=%.2fMCells/s(mism=%u,drift=%.1e) Mali=%.1fFPS usb_err=%u\n",
+    printf("[6/6] Final RK3588S GIC Studio Sign-Off: SoC=%.1fC throttle=%d apps=%u/45 drv=0x%04x cdev26(vfs=0x%09llx,rwmmap=0x%09llx,sum=%u/26) sysctl=%u/28 QoS=%u/48 SCMI=%uclks TMR=0x%x PG=%uB(%u/3) FX=%uB(%u/3) VZ=%uB(%u/3) AC=%uB(%u/3) PDE=%.2fMCells/s(mism=%u,drift=%.1e) Mali=%.1fFPS usb_err=%u\n",
            st.tempSocC, st.throttleSteps, st.appsVerified, st.drivers12Mask,
-           st.cdev23VfsMask, st.cdev23MmapMask, st.cdev23SummarySlots, st.sysctl25Count,
+           (unsigned long long)st.cdev23VfsMask, (unsigned long long)st.cdev23MmapMask, st.cdev23SummarySlots, st.sysctl25Count,
            st.qosAudited, st.scmiClkCount, st.timerOnlineMask,
            st.kmArchiveBytes, st.kmChecks, st.seArchiveBytes, st.seChecks, st.mxArchiveBytes, st.mxChecks,
            st.ehArchiveBytes, st.ehChecks, st.qosMcellsPerSec, st.qosMism, st.qosTokenDrift, st.studioFps, st.usbErr);
