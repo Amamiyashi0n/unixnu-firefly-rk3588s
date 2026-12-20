@@ -1,0 +1,5 @@
+# Rk3588PvtmCodecCap — 32nd Capstone `/dev/rk*` Kernel Driver (Full 32-Bit `0xffffffff` Matrix)
+
+- **Character Device & Sysctl**: `/dev/rkpvtmcap` (`0666`, `FIREFLY_CDEV_SLOT_PVTMCAP = 31`, completing all `32/32` `/dev/rk*` `16 KiB` zero-copy `d_mmap` slots `0x31400000..0x3147ffff` with dedicated `0x314d0000` summary page) and 34th sysctl `debug.firefly_pvtmcap`.
+- **5-Island 25-Ring Silicon `PVTMv2`**: Live kHz ring-oscillator telemetry across `bigcore0_pvtm` (`7` rings), `bigcore1_pvtm` (`7` rings), `litcore_pvtm` (`7` rings), `npu_pvtm` (`2` rings), and `gpu_pvtm` (`2` rings).
+- **17-Instance Heterogeneous AI & Multimedia Codec Matrix + `3/3` `PL330` DMACs (`24/24` Ch)**: Non-destructive silicon verification across `3x RKNPU` (`0x46495245`), `4x VEPU121 JPEGE`, `VDPU720 JPEGD`, `2x RGA3`, `RGA2`, `IEPv2`, `2x RKVENC`, `2x RKVDEC`, `VPU981 AV1D`, `3x PL330` (`0x00241330`/`0xb105f00d`), `TRNGv1` (`0x46bc`), and `UART2` (`0x3430322a`), with `0 B` `g_io_map` and `0 B` kernel segment growth.
