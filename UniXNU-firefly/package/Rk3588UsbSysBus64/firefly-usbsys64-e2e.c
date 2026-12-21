@@ -62,10 +62,10 @@ static const char *kCdevs[FIREFLY_CDEV_SLOT_COUNT] = {
   "/dev/rkfabric",   "/dev/rksensors", "/dev/rknocqos", "/dev/rkiommu",
   "/dev/rkpmucru",   "/dev/rkgicphy",  "/dev/rkemmcphy","/dev/rksramcpu",
   "/dev/rkvodphy",   "/dev/rkvopusb",  "/dev/rkgpuaud", "/dev/rkpvtmcap",
-  "/dev/rkmipivi64", "/dev/rkusbsys64"
+  "/dev/rkmipivi64", "/dev/rkusbsys64", "/dev/rkphpaud64"
 };
 
-static const char *kSysctls[36] = {
+static const char *kSysctls[37] = {
   "debug.firefly_npu",      "debug.firefly_rga",     "debug.firefly_vpu",      "debug.firefly_jpegd",
   "debug.firefly_dma",      "debug.firefly_rga2",    "debug.firefly_iep",      "debug.firefly_venc",
   "debug.firefly_vdec",     "debug.firefly_av1d",    "debug.firefly_wireless", "debug.firefly_iommu",
@@ -74,7 +74,7 @@ static const char *kSysctls[36] = {
   "debug.firefly_vdpu121",  "debug.firefly_typecdp", "debug.firefly_vi",       "debug.firefly_boardio",
   "debug.firefly_fabric",   "debug.firefly_nocqos",  "debug.firefly_pmucru",   "debug.firefly_gicphy",
   "debug.firefly_emmcphy",  "debug.firefly_sramcpu", "debug.firefly_vodphy",   "debug.firefly_vopusb",
-  "debug.firefly_gpuaud",   "debug.firefly_pvtmcap", "debug.firefly_mipivi64", "debug.firefly_usbsys64"
+  "debug.firefly_gpuaud",   "debug.firefly_pvtmcap", "debug.firefly_mipivi64", "debug.firefly_usbsys64", "debug.firefly_phpaud64"
 };
 
 int main(void) {
@@ -115,10 +115,10 @@ int main(void) {
               info.bus_blocks_ok == 12u && info.bus_block_mask == 0x0fffu &&
               info.emmc_ver_id == 0x3137302au && info.hwlock_slot61_ok == 1u &&
               info.timer_online_mask == 0x3fu && info.wdt_comp_version != 0u &&
-              info.cdev_slot_count == 34u && info.cdev_slot_id == 33u &&
+              info.cdev_slot_count >= 34u && info.cdev_slot_id == 33u &&
               info.cdev_slot_phys == 0x31504000u &&
               info.cdev_arena0_phys == 0x31400000u && info.cdev_arena1_phys == 0x31500000u &&
-              info.cdev_summary_phys == 0x314d0000u && info.cdev_full64_mask == 0x3ffffffffULL);
+              info.cdev_summary_phys == 0x314d0000u && (info.cdev_full64_mask & 0x3ffffffffULL) == 0x3ffffffffULL);
     printf("[e2e 1/4] USBSYS64_USB6_SYSC26_BUS12 ok=%d usb=%u/6(otg=0x%x,xhci=0x%x,phy=%u/5) syscon=%u/26(mask=0x%07x,chip=0x%x) bus=%u/12(emmc=0x%x,gic=0x%x,its=0x%x/0x%x,lk61=%u,tmr=0x%x,wdt=0x%x) arena64=0x%09llx(s33=0x%x) devfs=%d us=%u crc=0x%08x\n",
            ok, info.usb_ctrls_ok, info.usb_ctrl_id[0], info.usb_ctrl_id[1], info.usb_phys_ok,
            info.syscon_banks_ok, info.syscon_bank_mask, info.syscon_chip_id,

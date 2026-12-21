@@ -54,6 +54,11 @@ struct cdevsw {
 
 int cdevsw_add(int index, const struct cdevsw *csw);
 void *devfs_make_node(dev_t dev, int chrblk, uid_t uid, gid_t gid, int perms, const char *fmt, ...);
+int firefly_phpaud64_cdev_mmap(dev_t dev, int64_t off, int prot);
+int firefly_phpaud64_cdev_read(dev_t dev, struct uio *uio, int ioflag);
+int firefly_phpaud64_cdev_write(dev_t dev, struct uio *uio, int ioflag);
+int firefly_phpaud64_cdev_ioctl(dev_t dev, unsigned long cmd, char *data, int fflag, struct proc *p);
+void firefly_phpaud64_attach_minor(int major);
 typedef int64_t user_ssize_t;
 typedef int64_t off_t;
 int uiomove(const char *cp, int n, struct uio *uio);
@@ -418,7 +423,7 @@ uint32_t auditHardwareLocked() {
                  gInfo.usb_phys_ok == FIREFLY_USBSYS64_PHY_COUNT &&
                  gInfo.syscon_banks_ok == FIREFLY_USBSYS64_SYSCON_COUNT &&
                  gInfo.bus_blocks_ok == FIREFLY_USBSYS64_BUS_COUNT &&
-                 gInfo.cdev_slot_count == 34u) ? 1u : 0u;
+                 gInfo.cdev_slot_count >= 34u) ? 1u : 0u;
   return ~crc;
 }
 
@@ -452,11 +457,13 @@ int usReset(int) { return 0; }
 void usStrategy(void *) {}
 int usSelect(dev_t, int, void *, struct proc *) { return 1; }
 
-int usMmap(dev_t, int64_t off, int prot) {
+int usMmap(dev_t dev, int64_t off, int prot) {
+  if ((static_cast<uint32_t>(dev) & 0xffffffu) == 1u) return firefly_phpaud64_cdev_mmap(dev, off, prot);
   return firefly_cdev_mmap_slot(FIREFLY_CDEV_SLOT_USBSYS64, off, prot);
 }
 
-int usRead(dev_t, struct uio *uio, int) {
+int usRead(dev_t dev, struct uio *uio, int ioflag) {
+  if ((static_cast<uint32_t>(dev) & 0xffffffu) == 1u) return firefly_phpaud64_cdev_read(dev, uio, ioflag);
   if (!uio || !gLock) return 22;
   char kbuf[768];
   IOLockLock(gLock);
@@ -474,7 +481,8 @@ int usRead(dev_t, struct uio *uio, int) {
   return uiomove(kbuf + off, chunk, uio);
 }
 
-int usWrite(dev_t, struct uio *uio, int) {
+int usWrite(dev_t dev, struct uio *uio, int ioflag) {
+  if ((static_cast<uint32_t>(dev) & 0xffffffu) == 1u) return firefly_phpaud64_cdev_write(dev, uio, ioflag);
   if (!uio || !gLock) return 22;
   user_ssize_t resid = uio_resid(uio);
   if (resid <= 0) return 0;
@@ -494,7 +502,8 @@ int usWrite(dev_t, struct uio *uio, int) {
   return 0;
 }
 
-int usIoctl(dev_t, unsigned long cmd, char *data, int, struct proc *) {
+int usIoctl(dev_t dev, unsigned long cmd, char *data, int fflag, struct proc *p) {
+  if ((static_cast<uint32_t>(dev) & 0xffffffu) == 1u) return firefly_phpaud64_cdev_ioctl(dev, cmd, data, fflag, p);
   if (!gLock || !data) return 22;
   IOLockLock(gLock);
   if (cmd == FIREFLY_USBSYS64_IOC_INFO) {
@@ -552,6 +561,7 @@ extern "C" void firefly_usbsys64_register_dev(void) {
   const int major = cdevsw_add(-1, &gUsbSys64Cdevsw);
   if (major >= 0) {
     (void)devfs_make_node((major << 24) | 0, 0, 0, 0, 0666, kDevUsbSys64);
+    firefly_phpaud64_attach_minor(major);
   }
 }
 

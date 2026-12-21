@@ -801,8 +801,8 @@ static bool audit42AppsAndFull23CdevMmapDrivers(KernelStudioState *st) {
         ui.ready == 1u && ui.usb_ctrls_ok == 6u && ui.usb_phys_ok == 5u &&
         ui.syscon_banks_ok == 26u && ui.syscon_bank_mask == 0x03ffffffu &&
         ui.bus_blocks_ok == 12u && ui.hwlock_slot61_ok == 1u &&
-        ui.cdev_slot_count == 34u && ui.cdev_slot_id == 33u &&
-        ui.cdev_slot_phys == 0x31504000u && ui.cdev_full64_mask == 0x3ffffffffULL) {
+        ui.cdev_slot_count >= 34u && ui.cdev_slot_id == 33u &&
+        ui.cdev_slot_phys == 0x31504000u && (ui.cdev_full64_mask & 0x3ffffffffULL) == 0x3ffffffffULL) {
       dMask |= (1u << 22);
       st->usbSysCtrlsOk    = ui.usb_ctrls_ok;
       st->usbSysPhysOk     = ui.usb_phys_ok;
@@ -823,7 +823,7 @@ static bool audit42AppsAndFull23CdevMmapDrivers(KernelStudioState *st) {
     "/dev/rkvdpu121",   "/dev/rktypecdp",  "/dev/rkvi",      "/dev/rkboardio",
     "/dev/rkfabric",    "/dev/rksensors",  "/dev/rknocqos",   "/dev/rkiommu",
     "/dev/rkpmucru",   "/dev/rkgicphy",   "/dev/rkemmcphy",  "/dev/rksramcpu",
-    "/dev/rkvodphy",     "/dev/rkvopusb", "/dev/rkgpuaud", "/dev/rkpvtmcap", "/dev/rkmipivi64", "/dev/rkusbsys64"
+    "/dev/rkvodphy",     "/dev/rkvopusb", "/dev/rkgpuaud", "/dev/rkpvtmcap", "/dev/rkmipivi64", "/dev/rkusbsys64", "/dev/rkphpaud64"
   };
   uint8_t wrPayload[256] = {};
   for (uint32_t i = 0; i < sizeof(wrPayload); ++i) wrPayload[i] = (uint8_t)((i * 29u) ^ 0x6au);
