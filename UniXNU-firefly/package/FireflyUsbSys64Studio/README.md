@@ -1,0 +1,4 @@
+# FireflyUsbSys64Studio — Probe 271 53rd Native `arm64e` (`PAC00`) Aqua Workstation
+
+- **Milestone 53/53 Native `arm64e` (`PAC00`) Aqua App**: Audits all `53/53` signed `arm64e` apps in `/Applications/Firefly*.app`, `23/23` ioctl hardware drivers (`mask=0x7fffff`, including 34th `/dev/rk*` driver `Rk3588UsbSysBus64` `/dev/rkusbsys64`: 6-Controller USB3/USB2 Fabric + 5 USB/Combo PHYs + 26-Bank `GRF/IOC` Syscon Crossbar + 12-Block Storage/GICv3-ITS/HWSPINLOCK-61/6xRKTIMER/DW-WDT Fabric), 64-bit `uint64_t` `0x3ffffffffULL` (`34/34`) Dual-Arena (`0x31400000` + `0x31500000` slot 33 @ `0x31504000` + `0x314d0000` 64-slot summary) `/dev/rk*` POSIX VFS/poll/kqueue/Mach-VM/*at()/GCD/iovec/v271 RW 16 KiB d_mmap, and `36/36` `sysctl debug.firefly_*` domains.
+- **Frameworks #153–#156 (`156` Cumulative Zero-Overlap Frameworks, `OVERLAP=0`)**: `AudioUnit.framework`, `OpenAL.framework`, `QuickLookUI.framework`, and `SecurityInterface.framework`.

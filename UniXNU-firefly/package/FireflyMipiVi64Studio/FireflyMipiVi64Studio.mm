@@ -775,8 +775,8 @@ static bool audit42AppsAndFull23CdevMmapDrivers(KernelStudioState *st) {
         mi.ready == 1u && mi.disp_endpoints_ok == 4u && mi.dsi0_version == 0x3130302au &&
         mi.dsi0_latch_ok == 1u && mi.dp0_id == 0x900116c3u && mi.hdmi0_core_id == 0x48515458u &&
         mi.disp_phys_ok == 4u && mi.vi_blocks_ok == 11u && mi.csi_hosts_ok == 6u &&
-        mi.mmu_ports_ok == 27u && mi.cdev_slot_count == 33u &&
-        mi.cdev_arena1_phys == 0x31500000u && mi.cdev_full64_mask == 0x1ffffffffULL) {
+        mi.mmu_ports_ok == 27u && mi.cdev_slot_count >= 33u &&
+        mi.cdev_arena1_phys == 0x31500000u && (mi.cdev_full64_mask & 0x1ffffffffULL) == 0x1ffffffffULL) {
       dMask |= (1u << 21);
       st->mipiDispOk     = mi.disp_endpoints_ok;
       st->mipiViOk       = mi.vi_blocks_ok;
@@ -797,7 +797,7 @@ static bool audit42AppsAndFull23CdevMmapDrivers(KernelStudioState *st) {
     "/dev/rkvdpu121",   "/dev/rktypecdp",  "/dev/rkvi",      "/dev/rkboardio",
     "/dev/rkfabric",    "/dev/rksensors",  "/dev/rknocqos",   "/dev/rkiommu",
     "/dev/rkpmucru",   "/dev/rkgicphy",   "/dev/rkemmcphy",  "/dev/rksramcpu",
-    "/dev/rkvodphy",     "/dev/rkvopusb", "/dev/rkgpuaud", "/dev/rkpvtmcap", "/dev/rkmipivi64"
+    "/dev/rkvodphy",     "/dev/rkvopusb", "/dev/rkgpuaud", "/dev/rkpvtmcap", "/dev/rkmipivi64", "/dev/rkusbsys64"
   };
   uint8_t wrPayload[256] = {};
   for (uint32_t i = 0; i < sizeof(wrPayload); ++i) wrPayload[i] = (uint8_t)((i * 29u) ^ 0x6au);

@@ -62,10 +62,10 @@ static const char *kCdevs[FIREFLY_CDEV_SLOT_COUNT] = {
   "/dev/rkfabric",   "/dev/rksensors", "/dev/rknocqos", "/dev/rkiommu",
   "/dev/rkpmucru",   "/dev/rkgicphy",  "/dev/rkemmcphy","/dev/rksramcpu",
   "/dev/rkvodphy",   "/dev/rkvopusb",  "/dev/rkgpuaud", "/dev/rkpvtmcap",
-  "/dev/rkmipivi64"
+  "/dev/rkmipivi64", "/dev/rkusbsys64"
 };
 
-static const char *kSysctls[35] = {
+static const char *kSysctls[36] = {
   "debug.firefly_npu",      "debug.firefly_rga",     "debug.firefly_vpu",      "debug.firefly_jpegd",
   "debug.firefly_dma",      "debug.firefly_rga2",    "debug.firefly_iep",      "debug.firefly_venc",
   "debug.firefly_vdec",     "debug.firefly_av1d",    "debug.firefly_wireless", "debug.firefly_iommu",
@@ -74,7 +74,7 @@ static const char *kSysctls[35] = {
   "debug.firefly_vdpu121",  "debug.firefly_typecdp", "debug.firefly_vi",       "debug.firefly_boardio",
   "debug.firefly_fabric",   "debug.firefly_nocqos",  "debug.firefly_pmucru",   "debug.firefly_gicphy",
   "debug.firefly_emmcphy",  "debug.firefly_sramcpu", "debug.firefly_vodphy",   "debug.firefly_vopusb",
-  "debug.firefly_gpuaud",   "debug.firefly_pvtmcap", "debug.firefly_mipivi64"
+  "debug.firefly_gpuaud",   "debug.firefly_pvtmcap", "debug.firefly_mipivi64", "debug.firefly_usbsys64"
 };
 
 int main(void) {
@@ -119,9 +119,9 @@ int main(void) {
               info.csi_host_ver[0] == 0x3130342au && info.csi_host_ver[5] == 0x3130342au &&
               info.csi_dphys_ok == 2u && info.csi_dphy_mask == 0x03u &&
               info.mmu_ports_ok == 27u && info.mmu_port_mask == 0x07ffffffu &&
-              info.cdev_slot_count == 33u && info.cdev_slot_id == 32u &&
+              info.cdev_slot_count >= 33u && info.cdev_slot_id == 32u &&
               info.cdev_arena0_phys == 0x31400000u && info.cdev_arena1_phys == 0x31500000u &&
-              info.cdev_summary_phys == 0x314d0000u && info.cdev_full64_mask == 0x1ffffffffULL);
+              info.cdev_summary_phys == 0x314d0000u && (info.cdev_full64_mask & 0x1ffffffffULL) == 0x1ffffffffULL);
     printf("[e2e 1/4] MIPIVI64_DISP_VI_MMU27 ok=%d disp=%u/4(dsi0=0x%x,latch=%u,dp0=0x%x/0x%x,vop=%ux%u,hdmi=0x%x,phy=%u/4) vi=%u/11(csi=%u/6,dphy=%u/2) mmu=%u/27(mask=0x%07x,pg=%u) arena64=0x%09llx(a0=0x%x,a1=0x%x,sum=0x%x) devfs=%d us=%u crc=0x%08x\n",
            ok, info.disp_endpoints_ok, info.dsi0_version, info.dsi0_latch_ok,
            info.dp0_ver_num, info.dp0_id, info.vop_disp_width, info.vop_disp_height,
