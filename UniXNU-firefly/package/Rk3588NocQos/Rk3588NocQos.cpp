@@ -100,6 +100,7 @@ size_t firefly_pvtmcap_format(char *buf, size_t cap);
 size_t firefly_mipivi64_format(char *buf, size_t cap);
 size_t firefly_usbsys64_format(char *buf, size_t cap);
 size_t firefly_phpaud64_format(char *buf, size_t cap);
+size_t firefly_crupll64_format(char *buf, size_t cap);
 extern struct cdevsw cdevsw[];
 extern int nchrdev;
 }
@@ -153,6 +154,7 @@ const char FF_KCONST kName31[] = "rkpvtmcap";
 const char FF_KCONST kName32[] = "rkmipivi64";
 const char FF_KCONST kName33[] = "rkusbsys64";
 const char FF_KCONST kName34[] = "rkphpaud64";
+const char FF_KCONST kName35[] = "rkcrupll64";
 
 const char * const FF_KCONST kSlotNames[FIREFLY_CDEV_SLOT_COUNT] = {
   kName0,  kName1,  kName2,  kName3,  kName4,  kName5,
@@ -160,7 +162,7 @@ const char * const FF_KCONST kSlotNames[FIREFLY_CDEV_SLOT_COUNT] = {
   kName12, kName13, kName14, kName15, kName16, kName17,
   kName18, kName19, kName20, kName21, kName22, kName23,
   kName24, kName25, kName26, kName27, kName28, kName29,
-  kName30, kName31, kName32, kName33, kName34
+  kName30, kName31, kName32, kName33, kName34, kName35
 };
 
 const uint16_t FF_KCONST kUsb3Gates[13] = {
@@ -455,6 +457,7 @@ size_t formatBySlot(uint32_t slot, char *buf, size_t cap) {
     case FIREFLY_CDEV_SLOT_MIPIVI64: return firefly_mipivi64_format(buf, cap);
     case FIREFLY_CDEV_SLOT_USBSYS64: return firefly_usbsys64_format(buf, cap);
     case FIREFLY_CDEV_SLOT_PHPAUD64: return firefly_phpaud64_format(buf, cap);
+    case FIREFLY_CDEV_SLOT_CRUPLL64: return firefly_crupll64_format(buf, cap);
     default: return 0u;
   }
 }

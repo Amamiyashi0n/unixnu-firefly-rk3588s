@@ -62,10 +62,10 @@ static const char *kCdevs[FIREFLY_CDEV_SLOT_COUNT] = {
   "/dev/rkfabric",   "/dev/rksensors", "/dev/rknocqos", "/dev/rkiommu",
   "/dev/rkpmucru",   "/dev/rkgicphy",  "/dev/rkemmcphy","/dev/rksramcpu",
   "/dev/rkvodphy",   "/dev/rkvopusb",  "/dev/rkgpuaud", "/dev/rkpvtmcap",
-  "/dev/rkmipivi64", "/dev/rkusbsys64","/dev/rkphpaud64"
+  "/dev/rkmipivi64", "/dev/rkusbsys64","/dev/rkphpaud64", "/dev/rkcrupll64"
 };
 
-static const char *kSysctls[37] = {
+static const char *kSysctls[38] = {
   "debug.firefly_npu",      "debug.firefly_rga",     "debug.firefly_vpu",      "debug.firefly_jpegd",
   "debug.firefly_dma",      "debug.firefly_rga2",    "debug.firefly_iep",      "debug.firefly_venc",
   "debug.firefly_vdec",     "debug.firefly_av1d",    "debug.firefly_wireless", "debug.firefly_iommu",
@@ -75,7 +75,7 @@ static const char *kSysctls[37] = {
   "debug.firefly_fabric",   "debug.firefly_nocqos",  "debug.firefly_pmucru",   "debug.firefly_gicphy",
   "debug.firefly_emmcphy",  "debug.firefly_sramcpu", "debug.firefly_vodphy",   "debug.firefly_vopusb",
   "debug.firefly_gpuaud",   "debug.firefly_pvtmcap", "debug.firefly_mipivi64", "debug.firefly_usbsys64",
-  "debug.firefly_phpaud64"
+  "debug.firefly_phpaud64", "debug.firefly_crupll64"
 };
 
 int main(void) {

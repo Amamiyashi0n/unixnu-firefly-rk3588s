@@ -62,6 +62,11 @@ int uiomove(const char *cp, int n, struct uio *uio);
 user_ssize_t uio_resid(struct uio *a_uio);
 off_t uio_offset(struct uio *a_uio);
 uint32_t firefly_sensors_ensure_npu_rail(void);
+int firefly_crupll64_cdev_mmap(dev_t dev, int64_t off, int prot);
+int firefly_crupll64_cdev_read(dev_t dev, struct uio *uio, int ioflag);
+int firefly_crupll64_cdev_write(dev_t dev, struct uio *uio, int ioflag);
+int firefly_crupll64_cdev_ioctl(dev_t dev, unsigned long cmd, char *data, int fflag, struct proc *p);
+void firefly_crupll64_attach_minor(int major);
 }
 
 namespace {
@@ -87,25 +92,25 @@ enum MapSlot : uint8_t {
   kMapCount    = 10u
 };
 
-struct MapSpec {
-  uint64_t phys;
+struct __attribute__((packed)) MapSpec {
+  uint32_t phys;
   uint32_t size;
 };
 
 const MapSpec FF_KCONST kMapSpecs[kMapCount] = {
-  { 0xfd5a4000ULL, 0x04c000u },
-  { 0xfd7c0000ULL, 0x032000u },
-  { 0xfd8d8000ULL, 0x001000u },
-  { 0xfdab0000ULL, 0x1fc000u },
-  { 0xfdcb0000ULL, 0x0c0000u },
-  { 0xfdd90000ULL, 0x008000u },
-  { 0xfde20000ULL, 0x001000u },
-  { 0xfde50000ULL, 0x001000u },
-  { 0xfde80000ULL, 0x001000u },
-  { 0xfeda0000ULL, 0x030000u }
+  { 0xfd5a4000u, 0x04c000u },
+  { 0xfd7c0000u, 0x032000u },
+  { 0xfd8d8000u, 0x001000u },
+  { 0xfdab0000u, 0x1fc000u },
+  { 0xfdcb0000u, 0x0c0000u },
+  { 0xfdd90000u, 0x008000u },
+  { 0xfde20000u, 0x001000u },
+  { 0xfde50000u, 0x001000u },
+  { 0xfde80000u, 0x001000u },
+  { 0xfeda0000u, 0x030000u }
 };
 
-struct MmuSpec {
+struct __attribute__((packed)) MmuSpec {
   uint8_t  mapIdx;
   uint32_t off;
   uint8_t  archKind; /* 2 = iommu-v2 (+0x04 status), 3 = iommu-av1 (+0x08 status) */
@@ -493,11 +498,13 @@ int mvStop(void *, int) { return 0; }
 int mvReset(int) { return 0; }
 int mvSelect(dev_t, int, void *, struct proc *) { return 1; }
 void mvStrategy(void *) {}
-int mvMmap(dev_t, int64_t off, int prot) {
+int mvMmap(dev_t dev, int64_t off, int prot) {
+  if ((static_cast<uint32_t>(dev) & 0xffffffu) == 1u) return firefly_crupll64_cdev_mmap(dev, off, prot);
   return firefly_cdev_mmap_slot(FIREFLY_CDEV_SLOT_MIPIVI64, off, prot);
 }
 
-int mvRead(dev_t, struct uio *uio, int) {
+int mvRead(dev_t dev, struct uio *uio, int ioflag) {
+  if ((static_cast<uint32_t>(dev) & 0xffffffu) == 1u) return firefly_crupll64_cdev_read(dev, uio, ioflag);
   if (!uio || !gLock) return 22;
   char kbuf[768];
   IOLockLock(gLock);
@@ -515,7 +522,8 @@ int mvRead(dev_t, struct uio *uio, int) {
   return uiomove(kbuf + off, chunk, uio);
 }
 
-int mvWrite(dev_t, struct uio *uio, int) {
+int mvWrite(dev_t dev, struct uio *uio, int ioflag) {
+  if ((static_cast<uint32_t>(dev) & 0xffffffu) == 1u) return firefly_crupll64_cdev_write(dev, uio, ioflag);
   if (!uio || !gLock) return 22;
   user_ssize_t resid = uio_resid(uio);
   if (resid <= 0) return 0;
@@ -535,7 +543,8 @@ int mvWrite(dev_t, struct uio *uio, int) {
   return 0;
 }
 
-int mvIoctl(dev_t, unsigned long cmd, char *data, int, struct proc *) {
+int mvIoctl(dev_t dev, unsigned long cmd, char *data, int fflag, struct proc *p) {
+  if ((static_cast<uint32_t>(dev) & 0xffffffu) == 1u) return firefly_crupll64_cdev_ioctl(dev, cmd, data, fflag, p);
   if (!gLock || !data) return 22;
   IOLockLock(gLock);
   if (cmd == FIREFLY_MIPIVI64_IOC_INFO) {
@@ -591,6 +600,7 @@ extern "C" void firefly_mipivi64_register_dev(void) {
   const int major = cdevsw_add(-1, &gMipiVi64Cdevsw);
   if (major >= 0) {
     (void)devfs_make_node((major << 24) | 0, 0, 0, 0, 0666, kDevMipiVi64);
+    firefly_crupll64_attach_minor(major);
   }
 }
 

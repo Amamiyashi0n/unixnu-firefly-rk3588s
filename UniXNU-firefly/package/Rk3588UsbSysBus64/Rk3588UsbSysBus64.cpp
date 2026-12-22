@@ -109,7 +109,7 @@ const MapSpec FF_KCONST kMapSpecs[kMapCount] = {
   { 0xfeae0000u, 0x011000u }
 };
 
-struct UsbSpec {
+struct __attribute__((packed)) UsbSpec {
   uint8_t  mapIdx;
   uint32_t idOff;
   uint32_t auxOff;

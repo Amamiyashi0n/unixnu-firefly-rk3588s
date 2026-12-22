@@ -48,6 +48,7 @@ extern "C" void firefly_pvtmcap_start(void);
 extern "C" void firefly_mipivi64_start(void);
 extern "C" void firefly_usbsys64_start(void);
 extern "C" void firefly_phpaud64_start(void);
+extern "C" void firefly_crupll64_start(void);
 extern "C" void firefly_sensors_start(void);
 extern "C" void rk3588_dvfs_start(void);
 extern "C" void firefly_trng_start(void);
@@ -652,5 +653,6 @@ void native_legacy_display_late_probe(void) {
     firefly_mipivi64_start();
     firefly_usbsys64_start();
     firefly_phpaud64_start();
+    firefly_crupll64_start();
 }
 }
