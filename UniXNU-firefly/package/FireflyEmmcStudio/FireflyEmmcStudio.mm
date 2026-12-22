@@ -670,7 +670,7 @@ static bool audit42AppsAndFull23CdevMmapDrivers(KernelStudioState *st) {
     "/dev/rkvdpu121",   "/dev/rktypecdp",  "/dev/rkvi",      "/dev/rkboardio",
     "/dev/rkfabric",    "/dev/rksensors",  "/dev/rknocqos",   "/dev/rkiommu",
     "/dev/rkpmucru",   "/dev/rkgicphy",   "/dev/rkemmcphy",  "/dev/rksramcpu",
-    "/dev/rkvodphy", "/dev/rkvopusb", "/dev/rkgpuaud", "/dev/rkpvtmcap", "/dev/rkmipivi64", "/dev/rkusbsys64", "/dev/rkphpaud64", "/dev/rkcrupll64"
+    "/dev/rkvodphy", "/dev/rkvopusb", "/dev/rkgpuaud", "/dev/rkpvtmcap", "/dev/rkmipivi64", "/dev/rkusbsys64", "/dev/rkphpaud64", "/dev/rkcrupll64", "/dev/rkpinnoc64"
   };
   uint8_t wrPayload[256] = {};
   for (uint32_t i = 0; i < sizeof(wrPayload); ++i) wrPayload[i] = (uint8_t)((i * 29u) ^ 0x6au);

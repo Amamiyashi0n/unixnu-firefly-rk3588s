@@ -871,7 +871,7 @@ static bool audit42AppsAndFull23CdevMmapDrivers(KernelStudioState *st) {
     "/dev/rkvdpu121",   "/dev/rktypecdp",  "/dev/rkvi",      "/dev/rkboardio",
     "/dev/rkfabric",    "/dev/rksensors",  "/dev/rknocqos",   "/dev/rkiommu",
     "/dev/rkpmucru",   "/dev/rkgicphy",   "/dev/rkemmcphy",  "/dev/rksramcpu",
-    "/dev/rkvodphy",     "/dev/rkvopusb", "/dev/rkgpuaud", "/dev/rkpvtmcap", "/dev/rkmipivi64", "/dev/rkusbsys64", "/dev/rkphpaud64", "/dev/rkcrupll64"
+    "/dev/rkvodphy",     "/dev/rkvopusb", "/dev/rkgpuaud", "/dev/rkpvtmcap", "/dev/rkmipivi64", "/dev/rkusbsys64", "/dev/rkphpaud64", "/dev/rkcrupll64", "/dev/rkpinnoc64"
   };
   uint8_t wrPayload[256] = {};
   for (uint32_t i = 0; i < sizeof(wrPayload); ++i) wrPayload[i] = (uint8_t)((i * 29u) ^ 0x6au);
@@ -1122,7 +1122,7 @@ static bool audit42AppsAndFull23CdevMmapDrivers(KernelStudioState *st) {
     st->vmDup28OpsPass = vdOps;
   }
 
-  static const char *kSysctls[38] = {
+  static const char *kSysctls[39] = {
     "debug.firefly_sensors",  "debug.firefly_dvfs",     "debug.firefly_trng",     "debug.firefly_wireless",
     "debug.firefly_usb",      "debug.firefly_gmac",     "debug.firefly_npu",      "debug.firefly_rga",
     "debug.firefly_rga2",     "debug.firefly_vpu",      "debug.firefly_jpegd",    "debug.firefly_dma",
@@ -1131,11 +1131,11 @@ static bool audit42AppsAndFull23CdevMmapDrivers(KernelStudioState *st) {
     "debug.firefly_typecdp",  "debug.firefly_vi",       "debug.firefly_boardio",  "debug.firefly_fabric",
     "debug.firefly_nocqos",   "debug.firefly_iommu",    "debug.firefly_pmucru",   "debug.firefly_gicphy",
     "debug.firefly_emmcphy",  "debug.firefly_sramcpu",  "debug.firefly_vodphy",   "debug.firefly_vopusb",
-    "debug.firefly_gpuaud",   "debug.firefly_pvtmcap",  "debug.firefly_mipivi64", "debug.firefly_usbsys64", "debug.firefly_phpaud64", "debug.firefly_crupll64"
+    "debug.firefly_gpuaud",   "debug.firefly_pvtmcap",  "debug.firefly_mipivi64", "debug.firefly_usbsys64", "debug.firefly_phpaud64", "debug.firefly_crupll64", "debug.firefly_pinnoc64"
   };
   char scBuf[1024];
   uint32_t scOk = 0u;
-  for (int i = 0; i < 38; ++i) {
+  for (int i = 0; i < 39; ++i) {
     if (readSysctlStr(kSysctls[i], scBuf, sizeof(scBuf))) ++scOk;
   }
   st->sysctl25Count = scOk;
@@ -1144,7 +1144,7 @@ static bool audit42AppsAndFull23CdevMmapDrivers(KernelStudioState *st) {
           st->kqueue48Events >= 72u && st->poll24Ready >= 36u && st->rwMmap24Acks >= 36u &&
           st->fctl25OpsPass >= 144u && st->iov26OpsPass >= 216u && st->at27OpsPass >= 288u &&
           st->gcd54Events >= 72u && st->vmDup28OpsPass >= 288u && st->cdev23SummarySlots >= 36u &&
-          st->pl330TotalChans == 24u && scOk == 38u);
+          st->pl330TotalChans == 24u && scOk == 39u);
 }
 
 static CGImageRef createCgImageFromRgba(const uint8_t *rgba, uint32_t w, uint32_t h) {

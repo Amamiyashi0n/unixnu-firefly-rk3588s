@@ -60,6 +60,11 @@ int uiomove(const char *cp, int n, struct uio *uio);
 user_ssize_t uio_resid(struct uio *a_uio);
 off_t uio_offset(struct uio *a_uio);
 uint32_t firefly_sensors_ensure_npu_rail(void);
+int firefly_pinnoc64_cdev_mmap(dev_t dev, int64_t off, int prot);
+int firefly_pinnoc64_cdev_read(dev_t dev, struct uio *uio, int ioflag);
+int firefly_pinnoc64_cdev_write(dev_t dev, struct uio *uio, int ioflag);
+int firefly_pinnoc64_cdev_ioctl(dev_t dev, unsigned long cmd, char *data, int fflag, struct proc *p);
+void firefly_pinnoc64_attach_minor(int major);
 }
 
 namespace {
@@ -86,80 +91,31 @@ enum MapSlot : uint8_t {
   kMapCount    = 11u
 };
 
-struct MapSpec {
-  uint64_t phys;
-  uint32_t size;
-};
-
+struct MapSpec { uint16_t off4kFromFd00; uint16_t pages4k; };
 const MapSpec FF_KCONST kMapSpecs[kMapCount] = {
-  { 0xfd5a2000ULL, 0x001000u },
-  { 0xfd7c0000ULL, 0x060000u },
-  { 0xfd8d8000ULL, 0x001000u },
-  { 0xfda40000ULL, 0x021000u },
-  { 0xfdab0000ULL, 0x081000u },
-  { 0xfdb60000ULL, 0x090000u },
-  { 0xfdc38000ULL, 0x039000u },
-  { 0xfe378000ULL, 0x001000u },
-  { 0xfea10000ULL, 0x021000u },
-  { 0xfeb50000ULL, 0x001000u },
-  { 0xfed10000ULL, 0x001000u }
+  { 0x05a2u, 0x001u }, { 0x07c0u, 0x060u }, { 0x08d8u, 0x001u }, { 0x0a40u, 0x021u },
+  { 0x0ab0u, 0x081u }, { 0x0b60u, 0x090u }, { 0x0c38u, 0x039u }, { 0x1378u, 0x001u },
+  { 0x1a10u, 0x021u }, { 0x1b50u, 0x001u }, { 0x1d10u, 0x001u }
 };
-
-struct PvtmSpec {
-  uint8_t  mapIdx;
-  uint32_t off;
-  uint8_t  rings;
-  int8_t   repairBit;
-};
-
+struct PvtmSpec { uint8_t mapIdx; uint8_t off64k; uint8_t rings; int8_t repairBit; };
 const PvtmSpec FF_KCONST kPvtmSpecs[FIREFLY_PVTMCAP_ISLAND_COUNT] = {
-  { kMapCorePvtm, 0x00000u, 7u, -1 }, /* bigcore0_pvtm @ 0xfda40000 */
-  { kMapCorePvtm, 0x10000u, 7u, -1 }, /* bigcore1_pvtm @ 0xfda50000 */
-  { kMapCorePvtm, 0x20000u, 7u, -1 }, /* litcore_pvtm  @ 0xfda60000 */
-  { kMapNpuGpu,   0x40000u, 2u,  2 }, /* npu_pvtm      @ 0xfdaf0000 (PD_NPUTOP repair bit 2) */
-  { kMapNpuGpu,   0x80000u, 2u,  1 }  /* gpu_pvtm      @ 0xfdb30000 (PD_GPU repair bit 1) */
+  { kMapCorePvtm, 0u, 7u, -1 }, { kMapCorePvtm, 1u, 7u, -1 }, { kMapCorePvtm, 2u, 7u, -1 },
+  { kMapNpuGpu,   4u, 2u,  2 }, { kMapNpuGpu,   8u, 2u,  1 }
 };
-
-struct EngineSpec {
-  uint8_t  mapIdx;
-  uint32_t off;
-  uint16_t idRegOff;
-  int8_t   pwrReg;    /* 0 = PMU+0x14c, 1 = PMU+0x150 */
-  int8_t   pwrBit;
-  int8_t   repairBit;
-  int8_t   idleBit;
-};
-
+struct EngineSpec { uint16_t idRegOff; uint8_t mapIdx; uint8_t off16k; int8_t pwrReg; int8_t pwrBit; int8_t repairBit; int8_t idleBit; };
 const EngineSpec FF_KCONST kEngineSpecs[FIREFLY_PVTMCAP_ENGINE_COUNT] = {
-  { kMapNpuGpu,  0x00000u, 0x000u, 0,  3,  2,  1 }, /*  0: RKNPU0   @ 0xfdab0000 ('FIRE' 0x46495245) */
-  { kMapNpuGpu,  0x10000u, 0x000u, 0,  4,  3,  2 }, /*  1: RKNPU1   @ 0xfdac0000 ('FIRE' 0x46495245) */
-  { kMapNpuGpu,  0x20000u, 0x000u, 0,  5,  4,  3 }, /*  2: RKNPU2   @ 0xfdad0000 ('FIRE' 0x46495245) */
-  { kMapVdpuEnc, 0x40000u, 0x804u, 0, 10,  9,  8 }, /*  3: JPEGE0   @ 0xfdba0000 (MMU/core reg) */
-  { kMapVdpuEnc, 0x44000u, 0x804u, 0, 10,  9,  8 }, /*  4: JPEGE1   @ 0xfdba4000 */
-  { kMapVdpuEnc, 0x48000u, 0x804u, 0, 10,  9,  8 }, /*  5: JPEGE2   @ 0xfdba8000 */
-  { kMapVdpuEnc, 0x4c000u, 0x804u, 0, 10,  9,  8 }, /*  6: JPEGE3   @ 0xfdbac000 */
-  { kMapVdpuEnc, 0x30000u, 0x000u, 0, 10,  9,  8 }, /*  7: JPEGD    @ 0xfdb90000 (VDPU720 version) */
-  { kMapVdpuEnc, 0x00000u, 0x018u, 0, 11, 10, -1 }, /*  8: RGA3_0   @ 0xfdb60000 (RGA3 version) */
-  { kMapVdpuEnc, 0x10000u, 0x018u, 1,  0, 15, 12 }, /*  9: RGA3_1   @ 0xfdb70000 (RGA3 version) */
-  { kMapVdpuEnc, 0x20000u, 0x028u, 0, 10,  9,  8 }, /* 10: RGA2     @ 0xfdb80000 (RGA2 version) */
-  { kMapVdpuEnc, 0x50000u, 0x804u, 0, 10,  9,  8 }, /* 11: IEPv2    @ 0xfdbb0000 (IEPv2/MMU reg) */
-  { kMapVdpuEnc, 0x70000u, 0x000u, 0,  6,  5,  4 }, /* 12: RKVENC0  @ 0xfdbd0000 (VEPU580 version) */
-  { kMapVdpuEnc, 0x80000u, 0x000u, 0,  7,  6,  5 }, /* 13: RKVENC1  @ 0xfdbe0000 (VEPU580 version) */
-  { kMapVdecAv1, 0x00000u, 0x000u, 0,  8,  7,  6 }, /* 14: RKVDEC0  @ 0xfdc38000 (VDPU381 version) */
-  { kMapVdecAv1, 0x10000u, 0x000u, 0,  9,  8,  7 }, /* 15: RKVDEC1  @ 0xfdc48000 (VDPU381 version) */
-  { kMapVdecAv1, 0x38000u, 0x000u, 0, 12, 11,  9 }  /* 16: AV1D     @ 0xfdc70000 (VPU981 0x80019000) */
+  { 0x000u, kMapNpuGpu,   0u, 0,  3,  2,  1 }, { 0x000u, kMapNpuGpu,   4u, 0,  4,  3,  2 },
+  { 0x000u, kMapNpuGpu,   8u, 0,  5,  4,  3 }, { 0x804u, kMapVdpuEnc, 16u, 0, 10,  9,  8 },
+  { 0x804u, kMapVdpuEnc, 17u, 0, 10,  9,  8 }, { 0x804u, kMapVdpuEnc, 18u, 0, 10,  9,  8 },
+  { 0x804u, kMapVdpuEnc, 19u, 0, 10,  9,  8 }, { 0x000u, kMapVdpuEnc, 12u, 0, 10,  9,  8 },
+  { 0x018u, kMapVdpuEnc,  0u, 0, 11, 10, -1 }, { 0x018u, kMapVdpuEnc,  4u, 1,  0, 15, 12 },
+  { 0x028u, kMapVdpuEnc,  8u, 0, 10,  9,  8 }, { 0x804u, kMapVdpuEnc, 20u, 0, 10,  9,  8 },
+  { 0x000u, kMapVdpuEnc, 28u, 0,  6,  5,  4 }, { 0x000u, kMapVdpuEnc, 32u, 0,  7,  6,  5 },
+  { 0x000u, kMapVdecAv1,  0u, 0,  8,  7,  6 }, { 0x000u, kMapVdecAv1,  4u, 0,  9,  8,  7 },
+  { 0x000u, kMapVdecAv1, 14u, 0, 12, 11,  9 }
 };
-
-struct DmacLoc {
-  uint8_t  mapIdx;
-  uint32_t off;
-};
-
-const DmacLoc FF_KCONST kDmacLocs[FIREFLY_PVTMCAP_DMAC_COUNT] = {
-  { kMapDmac01, 0x00000u }, /* dmac0 @ 0xfea10000 */
-  { kMapDmac01, 0x20000u }, /* dmac1 @ 0xfea30000 */
-  { kMapDmac2,  0x00000u }  /* dmac2 @ 0xfed10000 */
-};
+struct DmacLoc { uint8_t mapIdx; uint8_t off64k; };
+const DmacLoc FF_KCONST kDmacLocs[FIREFLY_PVTMCAP_DMAC_COUNT] = { { kMapDmac01, 0u }, { kMapDmac01, 2u }, { kMapDmac2, 0u } };
 
 const uint16_t FF_KCONST kNpuRootGates[4]  = { 464u, 465u, 467u, 468u };
 const uint16_t FF_KCONST kNpuTopGates[14]  = { 469u, 476u, 477u, 478u, 479u, 480u, 481u, 482u, 483u, 485u, 486u, 487u, 488u, 489u };
@@ -196,7 +152,7 @@ bool ensureMapsLocked() {
   for (uint32_t i = 0u; i < kMapCount; ++i) {
     if (gMaps[i]) continue;
     IOMemoryDescriptor *md = IOMemoryDescriptor::withPhysicalAddress(
-        kMapSpecs[i].phys, kMapSpecs[i].size, kIODirectionInOut);
+        0xfd000000ULL + (static_cast<IOPhysicalAddress>(kMapSpecs[i].off4kFromFd00) << 12), static_cast<IOByteCount>(kMapSpecs[i].pages4k) << 12, kIODirectionInOut);
     if (!md) return false;
     IOMemoryMap *mm = md->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapInhibitCache);
     if (!mm) {
@@ -418,7 +374,7 @@ uint32_t samplePvtmRingKhzLocked(uint32_t idx, uint32_t ringSel, uint32_t timeUs
   if (ps.repairBit >= 0) {
     if ((rd32(gMaps[kMapPmu], kPmuRepair) & (1u << static_cast<uint32_t>(ps.repairBit))) == 0u) return 0u;
   }
-  volatile uint32_t *base = gMaps[ps.mapIdx] + (ps.off >> 2);
+  volatile uint32_t *base = gMaps[ps.mapIdx] + (static_cast<uint32_t>(ps.off64k) << 14);
   if ((rd32(base, 0x04u) & (1u << 1u)) != 0u) {
     wr32(base, 0x04u, (1u << 16u));
   }
@@ -493,7 +449,7 @@ uint32_t auditHardwareLocked(uint32_t pvtmTimeUs) {
     const EngineSpec &es = kEngineSpecs[e];
     uint32_t hwId = 0u;
     if (isDomainSafe(pwr0, pwr1, repair, idle0, es.pwrReg, es.pwrBit, es.repairBit, es.idleBit)) {
-      volatile uint32_t *eb = gMaps[es.mapIdx] + (es.off >> 2);
+      volatile uint32_t *eb = gMaps[es.mapIdx] + (static_cast<uint32_t>(es.off16k) << 12);
       hwId = rd32(eb, es.idRegOff);
       if (hwId == 0u) {
         /* Secondary non-zero silicon capability/MMU/version check for engines whose primary status word idles at 0 */
@@ -515,7 +471,7 @@ uint32_t auditHardwareLocked(uint32_t pvtmTimeUs) {
   // 3. Audit all 3/3 ARM CoreLink PL330 DMACs (24/24 channels), TRNGv1 & UART2
   uint32_t dmOk = 0u, dmMask = 0u, dmChans = 0u;
   for (uint32_t d = 0u; d < FIREFLY_PVTMCAP_DMAC_COUNT; ++d) {
-    volatile uint32_t *db = gMaps[kDmacLocs[d].mapIdx] + (kDmacLocs[d].off >> 2);
+    volatile uint32_t *db = gMaps[kDmacLocs[d].mapIdx] + (static_cast<uint32_t>(kDmacLocs[d].off64k) << 14);
     const uint32_t pid = (rd32(db, 0xfe0u) & 0xffu) | ((rd32(db, 0xfe4u) & 0xffu) << 8) |
                          ((rd32(db, 0xfe8u) & 0xffu) << 16) | ((rd32(db, 0xfecu) & 0xffu) << 24);
     const uint32_t cid = (rd32(db, 0xff0u) & 0xffu) | ((rd32(db, 0xff4u) & 0xffu) << 8) |
@@ -578,11 +534,13 @@ int pcStop(void *, int) { return 0; }
 int pcReset(int) { return 0; }
 int pcSelect(dev_t, int, void *, struct proc *) { return 1; }
 void pcStrategy(void *) {}
-int pcMmap(dev_t, int64_t off, int prot) {
+int pcMmap(dev_t dev, int64_t off, int prot) {
+  if ((static_cast<uint32_t>(dev) & 0xffffffu) == 1u) return firefly_pinnoc64_cdev_mmap(dev, off, prot);
   return firefly_cdev_mmap_slot(FIREFLY_CDEV_SLOT_PVTMCAP, off, prot);
 }
 
-int pcRead(dev_t, struct uio *uio, int) {
+int pcRead(dev_t dev, struct uio *uio, int ioflag) {
+  if ((static_cast<uint32_t>(dev) & 0xffffffu) == 1u) return firefly_pinnoc64_cdev_read(dev, uio, ioflag);
   if (!uio || !gLock) return 22;
   char kbuf[768];
   IOLockLock(gLock);
@@ -600,7 +558,8 @@ int pcRead(dev_t, struct uio *uio, int) {
   return uiomove(kbuf + off, chunk, uio);
 }
 
-int pcWrite(dev_t, struct uio *uio, int) {
+int pcWrite(dev_t dev, struct uio *uio, int ioflag) {
+  if ((static_cast<uint32_t>(dev) & 0xffffffu) == 1u) return firefly_pinnoc64_cdev_write(dev, uio, ioflag);
   if (!uio || !gLock) return 22;
   user_ssize_t resid = uio_resid(uio);
   if (resid <= 0) return 0;
@@ -620,7 +579,8 @@ int pcWrite(dev_t, struct uio *uio, int) {
   return 0;
 }
 
-int pcIoctl(dev_t, unsigned long cmd, char *data, int, struct proc *) {
+int pcIoctl(dev_t dev, unsigned long cmd, char *data, int fflag, struct proc *p) {
+  if ((static_cast<uint32_t>(dev) & 0xffffffu) == 1u) return firefly_pinnoc64_cdev_ioctl(dev, cmd, data, fflag, p);
   if (!gLock || !data) return 22;
   IOLockLock(gLock);
   if (cmd == FIREFLY_PVTMCAP_IOC_INFO) {
@@ -676,6 +636,7 @@ extern "C" void firefly_pvtmcap_register_dev(void) {
   const int major = cdevsw_add(-1, &gPvtmCapCdevsw);
   if (major >= 0) {
     (void)devfs_make_node((major << 24) | 0, 0, 0, 0, 0666, kDevPvtmCap);
+    firefly_pinnoc64_attach_minor(major);
   }
 }
 

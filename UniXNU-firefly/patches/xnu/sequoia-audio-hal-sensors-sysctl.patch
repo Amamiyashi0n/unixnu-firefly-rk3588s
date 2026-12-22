@@ -7770,3 +7770,30 @@ index f356cc7..b454fbc 100644
 +__STARTUP_ARG(sysctl__debug, _firefly_crupll64,
 + SYSCTL, STARTUP_RANK_SECOND, sysctl_register_oid_early,
 + &sysctl__debug_firefly_crupll64);
++static const char __attribute__((section("__DATA_CONST,__const"))) kFfPinNoc64Name[] = "firefly_pinnoc64";
++static const char __attribute__((section("__DATA_CONST,__const"))) kFfPinNoc64Descr[] = "RK3588S GPIO5/IOC8";
++extern size_t firefly_pinnoc64_format(char *buf, size_t cap);
++static int
++sysctl_firefly_pinnoc64 SYSCTL_HANDLER_ARGS
++{
++ #pragma unused(oidp, arg1, arg2)
++ char cbuf[512] = {};
++ size_t len = firefly_pinnoc64_format(cbuf, sizeof(cbuf));
++ return SYSCTL_OUT(req, cbuf, len + 1);
++}
++__security_const_late __XNU_PRIVATE_EXTERN
++struct sysctl_oid sysctl__debug_firefly_pinnoc64 = {
++ .oid_parent = &sysctl__debug_children,
++ .oid_number = OID_AUTO,
++ .oid_kind = (int)(CTLFLAG_PERMANENT | CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_OID2),
++ .oid_arg1 = 0,
++ .oid_arg2 = 0,
++ .oid_name = kFfPinNoc64Name,
++ .oid_handler = sysctl_firefly_pinnoc64,
++ .oid_fmt = kFfSysFmtA,
++ .oid_descr = kFfPinNoc64Descr,
++ .oid_version = SYSCTL_OID_VERSION,
++};
++__STARTUP_ARG(sysctl__debug, _firefly_pinnoc64,
++ SYSCTL, STARTUP_RANK_SECOND, sysctl_register_oid_early,
++ &sysctl__debug_firefly_pinnoc64);
