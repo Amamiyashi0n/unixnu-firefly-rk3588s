@@ -1,0 +1,1 @@
+# FireflyGicTmr64Studio.app — Probe 275 57th Native arm64e (PAC00) macOS Sequoia Aqua Workstation (38/38 /dev/rk* 0x3fffffffffULL Dual-Arena, Rk3588GicTmrWdt64 8xGIC-600 + 8xRKTIMER/WDT0/Pstore + 6xClusterGRF/HWLOCK60/SysSRAM, Carbon #169 + ApplicationServices #170 + CoreTelephony #171 + DeviceDiscoveryExtension #172 -> 172 Zero-Overlap Frameworks)

@@ -18,9 +18,9 @@ FIREFLY_CLT_BIN="${FIREFLY_CLT_BIN:-/opt/unixnu-linux/CommandLineTools/usr/bin}"
 FIREFLY_SDK_STUBS="$REPO_ROOT/build/sequoia-metal/sdk-stubs"
 
 # Frozen Prelinked Kernel Invariants (Probe 216+ baseline: 0 B g_io_map growth)
-FROZEN_KERNEL_REL="build/sequoia-xnu/arm64-fileset/24H241-soft-pauth-apfs-v274.macho"
-FROZEN_KERNEL_ORIG_SHA256="bf88e7e23363b2c7f71968144a0d2e3c9048b245feb666c053cae0d624cd6084"
-FROZEN_KERNEL_TRANSLATED_SHA256="4471e3648a21828021013126a76c88a727515736dffafef9e05d62fc5d578596"
+FROZEN_KERNEL_REL="build/sequoia-xnu/arm64-fileset/24H241-soft-pauth-apfs-v275.macho"
+FROZEN_KERNEL_ORIG_SHA256="e49e3fa96fb3436f95745124a222c9d2d7948b7ad6322e082358ce0b133ae8f3"
+FROZEN_KERNEL_TRANSLATED_SHA256="d907db1fa6315a8d8cfc7d407822454fe8beb3f285cd2c0468907c857625100f"
 FROZEN_ADT_BYTES=14860
 
 AGENT_FILES=(
@@ -28,8 +28,8 @@ AGENT_FILES=(
   ".agent/architecture.md"
   ".agent/workflows.md"
   ".agent/progress-and-todos.md"
-  "UniXNU-firefly/.agent/README.md"
-  "uefi-firefly/.agent/README.md"
+  "platform/.agent/README.md"
+  "firmware/.agent/README.md"
 )
 
 ALLOWED_ROOT_ITEMS=(
@@ -38,17 +38,17 @@ ALLOWED_ROOT_ITEMS=(
   ".gitignore"
   "Makefile"
   "README.md"
-  "UNIXNU-PORT.md"
-  "UniXNU-firefly"
   "build"
+  "docs"
   "firefly.sh"
+  "firmware"
   "inputs"
   "inventory"
   "patches"
+  "platform"
   "refs"
   "scripts"
   "tools"
-  "uefi-firefly"
 )
 
 find_macos_sdk() {

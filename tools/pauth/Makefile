@@ -76,7 +76,7 @@ $(BUILD_DIR)/efi/firmware.img: $(BUILD_DIR)/efi/PauthProbe.efi firmware.toml Mak
 
 MACH_CC ?= clang
 MACH_AR ?= llvm-ar
-HANDOFF_HEADERS ?= ../../uefi-firefly/UniXNUFirefly/Entropy
+HANDOFF_HEADERS ?= ../../firmware/UniXNUFirefly/Entropy
 MACH_FLAGS = -target arm64-apple-macos15.0 -mcpu=cortex-a55 -ffreestanding \
 	-fno-stack-protector -mgeneral-regs-only $(WARNINGS) -O2 -I "$(HANDOFF_HEADERS)"
 MACH_OBJECTS = $(addprefix $(BUILD_DIR)/mach/,xnu-early.o xnu-early-vectors.o pauth.o qarma5.o)

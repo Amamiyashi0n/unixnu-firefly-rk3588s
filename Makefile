@@ -5,7 +5,7 @@
 #   2. Strict Repository File Hygiene (注意进行仓库文件的管理，不要东西乱放)
 
 SHELL := /usr/bin/env bash
-.PHONY: help doctor status build-userland pack flash heal-adb net-start net-bench verify verify-full prune clean sync-check
+.PHONY: help doctor status build-userland build-core pack flash heal-adb net-start net-bench verify verify-core verify-full prune clean sync-check
 
 help:
 	@./firefly.sh help
@@ -18,6 +18,9 @@ status:
 
 build-userland:
 	@./firefly.sh build-userland $(or $(TARGET),all)
+
+build-core:
+	@./firefly.sh build-userland core
 
 pack:
 	@./firefly.sh pack $(PROBE)
@@ -36,6 +39,9 @@ net-bench:
 
 verify:
 	@./firefly.sh verify --quick
+
+verify-core:
+	@./firefly.sh verify --core
 
 verify-full:
 	@./firefly.sh verify --full
