@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>org.unixnu.firefly.statusbar</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/Applications/FireflyStatusBar.app/Contents/MacOS/FireflyStatusBar</string>
+  </array>
+  <key>LimitLoadToSessionType</key>
+  <string>Aqua</string>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>StandardOutPath</key>
+  <string>/private/var/tmp/firefly-statusbar.log</string>
+  <key>StandardErrorPath</key>
+  <string>/private/var/tmp/firefly-statusbar.log</string>
+</dict>
+</plist>

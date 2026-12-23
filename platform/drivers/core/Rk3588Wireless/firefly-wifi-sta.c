@@ -2270,6 +2270,36 @@ static void configure_wifi_utun_and_dns(WifiStaCtx *s) {
         (void)fn_set(sc, CFSTR("State:/Network/Service/org.unixnu.firefly.utun/IPv4"), ip_dict);
         (void)fn_set(sc, CFSTR("State:/Network/Service/org.unixnu.firefly.utun/DNS"), dns_dict);
         (void)fn_set(sc, CFSTR("Setup:/Network/Service/org.unixnu.firefly.utun/DNS"), dns_dict);
+        // Publish native macOS interface Link & named Wi-Fi Service descriptors for SystemConfiguration visibility
+        const void *lk[1] = { CFSTR("Active") };
+        const void *lv[1] = { kCFBooleanTrue };
+        CFDictionaryRef link_dict = CFDictionaryCreate(kCFAllocatorDefault, lk, lv, 1,
+                                                       &kCFTypeDictionaryKeyCallBacks,
+                                                       &kCFTypeDictionaryValueCallBacks);
+        const void *ifk[4] = { CFSTR("DeviceName"), CFSTR("Hardware"), CFSTR("Type"), CFSTR("UserDefinedName") };
+        const void *ifv[4] = { if_cf, CFSTR("AirPort"), CFSTR("Ethernet"), CFSTR("Firefly Wi-Fi (802.11ac)") };
+        CFDictionaryRef if_dict = CFDictionaryCreate(kCFAllocatorDefault, ifk, ifv, 4,
+                                                     &kCFTypeDictionaryKeyCallBacks,
+                                                     &kCFTypeDictionaryValueCallBacks);
+        const void *svk[1] = { CFSTR("UserDefinedName") };
+        const void *svv[1] = { CFSTR("Firefly Wi-Fi (802.11ac)") };
+        CFDictionaryRef svc_dict = CFDictionaryCreate(kCFAllocatorDefault, svk, svv, 1,
+                                                      &kCFTypeDictionaryKeyCallBacks,
+                                                      &kCFTypeDictionaryValueCallBacks);
+        char if_link_key[64], if_ip_key[64];
+        snprintf(if_link_key, sizeof(if_link_key), "State:/Network/Interface/%s/Link", s->utun_name);
+        snprintf(if_ip_key,   sizeof(if_ip_key),   "State:/Network/Interface/%s/IPv4", s->utun_name);
+        CFStringRef cf_lk = CFStringCreateWithCString(kCFAllocatorDefault, if_link_key, kCFStringEncodingUTF8);
+        CFStringRef cf_ik = CFStringCreateWithCString(kCFAllocatorDefault, if_ip_key,   kCFStringEncodingUTF8);
+        if (link_dict && cf_lk) (void)fn_set(sc, cf_lk, link_dict);
+        if (cf_ik)              (void)fn_set(sc, cf_ik, ip_dict);
+        if (if_dict)            (void)fn_set(sc, CFSTR("Setup:/Network/Service/org.unixnu.firefly.wifi/Interface"), if_dict);
+        if (svc_dict)           (void)fn_set(sc, CFSTR("Setup:/Network/Service/org.unixnu.firefly.wifi"), svc_dict);
+        if (cf_lk)     CFRelease(cf_lk);
+        if (cf_ik)     CFRelease(cf_ik);
+        if (link_dict) CFRelease(link_dict);
+        if (if_dict)   CFRelease(if_dict);
+        if (svc_dict)  CFRelease(svc_dict);
         s->sc_dns_ok = (b1 && b2 && b3 && b4 && b5) ? 1 : 0;
 
         CFRelease(ip_dict); CFRelease(dst_arr); CFRelease(ip_arr);

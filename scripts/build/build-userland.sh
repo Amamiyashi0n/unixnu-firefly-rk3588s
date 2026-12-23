@@ -11,8 +11,8 @@ init_scratch
 
 # --- Target Profiles ---
 CORE_TARGETS=(
-  FireflyWireless FireflyMonitor FireflyVision FireflyAudioStudio
-  FireflyMediaForge FireflyControlDeck FireflyEdgeServer
+  FireflyWireless FireflyStatusBar FireflyMonitor FireflyVision FireflyAudioStudio
+  FireflyMediaForge FireflyControlDeck FireflyEdgeServer FireflyAudio
   firefly-adbd firefly-netd firefly-net-bench
   firefly-wifi-scan firefly-wifi-sta firefly-wireless-bench
   firefly-gmac-bench firefly-usb-bench firefly-drivers-e2e
@@ -118,8 +118,23 @@ build_one() {
     FireflyQuantumStudio|FireflyLatticeStudio|FireflyDynamicsStudio|FireflySpatialStudio|\
     FireflySemanticStudio|FireflyScriptStudio|FireflyRenderStudio|FireflyNeuralForge|\
     FireflyVaultHub|FireflyReportStudio|FireflyBenchLab|FireflyControlDeck|\
-    FireflyMediaForge|FireflyVision|FireflyMonitor|FireflyWireless)
+    FireflyMediaForge|FireflyVision|FireflyMonitor|FireflyWireless|FireflyStatusBar)
       build_mm_app "$name"
+      ;;
+    # Group E2: arm64e CoreAudio HAL AudioServerPlugIn bundle
+    FireflyAudio)
+      "$FIREFLY_LLVM_CLANG" \
+        -target arm64e-apple-macos15.0 -isysroot "$SDK_PATH" \
+        -Wl,-syslibroot,"$FIREFLY_SDK_STUBS" \
+        -Wl,-F,"$FIREFLY_SDK_STUBS/System/Library/Frameworks" \
+        -Wl,-L,"$FIREFLY_SDK_STUBS/usr/lib" \
+        -std=gnu11 -fno-unwind-tables -fno-asynchronous-unwind-tables -Oz -g0 \
+        -Wall -Wextra -Wno-deprecated-declarations -B"$FIREFLY_CLT_BIN" \
+        -bundle -Wl,-dead_strip -Wl,-adhoc_codesign -Wl,-S -Wl,-x \
+        -Wl,-exported_symbol,_FireflyAudio_Create \
+        -framework CoreFoundation -framework IOKit \
+        "$REPO_ROOT/platform/drivers/core/Rk3588Audio/FireflyAudioPlugIn.c" \
+        -o "$FIREFLY_SCRATCH/FireflyAudio"
       ;;
     # Group F: arm64/arm64e C daemons & wireless tools
     firefly-wifi-scan|firefly-wireless-bench) build_c_bin arm64 core/Rk3588Wireless "$name" ;;
@@ -232,6 +247,13 @@ for t in targets:
     data = (scratch / t).read_bytes()
     h = calc_cdhash(data)
     cd_map[t] = h
+    if t == "FireflyAudio":
+        put_file("Audio/Plug-Ins/HAL/FireflyAudio.driver/Contents/MacOS/FireflyAudio", 0o755, data)
+        ap = root / "platform/drivers/core/Rk3588Audio/Info.plist"
+        if ap.is_file():
+            put_file("Audio/Plug-Ins/HAL/FireflyAudio.driver/Contents/Info.plist", 0o644, ap.read_bytes())
+        print(f"  [OK] {t} (CoreAudio HAL bundle): {len(data)} B, CDHash={h}")
+        continue
     put_file(f"GPUBundles/NativeMaliMetal.bundle/Contents/MacOS/{t}", 0o755, data)
     plist_src = root / "platform/apps/core" / t / "Info.plist"
     if not plist_src.is_file():
@@ -246,10 +268,11 @@ for t in targets:
         put_file("GPUBundles/NativeMaliMetal.bundle/Contents/Resources/org.unixnu.firefly.wifista.plist", 0o644, wl_src.read_bytes())
     print(f"  [OK] {t}: {len(data)} B, CDHash={h}")
 
-# Always keep LaunchDaemon plists synchronized in the addon bundle
+# Always keep LaunchDaemon & LaunchAgent plists synchronized in the addon bundle
 for ld_rel, ld_name in (
     ("platform/drivers/core/Rk3588Net/org.unixnu.firefly.netd.plist", "org.unixnu.firefly.netd.plist"),
     ("platform/drivers/core/Rk3588Wireless/org.unixnu.firefly.wifista.plist", "org.unixnu.firefly.wifista.plist"),
+    ("platform/apps/core/FireflyStatusBar/org.unixnu.firefly.statusbar.plist", "org.unixnu.firefly.statusbar.plist"),
 ):
     lp = root / ld_rel
     if lp.is_file():
@@ -312,6 +335,7 @@ SETUP_APPS = [
     ("FireflyVision", "firefly-vision", None),
     ("FireflyMonitor", "firefly-monitor", None),
     ("FireflyWireless", "firefly-wireless", None),
+    ("FireflyStatusBar", "firefly-statusbar", None),
 ]
 
 STANDALONE_BINS = [
@@ -349,6 +373,10 @@ if "desktop/setup.sh" in setup_map:
         "/bin/cp -X -f /Library/GPUBundles/NativeMaliMetal.bundle/Contents/Resources/org.unixnu.firefly.wifista.plist /Library/LaunchDaemons/org.unixnu.firefly.wifista.plist 2>/dev/null || true",
         "/usr/sbin/chown root:wheel /Library/LaunchDaemons/org.unixnu.firefly.wifista.plist 2>/dev/null || true",
         "/bin/chmod 0644 /Library/LaunchDaemons/org.unixnu.firefly.wifista.plist 2>/dev/null || true",
+        "/bin/mkdir -p /Library/LaunchAgents 2>/dev/null || true",
+        "/bin/cp -X -f /Library/GPUBundles/NativeMaliMetal.bundle/Contents/Resources/org.unixnu.firefly.statusbar.plist /Library/LaunchAgents/org.unixnu.firefly.statusbar.plist 2>/dev/null || true",
+        "/usr/sbin/chown root:wheel /Library/LaunchAgents/org.unixnu.firefly.statusbar.plist 2>/dev/null || true",
+        "/bin/chmod 0644 /Library/LaunchAgents/org.unixnu.firefly.statusbar.plist 2>/dev/null || true",
         "if ! /bin/ps ax -o comm= | /usr/bin/grep -q 'firefly-netd'; then",
         "  /Library/GPUBundles/NativeMaliMetal.bundle/Contents/MacOS/firefly-netd >/private/var/tmp/firefly-netd.log 2>&1 </dev/null &",
         "fi",
