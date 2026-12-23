@@ -4,10 +4,10 @@ Bare-metal **macOS Sequoia 15.8.3 (24H241)** porting workspace for the **Firefly
 
 ## Current Status
 
-- **最新完整收官里程碑（Probe 279 — EHCI1 480 Mbps 零 IAAD + 802.11ac VHT 256-QAM 物理性能释放）**：
-  - 自主冷启动至完整 `UID 501` Aqua 桌面（`xnu-11417.140.69` 16 KiB ARM64e + 2,048 槽 Soft-PAuth 快路径 + 4×Cortex-A76 调度，`0` `armcpu` 警告），冻结零膨胀内核 `v279`（`129,892,352 B`，248 槽自定义虚表 PAC 对齐，`Rk3588Wireless` 集成 `EHCI1 @ 0xfc880000` 480 Mbps 高速异步引擎、零 IAAD 持久 3-QH Bulk 环、16 KiB 指针直传与 OHCI1 安全回退）。
-  - 已完成 **38/38** `/dev/rk*` 64 位 Dual-Arena 驱动、**40/40** `sysctl` 遥测域、**57 款**原生 `arm64e` (`PAC00`) Aqua 工作站（`FireflyWireless.app` 顶栏已集成实时 STA 在线 HUD）、**172 个**零重叠系统框架、**94/94** 冷启动端到端回归 `FAILS=0`；**真实 5 GHz 802.11ac WPA2-PSK Wi-Fi STA (`firefly-wifi-sta`)** 集成 2-call 批处理 AES-128-CCM、WMM QoS、64 槽 Block-Ack 重排缓冲、纯 TCP ACK 合并与修正后的 `BB -> AGC -> AGC_BTG` 射频增益链及非 LDPC VHT 能力协商，信号强度提升 **`+29 dB`（`-48..-59 dBm`）**、锁定 **99.9%+ `VHT1SS MCS6–8`（256-QAM）**，实测公网 HTTPS 单流 **`1.90–2.24 MB/s` (`15.2–17.9 Mbps`)**、双流并发 **`2.01 MB/s` (`16.06 Mbps`)**、Cloudflare 5MB **`1.32 MB/s` (`10.58 Mbps`, `3.78 s`)**、实时 PHY 峰值 **`20.06 Mbps`**、网关延迟 **`min 1.83–2.07 ms`**（较 Probe 277 基线再提速 **6–8×**，`0` USB/MIC/CRC/TX 错误，`0` TCP RTO），连续 **220+ 次**免手动物理按键在线刷盘与冷启动。
-  - 全仓已按 [`docs/TREE.md`](docs/TREE.md) 完成结构重构与 P0/P1 冗余清理（净释放 ~21+ GiB），下一阶段转入实用能力增强（U 盘 `IOBlockStorageDevice` 自动挂载、80 MHz 固件 IQK 与图形配网）。
+- **最新完整收官里程碑（Probe 280 — EHCI1 全双工 8×16 KiB 硬件 RX Ring + 80 MHz VHT80 + FA 闭环 DIG 物理极限突破）**：
+  - 自主冷启动至完整 `UID 501` Aqua 桌面（`xnu-11417.140.69` 16 KiB ARM64e + 2,048 槽 Soft-PAuth 快路径 + 4×Cortex-A76 调度，`0` `armcpu` 警告），冻结零膨胀内核 `v280`（`129,892,352 B`，248 槽自定义虚表 PAC 对齐，`Rk3588Wireless` 集成 `EHCI1 @ 0xfc880000` 480 Mbps 全双工 **8×16 KiB 链式硬件 RX qTD 环**、`DTC=0` 零 IAAD 哨兵回收、独立 `gRxMutex` 双工解耦与 OHCI1 安全回退）。
+  - 已完成 **38/38** `/dev/rk*` 64 位 Dual-Arena 驱动、**40/40** `sysctl` 遥测域、**57 款**原生 `arm64e` (`PAC00`) Aqua 工作站（`FireflyWireless.app` 顶栏已集成实时 STA 在线 HUD）、**172 个**零重叠系统框架、**94/94** 冷启动端到端回归 `FAILS=0`；**真实 5 GHz 802.11ac 80 MHz WPA2-PSK Wi-Fi STA (`firefly-wifi-sta`)** 集成并发 `tx_worker_thread`、2-call 批处理 AES-128-CCM、WMM QoS、64 槽 Block-Ack 重排缓冲、纯 TCP ACK 合并、802.11ac Operating Mode Notification IE、`0x1002`（`8 KiB / 512 µs`）零截断 USB RX 聚合与 **EWMA RSSI + FA 闭环自适应 DIG (`0x0c50`)**，实测 80 MHz VHT80（`rssi=-47..-51 dBm`）公网 HTTPS 单流 **`3.87–5.54 MB/s` (`30.9–44.3 Mbps`, 最快 `3.03 s`，反超同 AP 宿主机单流参考速度)**、4 并发 **`3.81–5.47 MB/s` (`30.5–43.8 Mbps`, 实时 PHY RX 峰值 `60.36 Mbps`)**、Cloudflare 5MB **`1.71 MB/s` (`13.64 Mbps`, `2.93 s`)**、网关延迟 **`min 2.28–2.49 ms`**（`556 MB` 连续压测与冷启动验收 `0` USB/MIC/TX 错误，`0` TCP RTO），连续 **225+ 次**免手动物理按键在线刷盘与冷启动。
+  - 全仓已按 [`docs/TREE.md`](docs/TREE.md) 完成结构重构与 P0/P1 冗余清理（净释放 ~21+ GiB），下一阶段转入实用能力增强（U 盘 `IOBlockStorageDevice` 自动挂载与 `FireflyWireless.app` 图形配网面板）。
 
 ## Core Capabilities Matrix
 

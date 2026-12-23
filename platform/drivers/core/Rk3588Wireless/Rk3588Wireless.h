@@ -120,6 +120,8 @@ typedef struct FireflyWlPipePtrReq {
 #define FIREFLY_WL_IOC_RESET_TOG (0x20000000UL | ('W' << 8) | 5UL)
 #define FIREFLY_WL_IOC_SET_HS    (0xc0000000UL | ((sizeof(uint32_t) & 0x1fffUL) << 16) | ('W' << 8) | 6UL)
 #define FIREFLY_WL_IOC_PIPE_PTR  (0xc0000000UL | ((sizeof(FireflyWlPipePtrReq) & 0x1fffUL) << 16) | ('W' << 8) | 7UL)
+#define FIREFLY_WL_IOC_RX_STREAM (0xc0000000UL | ((sizeof(uint32_t) & 0x1fffUL) << 16) | ('W' << 8) | 8UL)
+#define FIREFLY_WL_IOC_RX_DEQ    (0xc0000000UL | ((sizeof(FireflyWlPipePtrReq) & 0x1fffUL) << 16) | ('W' << 8) | 9UL)
 
 void firefly_wireless_start(void);
 void firefly_wireless_register_dev(void);

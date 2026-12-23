@@ -85,7 +85,10 @@ constexpr uint32_t kOffEhciQhWork   = 0x01100u; // Transient QH for EP0 / misc E
 constexpr uint32_t kOffEhciQtd0     = 0x01180u;
 constexpr uint32_t kOffEhciQtd1     = 0x011c0u;
 constexpr uint32_t kOffEhciQtd2     = 0x01200u;
-constexpr uint32_t kOffDataBuf      = 0x04000u; // 16 KiB-aligned -> up to 20 KiB single EHCI qTD / 8 KiB OHCI TD!
+constexpr uint32_t kOffEhciRxQtd0   = 0x01300u; // 8 x 64B chained hardware Bulk IN qTDs (ep=0x84)
+constexpr uint32_t kEhciRxSlots     = 8u;
+constexpr uint32_t kOffDataBuf      = 0x04000u; // 16 KiB-aligned TX/CTRL buffer
+constexpr uint32_t kOffEhciRxBuf0   = 0x10000u; // 8 x 16 KiB = 128 KiB continuous hardware RX ring!
 
 // OHCI 1.0a registers (FireflyHid uses ONLY 0x20/0x24 + CLF bit 1; Rk3588Wireless uses ONLY 0x28/0x2c + BLF bit 2)
 constexpr uint32_t kHcRevision        = 0x00u;
@@ -133,6 +136,7 @@ struct alignas(32) EhciQtd {
 };
 
 IOLock            *gMutex      = nullptr;
+IOLock            *gRxMutex    = nullptr;
 volatile uint32_t *gOhci1      = nullptr;
 volatile uint32_t *gEhci1      = nullptr;
 uint32_t           gEhciOp     = 0x10u;
@@ -142,6 +146,9 @@ bool               gMapped     = false;
 bool               gEnumerated = false;
 bool               gHighSpeed  = false;
 bool               gEhciFastQhs = false;
+volatile bool      gRxStreamActive = false;
+uint32_t           gRxHead     = 0u;
+uint32_t           gRxTail     = 0u;
 constexpr uint8_t  kFastBulkEps[3] = { 0x84u, 0x05u, 0x08u };
 
 uint8_t            gToggleIn[16]  = {};
@@ -497,9 +504,170 @@ __attribute__((noinline)) bool ehciCtrl8(uint8_t addr, uint8_t bm, uint8_t req,
   return ehciControlXferLocked(addr, 64u, s, buf, len, 350u, &act, &cc) == 0 && (len == 0u || act >= len);
 }
 
+__attribute__((noinline)) void ehciRxStreamStopLocked() {
+  if (!gRxStreamActive) return;
+  gRxStreamActive = false;
+  if (gHighSpeed && gEhciFastQhs && gDmaVirt) {
+    auto *qhHead = reinterpret_cast<EhciQh *>(gDmaVirt + kOffEhciQhHead);
+    auto *qhRx   = reinterpret_cast<EhciQh *>(gDmaVirt + kOffEhciQhBulk0);
+    const uint32_t nextLink = qhRx->horizLink;
+    qhHead->horizLink = nextLink;
+    dmaCleanInv(qhHead, sizeof(EhciQh));
+    ehciRingIaadLocked();
+    dmaCleanInv(qhRx, sizeof(EhciQh));
+    gToggleIn[4] = static_cast<uint8_t>((qhRx->token >> 31) & 1u);
+    qhRx->epChar     = (512u << 16) | (1u << 14) | (2u << 12) | (4u << 8) | kDefaultDevAddr;
+    qhRx->epCap      = (1u << 30);
+    qhRx->currQtd    = 0u;
+    qhRx->nextQtd    = 1u;
+    qhRx->altNextQtd = 1u;
+    qhRx->token      = 0u;
+    dmaCleanInv(qhRx, sizeof(EhciQh));
+    qhHead->horizLink = (kDmaPhysBase + kOffEhciQhBulk0) | 2u;
+    dmaCleanInv(qhHead, sizeof(EhciQh));
+  }
+}
+
+__attribute__((noinline)) int ehciRxStreamStartLocked() {
+  if (!gHighSpeed || !gEhciFastQhs || !gDmaVirt) return 6;
+  if (gRxStreamActive) ehciRxStreamStopLocked();
+
+  auto *qhHead = reinterpret_cast<EhciQh *>(gDmaVirt + kOffEhciQhHead);
+  auto *qhRx   = reinterpret_cast<EhciQh *>(gDmaVirt + kOffEhciQhBulk0);
+  const uint32_t nextLink = qhRx->horizLink;
+  qhHead->horizLink = nextLink;
+  dmaCleanInv(qhHead, sizeof(EhciQh));
+  ehciRingIaadLocked();
+
+  // Arm 7 active 16 KiB chained qTDs + 1 dummy sentinel tail (slot 7).
+  // altNextQtd == nextQtd -> EHCI hardware advances across short packets in <1 us with ZERO CPU/IAAD!
+  for (uint32_t i = 0; i < kEhciRxSlots; ++i) {
+    auto *q = reinterpret_cast<EhciQtd *>(gDmaVirt + kOffEhciRxQtd0 + i * 64u);
+    const uint32_t nextPhys = kDmaPhysBase + kOffEhciRxQtd0 + ((i + 1u) & (kEhciRxSlots - 1u)) * 64u;
+    if (i < kEhciRxSlots - 1u) {
+      q->nextQtd    = nextPhys;
+      q->altNextQtd = nextPhys;
+      ehciFillQtdBufs(q, kDmaPhysBase + kOffEhciRxBuf0 + i * FIREFLY_WL_MAX_PIPE16_BYTES,
+                      FIREFLY_WL_MAX_PIPE16_BYTES);
+      q->token = (FIREFLY_WL_MAX_PIPE16_BYTES << 16) | (3u << 10) | (1u << 8) | 0x80u;
+    } else {
+      q->nextQtd    = 1u;
+      q->altNextQtd = 1u;
+      q->token      = 0u;
+      ehciFillQtdBufs(q, 0u, 0u);
+    }
+    dmaCleanInv(q, sizeof(EhciQtd));
+  }
+
+  // DTC=0 on qhBulk[0]: EHCI hardware tracks data toggle across arbitrary short-packet boundaries!
+  qhRx->epChar     = (512u << 16) | (2u << 12) | (4u << 8) | kDefaultDevAddr;
+  qhRx->epCap      = (1u << 30);
+  qhRx->currQtd    = 0u;
+  qhRx->nextQtd    = kDmaPhysBase + kOffEhciRxQtd0;
+  qhRx->altNextQtd = 1u;
+  qhRx->token      = gToggleIn[4] ? (1u << 31) : 0u;
+  dmaCleanInv(qhRx, sizeof(EhciQh));
+
+  gRxHead = 0u;
+  gRxTail = kEhciRxSlots - 1u;
+  gRxStreamActive = true;
+  qhHead->horizLink = (kDmaPhysBase + kOffEhciQhBulk0) | 2u;
+  dmaCleanInv(qhHead, sizeof(EhciQh));
+  return 0;
+}
+
+__attribute__((noinline)) int ehciRxDeqLocked(uint64_t ubuf, uint32_t maxLen, uint32_t timeoutMs,
+                                              uint32_t *actualOut, uint32_t *stOut) {
+  if (!gRxStreamActive || !gDmaVirt) {
+    if (actualOut) *actualOut = 0u;
+    if (stOut) *stOut = 0xffu;
+    return 6;
+  }
+  auto *qHead = reinterpret_cast<EhciQtd *>(gDmaVirt + kOffEhciRxQtd0 + gRxHead * 64u);
+  bool retired = false;
+  __asm__ volatile("dsb ld" ::: "memory");
+  if ((qHead->token & 0x80u) == 0u) {
+    retired = true;
+  } else if (timeoutMs > 0u) {
+    const uint32_t fastTicks = (timeoutMs < 2u ? timeoutMs : 2u) * 200u;
+    for (uint32_t t = 0; t < fastTicks && gRxStreamActive; ++t) {
+      IODelay(5);
+      __asm__ volatile("dsb ld" ::: "memory");
+      if ((qHead->token & 0x80u) == 0u) { retired = true; break; }
+    }
+    if (!retired && timeoutMs > 2u) {
+      for (uint32_t m = 2u; m < timeoutMs && gRxStreamActive; ++m) {
+        IOSleep(1);
+        __asm__ volatile("dsb ld" ::: "memory");
+        if ((qHead->token & 0x80u) == 0u) { retired = true; break; }
+      }
+    }
+  }
+  if (!retired) {
+    if (actualOut) *actualOut = 0u;
+    if (stOut) *stOut = 0xfu;
+    return 35; // EAGAIN: all 7 qTDs stay 100% live in EHCI hardware (ZERO IAAD!)
+  }
+
+  const uint32_t tok = qHead->token;
+  if ((tok & 0x7cu) != 0u) {
+    if (actualOut) *actualOut = 0u;
+    if (stOut) *stOut = tok & 0xffu;
+    __atomic_fetch_add(&gInfo.xfer_errors, 1u, __ATOMIC_RELAXED);
+    return 5;
+  }
+
+  const uint32_t rem = (tok >> 16) & 0x7fffu;
+  uint32_t actual = (rem <= FIREFLY_WL_MAX_PIPE16_BYTES) ? (FIREFLY_WL_MAX_PIPE16_BYTES - rem) : 0u;
+  if (actual > maxLen) actual = maxLen;
+  if (actual > 0u) {
+    const uint32_t bufOff = kOffEhciRxBuf0 + gRxHead * FIREFLY_WL_MAX_PIPE16_BYTES;
+    __asm__ volatile("dsb ld" ::: "memory");
+    if (copyout(gDmaVirt + bufOff, ubuf, actual) != 0) return 14;
+  }
+
+  // Recycle consumed slot as new dummy sentinel & activate previous dummy sentinel
+  const uint32_t oldHead = gRxHead;
+  const uint32_t oldTail = gRxTail;
+  const uint32_t newDummyPhys = kDmaPhysBase + kOffEhciRxQtd0 + oldHead * 64u;
+  const uint32_t oldTailPhys  = kDmaPhysBase + kOffEhciRxQtd0 + oldTail * 64u;
+  auto *qNewDummy = qHead;
+  auto *qActivate = reinterpret_cast<EhciQtd *>(gDmaVirt + kOffEhciRxQtd0 + oldTail * 64u);
+
+  qNewDummy->nextQtd    = 1u;
+  qNewDummy->altNextQtd = 1u;
+  qNewDummy->token      = 0u;
+  __asm__ volatile("dsb st" ::: "memory");
+
+  qActivate->nextQtd    = newDummyPhys;
+  qActivate->altNextQtd = newDummyPhys;
+  ehciFillQtdBufs(qActivate, kDmaPhysBase + kOffEhciRxBuf0 + oldTail * FIREFLY_WL_MAX_PIPE16_BYTES,
+                  FIREFLY_WL_MAX_PIPE16_BYTES);
+  __asm__ volatile("dsb st" ::: "memory");
+  qActivate->token = (FIREFLY_WL_MAX_PIPE16_BYTES << 16) | (3u << 10) | (1u << 8) | 0x80u;
+  __asm__ volatile("dsb sy" ::: "memory");
+
+  gRxTail = oldHead;
+  gRxHead = (oldHead + 1u) & (kEhciRxSlots - 1u);
+
+  // If EHCI had already caught up to the old dummy sentinel, point qhBulk[0]->nextQtd at qActivate
+  auto *qhRx = reinterpret_cast<EhciQh *>(gDmaVirt + kOffEhciQhBulk0);
+  __asm__ volatile("dsb ld" ::: "memory");
+  if ((qhRx->token & 0x80u) == 0u && (qhRx->nextQtd & 1u) != 0u) {
+    qhRx->nextQtd = oldTailPhys;
+    __asm__ volatile("dsb sy" ::: "memory");
+  }
+
+  if (actualOut) *actualOut = actual;
+  if (stOut) *stOut = 0u;
+  __atomic_fetch_add(&gInfo.pipe_xfers, 1u, __ATOMIC_RELAXED);
+  return 0;
+}
+
 __attribute__((noinline)) int ehciSwitchHighSpeedLocked(bool enable) {
   if (!ensureMappedLocked() || !gEhci1) return 6;
   if (!enable) {
+    ehciRxStreamStopLocked();
     if (gHighSpeed) {
       wr32(gEhci1, gEhciOp + 0x00u, 0u);
       for (int i = 0; i < 50 && (rd32(gEhci1, gEhciOp + 0x04u) & (1u << 12)) == 0u; ++i) IOSleep(1);
@@ -1141,10 +1309,36 @@ int rkwlIoctl(dev_t, unsigned long cmd, char *data, int, struct proc *) {
     auto *en = reinterpret_cast<uint32_t *>(data);
     if (!en) return 22;
     IOLockLock(gMutex);
+    IOLockLock(gRxMutex);
     int rc = ehciSwitchHighSpeedLocked(*en != 0u);
     if (rc == 0 && gHighSpeed) (void)probeDeviceDescriptorsLocked();
     *en = gHighSpeed ? 1u : 0u;
+    IOLockUnlock(gRxMutex);
     IOLockUnlock(gMutex);
+    return rc;
+  }
+  if (cmd == FIREFLY_WL_IOC_RX_STREAM) {
+    auto *en = reinterpret_cast<uint32_t *>(data);
+    if (!en) return 22;
+    IOLockLock(gMutex);
+    IOLockLock(gRxMutex);
+    int rc = 0;
+    if (*en != 0u) rc = ehciRxStreamStartLocked();
+    else           ehciRxStreamStopLocked();
+    *en = gRxStreamActive ? 1u : 0u;
+    IOLockUnlock(gRxMutex);
+    IOLockUnlock(gMutex);
+    return rc;
+  }
+  if (cmd == FIREFLY_WL_IOC_RX_DEQ) {
+    auto *req = reinterpret_cast<FireflyWlPipePtrReq *>(data);
+    if (!req || !req->user_buf || req->len > FIREFLY_WL_MAX_PIPE16_BYTES) return 22;
+    IOLockLock(gRxMutex);
+    uint32_t act = 0u, st = 0xfu;
+    int rc = ehciRxDeqLocked(req->user_buf, req->len, req->timeout_ms, &act, &st);
+    req->actual_len = act;
+    req->status     = st;
+    IOLockUnlock(gRxMutex);
     return rc;
   }
   if (cmd == FIREFLY_WL_IOC_PIPE_PTR) {
@@ -1188,6 +1382,7 @@ const struct cdevsw __attribute__((section("__DATA_CONST,__const"))) gRkwlCdevsw
 void wlInitMain(void *, wait_result_t) {
   IOSleep(5000);
   if (!gMutex) gMutex = IOLockAlloc();
+  if (!gRxMutex) gRxMutex = IOLockAlloc();
   firefly_wireless_register_dev();
   printf(kWlStrReg, gDevMajor);
   thread_terminate(current_thread());
@@ -1199,6 +1394,7 @@ extern "C" void firefly_wireless_register_dev(void) {
   static volatile int registered = 0;
   if (__atomic_exchange_n(&registered, 1, __ATOMIC_ACQ_REL) != 0) return;
   if (!gMutex) gMutex = IOLockAlloc();
+  if (!gRxMutex) gRxMutex = IOLockAlloc();
   int major = cdevsw_add(-34, &gRkwlCdevsw);
   if (major < 0) major = cdevsw_add(-1, &gRkwlCdevsw);
   if (major >= 0) {

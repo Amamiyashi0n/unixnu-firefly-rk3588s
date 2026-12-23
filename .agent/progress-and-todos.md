@@ -6,7 +6,7 @@
 
 ---
 
-## 1. Consolidated Milestone Summary (Probes 1–279)
+## 1. Consolidated Milestone Summary (Probes 1–280)
 
 | Stage / Probes | Milestone Summary | Key Verified Metrics |
 | --- | --- | --- |
@@ -22,6 +22,7 @@
 | **Probe 275** | 第 38 路 `Rk3588GicTmrWdt64` (`/dev/rkgictmr64`, `0x3b:1`) + 第 57 款 `FireflyGicTmr64Studio.app` (172 框架) + 94/94 回归 | **38/38** `/dev/rk*`、**40/40** `sysctl`、**57 款**应用、**172** 框架、**94/94** `FAILS=0` |
 | **Probe 276–277 (OHCI1 快路径 + 高速自动连网 Wi-Fi STA)** | 内核 `v277`（`129,892,352 B` 零膨胀 + 248 槽 PAC 对齐）：`Rk3588Wireless.cpp` OHCI 1.0a §5.2.7.1.2 `SF` 停表 + §6.4.2.5 空闲 ED 零等待快路径 + `FireflyHid` 礼让 + `cc=3` 翻转自动重试；`firefly-wifi-sta` 硬件 USB RX 聚合 (`0x0603`) + 实时速率遥测 + 开机免命令自动连网；`FireflyWireless.app` 顶栏 STA 状态集成 | 根除 OHCI1 锁死（实测 30 分钟连续在线 `0%` 丢包）；HTTPS 实测从 `44.4 KB/s` 暴涨 **7.4× 至 `330.1 KB/s` (`2.64 Mbps`, `0.768 s`)**，网关延迟 **`min 3.15 ms` / `avg 4.56 ms`**，`tx_errs=0`、`rx_mic_errs=0`、`rx_crc_errs=0`，`16/16` `./firefly.sh doctor` 全绿 |
 | **Probe 278–279 (EHCI1 480 Mbps 零 IAAD + 802.11ac VHT 256-QAM 物理层全速释放)** | 冻结零膨胀内核 `v279`（`129,892,352 B` exact + 248 槽 PAC 对齐）：`Rk3588Wireless.cpp` 新增 `EHCI1 @ 0xfc880000` 480 Mbps 高速异步调度引擎 + 零 IAAD 持久 3-QH Bulk 环 + 16 KiB `FIREFLY_WL_IOC_PIPE_PTR` 指针直传 + 安全回退 OHCI1；`firefly-wifi-sta` 集成 2-call 批处理 CommonCrypto AES-128-CCM、802.11n/ac HT/VHT + WMM QoS + 64 槽 Block-Ack 重排缓冲（`40 ms` 超时 + `RCR BIT_ACF` 直收 BAR）、纯 TCP ACK 批量合并、修复 RTL8821C `rx_ldpc=false` VHT 能力位与 `MAC -> BB -> AGC -> AGC_BTG -> RF_A` 加载顺序及 `5 KiB / 256 µs` RX 聚合（`0x0805`） | 接收信号暴涨 **`+29 dB`（`-78..-81 dBm -> -48..-59 dBm`）**，解锁 **99.9%+ 802.11ac VHT1SS MCS6–8（`0x32–0x34`, 256-QAM）**；公网 HTTPS 吞吐再飙升 **6.1–6.8×**：单流镜像 **`1.90 MB/s` (`15.24 Mbps`，峰值 `2.24 MB/s` / `17.91 Mbps`)**、双流并发 **`2.01 MB/s` (`16.06 Mbps`)**、Cloudflare 5MB **`1.32 MB/s` (`10.58 Mbps`, `3.78 s`)**、实时 PHY 峰值 **`20.06 Mbps`**、网关延迟 **`min 1.83–2.07 ms`**；`26,904` 次 EHCI1 传输 `0` USB 错误、`0` MIC/CRC/TX 错误、`0` TCP RTO |
+| **Probe 280 (EHCI1 全双工 8×16 KiB 硬件 RX Ring + 80 MHz VHT80 + FA 闭环 DIG 物理极限突破)** | 冻结零膨胀内核 `v280`（`129,892,352 B` exact + 248 槽 PAC 对齐）：`Rk3588Wireless.cpp` 在既有 `256 KiB` DMA 划区中新增 **8×16 KiB (`128 KiB`) 硬件链式 EHCI1 Bulk IN qTD 环**（`DTC=0` 硬件自动翻转 + `altNextQtd=nextQtd` 零 IAAD 哨兵尾回收 + 独立 `gRxMutex` 全双工解耦，新增 `FIREFLY_WL_IOC_RX_STREAM`/`RX_DEQ` ioctl）；`firefly-wifi-sta` 升级并发 `tx_worker_thread` 双工流水线、默认解锁 **80 MHz VHT80**（带 802.11ac Operating Mode Notification IE `id=199` + 5 GHz 纯 OFDM `RRSR=0x0150` + 固件 H2C Offload IQK 可选开关）、精准收敛 USB RX 聚合至 `0x1002`（`8 KiB / 512 µs` 严格 `< 16 KiB` EHCI qTD 根除跨 qTD 截断与 TCP 乱序）、集成 **EWMA RSSI + 2 秒周期 FA 闭环 DIG (`0x0c50`)** 消除 ADC 削波并降低基带 False Alarm `-97%`，同步提升 `utun` 1 MiB / TCP 512 KiB 缓冲 | 实测 **80 MHz VHT80 (`VHT1SS MCS6–7`, `rssi=-47..-51 dBm`)**：公网镜像 16 MiB 单流飙升至 **`3.87–5.54 MB/s` (`30.9–44.3 Mbps`, 最快 `3.03 s`，单流反超同 AP 下 Linux 宿主机参考速度 `4.95 MB/s`)**、4×8 MiB 并发达 **`3.81–5.47 MB/s` (`30.5–43.8 Mbps`, 实时 PHY RX 峰值 `60.36 Mbps` / `7.55 MB/s`)**、Cloudflare 5MB 达 **`1.71 MB/s` (`13.64 Mbps`, `2.93 s`)**、网关延迟 **`min 2.28–2.49 ms`**；`556 MB` 连续压测与冷启动验收保持 `0` USB 错误、`0` MIC 错误、`0` TX 错误、`0` TCP RTO，TCP 乱序降至 `0–2.2%`，`16/16` `./firefly.sh doctor` 全绿 |
 
 > 完整逐轮技术参数、CDHash、SHA-256 与日志路径见 `.agent/history-probes.md`、`inventory/INDEX.md` 与 `inventory/SHA256SUMS`。
 
@@ -31,8 +32,8 @@
 
 1. **U 盘 `IOBlockStorageDevice` 接入（Finder / DiskArbitration 自动挂载）**：
    - 将现有 `Rk3588UsbHost`（`/dev/usb_disk0`）向上桥接至 macOS `IOBlockStorageDevice` / `IOMedia`，支持外接 U 盘在 Finder 自动挂载读写（待连接实体 U 盘后实机验证）。
-2. **Wi-Fi STA 物理层 80 MHz IQK 与图形连接入口进阶（EHCI1 480 Mbps + 802.11ac VHT 256-QAM 已达成）**：
-   - `firefly-wifi-sta` 已实现 EHCI1 480 Mbps 零 IAAD 持久 QH + 802.11ac VHT20 256-QAM (`15–20 Mbps` 实测、`0` USB 错误、`0` RTO) + 开机免命令自动连网；后续可进一步补齐 RTL8821C 固件 H2C Offload IQK 以解锁 80 MHz 433.3 Mbps 宽带 VHT，并在 `FireflyWireless.app` 中集成图形密码连接面板。
+2. **Wi-Fi STA 图形连接面板集成（EHCI1 全双工 8×16 KiB 硬件 RX Ring + 80 MHz VHT80 物理极限已达成）**：
+   - `firefly-wifi-sta` 已实现 EHCI1 480 Mbps 全双工 8×16 KiB 链式硬件 RX Ring + 并发 TX 线程 + 80 MHz VHT80 + FA 闭环 DIG + `0x1002` 零截断聚合（公网单流 `3.87–5.54 MB/s`、4 并发 `3.81–5.47 MB/s`、实时 PHY RX 峰值 `60.36 Mbps`、`0` USB/MIC/TX 错误、`0` RTO）；后续可在 `FireflyWireless.app` 中集成图形密码配网面板。
 3. **存储与构建收敛评估**：
    - 按 `.agent/consolidation-plan.md` 评估 `inputs/macos-15.8.3/` 中 `ota/` 与 `SharedSupport.dmg`（各 15 GiB）是否仅保留一份或冷备至外部存储。
 
