@@ -3,10 +3,10 @@
 .agent-tmp/
 
 # Local Build & Reference Trees
-build/
-inputs/
-refs/
-inventory/
+/build/
+/inputs/
+/refs/
+/inventory/
 
 # Compiled Binaries, Images & Logs
 *.img

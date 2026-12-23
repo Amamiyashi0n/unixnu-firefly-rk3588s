@@ -1,0 +1,420 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# Clean zero-clutter data-driven cross-compiler for Firefly macOS Sequoia userspace packages.
+# Profiles: core (15 essential daemons/benches/apps) | e2e (17 cdev suites) | studios (49 coverage apps) | all (81) | <target...>
+set -euo pipefail
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")/../lib" && pwd)/common.sh"
+
+TARGET="${1:-all}"
+SDK_PATH="$(find_macos_sdk)"
+init_scratch
+
+# --- Target Profiles ---
+CORE_TARGETS=(
+  FireflyWireless FireflyMonitor FireflyVision FireflyAudioStudio
+  FireflyMediaForge FireflyControlDeck FireflyEdgeServer
+  firefly-adbd firefly-netd firefly-net-bench
+  firefly-wifi-scan firefly-wifi-sta firefly-wireless-bench
+  firefly-gmac-bench firefly-usb-bench firefly-drivers-e2e
+)
+
+E2E_TARGETS=(
+  firefly-fabric-e2e firefly-cdev-mmap-e2e firefly-iommu-kqueue-e2e
+  firefly-pmucru-ioctl-e2e firefly-gicphy-iov-e2e firefly-emmcphy-atgcd-e2e
+  firefly-sramcpu-vmdup-e2e firefly-vodphy-sig-e2e firefly-vopusb-poll-e2e
+  firefly-gpuaud-vnode-e2e firefly-pvtmcap-full32-e2e firefly-mipivi64-e2e
+  firefly-usbsys64-e2e firefly-phpaud64-e2e firefly-crupll64-e2e
+  firefly-pinnoc64-e2e firefly-gictmr64-e2e
+)
+
+STUDIO_TARGETS=(
+  FireflyGicTmr64Studio FireflyPinNoc64Studio FireflyCruPll64Studio FireflyPhpAud64Studio
+  FireflyUsbSys64Studio FireflyMipiVi64Studio FireflyPvtmCodecStudio FireflyGpuAudStudio
+  FireflyVopUsbStudio FireflyVoDphyStudio FireflySramStudio FireflyEmmcStudio
+  FireflyGicStudio FireflyPmuStudio FireflyIommuStudio FireflyKernelStudio
+  FireflyFabricStudio FireflySiliconStudio FireflyMaritimeStudio FireflyDispatchStudio
+  FireflyBroadcastStudio FireflyCinemaStudio FireflyLithoStudio FireflyCortexStudio
+  FireflyGridStudio FireflyRoboticsStudio FireflyAeroStudio FireflyOceanStudio
+  FireflyAstroStudio FireflyClimateStudio FireflyMaterialsStudio FireflyBioChemStudio
+  FireflyOrbitStudio FireflySeismicStudio FireflyAcousticStudio FireflyPlasmaStudio
+  FireflyPhotonicsStudio FireflyQuantumStudio FireflyLatticeStudio FireflyDynamicsStudio
+  FireflySpatialStudio FireflySemanticStudio FireflyScriptStudio FireflyRenderStudio
+  FireflySignalLab FireflyNeuralForge FireflyVaultHub FireflyReportStudio FireflyBenchLab
+)
+
+ALL_TARGETS=("${STUDIO_TARGETS[@]}" "${CORE_TARGETS[@]}" "${E2E_TARGETS[@]}")
+
+# --- Compilation Helpers (exact flag parity with historical recipes) ---
+resolve_app_dir() {
+  local name="$1"
+  if [ -d "$REPO_ROOT/platform/apps/core/$name" ]; then
+    printf '%s\n' "$REPO_ROOT/platform/apps/core/$name"
+  else
+    printf '%s\n' "$REPO_ROOT/platform/apps/studios/$name"
+  fi
+}
+
+build_mm_app() {
+  local name="$1"; shift
+  local app_dir
+  app_dir="$(resolve_app_dir "$name")"
+  "$FIREFLY_LLVM_CLANG" --driver-mode=g++ \
+    -target arm64e-apple-macos15.0 -isysroot "$SDK_PATH" \
+    "$@" \
+    -Wl,-syslibroot,"$FIREFLY_SDK_STUBS" \
+    -Wl,-F,"$FIREFLY_SDK_STUBS/System/Library/Frameworks" \
+    -Wl,-L,"$FIREFLY_SDK_STUBS/usr/lib" \
+    -std=gnu++20 -fobjc-arc -fno-exceptions -fno-objc-exceptions -fno-rtti -fno-unwind-tables -fno-asynchronous-unwind-tables -Oz -g0 \
+    -Wall -Wextra -Wno-deprecated-declarations \
+    -stdlib=libc++ -lc++abi -B"$FIREFLY_CLT_BIN" \
+    -Wl,-dead_strip -Wl,-adhoc_codesign -Wl,-S -Wl,-x \
+    -framework AppKit -framework Foundation -framework CoreFoundation \
+    -framework Metal -framework QuartzCore -framework IOSurface \
+    -framework CoreGraphics -framework ImageIO -framework IOKit \
+    "$app_dir/$name.mm" \
+    -o "$FIREFLY_SCRATCH/$name"
+}
+
+build_c_bin() {
+  local arch="$1" pkg_rel="$2" name="$3"; shift 3
+  "$FIREFLY_LLVM_CLANG" \
+    -target "${arch}-apple-macos15.0" -isysroot "$SDK_PATH" \
+    -Wl,-syslibroot,"$FIREFLY_SDK_STUBS" -Wl,-L,"$FIREFLY_SDK_STUBS/usr/lib" \
+    -std=gnu11 -fno-unwind-tables -fno-asynchronous-unwind-tables -Oz -g0 -Wall -Wextra -B"$FIREFLY_CLT_BIN" \
+    -Wl,-dead_strip -Wl,-adhoc_codesign -Wl,-S -Wl,-x \
+    "$@" \
+    "$REPO_ROOT/platform/drivers/$pkg_rel/$name.c" \
+    -o "$FIREFLY_SCRATCH/$name"
+}
+
+build_one() {
+  local name="$1"
+  case "$name" in
+    # Group A: arm64e Aqua apps with -framework Security
+    FireflyGicTmr64Studio|FireflyPinNoc64Studio|FireflyCruPll64Studio|FireflyPhpAud64Studio|\
+    FireflyUsbSys64Studio|FireflyMipiVi64Studio|FireflyPvtmCodecStudio|FireflyGpuAudStudio|\
+    FireflyVopUsbStudio|FireflyVoDphyStudio|FireflySramStudio|FireflyEmmcStudio|\
+    FireflyGicStudio|FireflyPmuStudio|FireflyIommuStudio|FireflyKernelStudio|\
+    FireflyFabricStudio|FireflySiliconStudio|FireflyMaritimeStudio|FireflyDispatchStudio|\
+    FireflyBroadcastStudio|FireflyCinemaStudio|FireflyLithoStudio)
+      build_mm_app "$name" -framework Security
+      ;;
+    # Group B: arm64e Aqua apps with libxml2 include
+    FireflyRoboticsStudio|FireflyPlasmaStudio)
+      build_mm_app "$name" -I"$SDK_PATH/usr/include/libxml2"
+      ;;
+    # Group C: arm64e Aqua apps with CoreAudio + pthread
+    FireflySignalLab|FireflyAudioStudio)
+      build_mm_app "$name" -lpthread -framework CoreAudio
+      ;;
+    # Group D: arm64e Aqua app with pthread
+    FireflyEdgeServer)
+      build_mm_app "$name" -lpthread
+      ;;
+    # Group E: Standard arm64e Aqua apps
+    FireflyCortexStudio|FireflyGridStudio|FireflyAeroStudio|FireflyOceanStudio|\
+    FireflyAstroStudio|FireflyClimateStudio|FireflyMaterialsStudio|FireflyBioChemStudio|\
+    FireflyOrbitStudio|FireflySeismicStudio|FireflyAcousticStudio|FireflyPhotonicsStudio|\
+    FireflyQuantumStudio|FireflyLatticeStudio|FireflyDynamicsStudio|FireflySpatialStudio|\
+    FireflySemanticStudio|FireflyScriptStudio|FireflyRenderStudio|FireflyNeuralForge|\
+    FireflyVaultHub|FireflyReportStudio|FireflyBenchLab|FireflyControlDeck|\
+    FireflyMediaForge|FireflyVision|FireflyMonitor|FireflyWireless)
+      build_mm_app "$name"
+      ;;
+    # Group F: arm64/arm64e C daemons & wireless tools
+    firefly-wifi-scan|firefly-wireless-bench) build_c_bin arm64 core/Rk3588Wireless "$name" ;;
+    firefly-wifi-sta)
+      build_c_bin arm64e core/Rk3588Wireless "$name" \
+        -Wl,-F,"$FIREFLY_SDK_STUBS/System/Library/Frameworks" -framework CoreFoundation -lpthread
+      ;;
+    firefly-adbd)                             build_c_bin arm64 core/Rk3588UsbAdb "$name" ;;
+    # Group G: Networking daemon & bench
+    firefly-netd)
+      build_c_bin arm64e core/Rk3588Net "$name" \
+        -Wl,-F,"$FIREFLY_SDK_STUBS/System/Library/Frameworks" -framework CoreFoundation
+      ;;
+    firefly-net-bench)
+      "$FIREFLY_LLVM_CLANG" --driver-mode=g++ \
+        -target arm64e-apple-macos15.0 -isysroot "$SDK_PATH" \
+        -Wl,-syslibroot,"$FIREFLY_SDK_STUBS" \
+        -Wl,-F,"$FIREFLY_SDK_STUBS/System/Library/Frameworks" \
+        -Wl,-L,"$FIREFLY_SDK_STUBS/usr/lib" \
+        -std=gnu++20 -fobjc-arc -fno-exceptions -fno-objc-exceptions -fno-rtti -fno-unwind-tables -fno-asynchronous-unwind-tables -Oz -g0 \
+        -Wall -Wextra -Wno-deprecated-declarations \
+        -stdlib=libc++ -lc++abi -B"$FIREFLY_CLT_BIN" \
+        -Wl,-dead_strip -Wl,-adhoc_codesign -Wl,-S -Wl,-x \
+        -framework Foundation -framework CoreFoundation \
+        "$REPO_ROOT/platform/drivers/core/Rk3588Net/firefly-net-bench.mm" \
+        -o "$FIREFLY_SCRATCH/firefly-net-bench"
+      ;;
+    # Group H: arm64e C hardware benchmarks & /dev/rk* E2E suites
+    firefly-gmac-bench)         build_c_bin arm64e core/Rk3588Gmac1 "$name" ;;
+    firefly-usb-bench)          build_c_bin arm64e core/Rk3588UsbHost "$name" ;;
+    firefly-drivers-e2e)        build_c_bin arm64e telemetry/Rk3588BoardIo "$name" ;;
+    firefly-fabric-e2e)         build_c_bin arm64e telemetry/Rk3588SysFabric "$name" ;;
+    firefly-cdev-mmap-e2e)      build_c_bin arm64e telemetry/Rk3588NocQos "$name" ;;
+    firefly-iommu-kqueue-e2e)   build_c_bin arm64e telemetry/Rk3588IommuCru "$name" ;;
+    firefly-pmucru-ioctl-e2e)   build_c_bin arm64e telemetry/Rk3588PmuCru "$name" ;;
+    firefly-gicphy-iov-e2e)     build_c_bin arm64e telemetry/Rk3588GicPinPhy "$name" ;;
+    firefly-emmcphy-atgcd-e2e)  build_c_bin arm64e telemetry/Rk3588EmmcPhyGrf "$name" ;;
+    firefly-sramcpu-vmdup-e2e)  build_c_bin arm64e telemetry/Rk3588SramCpuTopo "$name" ;;
+    firefly-vodphy-sig-e2e)     build_c_bin arm64e telemetry/Rk3588VoDphyClk "$name" ;;
+    firefly-vopusb-poll-e2e)    build_c_bin arm64e telemetry/Rk3588VopUsbDisp "$name" ;;
+    firefly-gpuaud-vnode-e2e)   build_c_bin arm64e telemetry/Rk3588GpuAudSpi "$name" ;;
+    firefly-pvtmcap-full32-e2e) build_c_bin arm64e telemetry/Rk3588PvtmCodecCap "$name" ;;
+    firefly-mipivi64-e2e)       build_c_bin arm64e telemetry/Rk3588MipiDispVi64 "$name" ;;
+    firefly-usbsys64-e2e)       build_c_bin arm64e telemetry/Rk3588UsbSysBus64 "$name" ;;
+    firefly-phpaud64-e2e)       build_c_bin arm64e telemetry/Rk3588PhpAudPwr64 "$name" ;;
+    firefly-crupll64-e2e)       build_c_bin arm64e telemetry/Rk3588CruPllClk64 "$name" ;;
+    firefly-pinnoc64-e2e)       build_c_bin arm64e telemetry/Rk3588PinNocDdr64 "$name" ;;
+    firefly-gictmr64-e2e)       build_c_bin arm64e telemetry/Rk3588GicTmrWdt64 "$name" ;;
+    *)
+      echo "Unknown target: $name (profiles: core, e2e, studios, all; or any package target name)" >&2
+      exit 2
+      ;;
+  esac
+}
+
+case "$TARGET" in
+  all)     TARGETS=("${ALL_TARGETS[@]}") ;;
+  core)    TARGETS=("${CORE_TARGETS[@]}") ;;
+  e2e)     TARGETS=("${E2E_TARGETS[@]}") ;;
+  studios) TARGETS=("${STUDIO_TARGETS[@]}") ;;
+  *)       TARGETS=("$@") ;;
+esac
+
+for t in "${TARGETS[@]}"; do
+  echo "[build-userland] Compiling $t -> ephemeral scratch..."
+  build_one "$t"
+done
+
+python3 - "$REPO_ROOT" "$FIREFLY_SCRATCH" "${TARGETS[@]}" <<'PY'
+import hashlib, importlib.util, json, struct, subprocess, sys
+from pathlib import Path
+
+root = Path(sys.argv[1])
+scratch = Path(sys.argv[2])
+targets = sys.argv[3:]
+
+def calc_cdhash(b: bytes) -> str:
+    _, _, _, _, ncmds = struct.unpack_from("<IIIII", b, 0)
+    off, cs_off = 32, 0
+    for _ in range(ncmds):
+        cmd, sz = struct.unpack_from("<II", b, off)
+        if cmd == 0x1d:
+            cs_off = struct.unpack_from("<I", b, off + 8)[0]
+            break
+        off += sz
+    assert cs_off > 0
+    _, _, cnt = struct.unpack_from(">III", b, cs_off)
+    for i in range(cnt):
+        _, so = struct.unpack_from(">II", b, cs_off + 12 + i * 8)
+        p = cs_off + so
+        cm, cl = struct.unpack_from(">II", b, p)
+        if cm == 0xfade0c02 and b[p + 37] == 2:
+            return hashlib.sha256(b[p:p+cl]).hexdigest()[:40]
+    raise RuntimeError("Missing SHA-256 CodeDirectory")
+
+spec = importlib.util.spec_from_file_location("aad", str(root / "build/sequoia-xnu/tree-sequoia-clean/scripts/addon-add-dir.py"))
+aad = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(aad)
+addon_path = root / "build/sequoia-metal/plugin-macos/NativeMaliMetal.gpuaddon"
+cd_path = root / "build/sequoia-metal/plugin-macos/cdhashes.json"
+
+files = aad.read(str(addon_path))
+cd_map = json.loads(cd_path.read_text())
+
+def put_file(name: str, mode: int, data: bytes):
+    global files
+    files = [(n, m & 0o777, b) for (n, m, b) in files if n != name] + [(name, mode, data)]
+
+for t in targets:
+    data = (scratch / t).read_bytes()
+    h = calc_cdhash(data)
+    cd_map[t] = h
+    put_file(f"GPUBundles/NativeMaliMetal.bundle/Contents/MacOS/{t}", 0o755, data)
+    plist_src = root / "platform/apps/core" / t / "Info.plist"
+    if not plist_src.is_file():
+        plist_src = root / "platform/apps/studios" / t / "Info.plist"
+    if t.startswith("Firefly") and plist_src.is_file():
+        put_file(f"GPUBundles/NativeMaliMetal.bundle/Contents/Resources/{t}-Info.plist", 0o644, plist_src.read_bytes())
+    elif t == "firefly-netd":
+        ld_src = root / "platform/drivers/core/Rk3588Net/org.unixnu.firefly.netd.plist"
+        put_file("GPUBundles/NativeMaliMetal.bundle/Contents/Resources/org.unixnu.firefly.netd.plist", 0o644, ld_src.read_bytes())
+    print(f"  [OK] {t}: {len(data)} B, CDHash={h}")
+
+SETUP_APPS = [
+    ("FireflyGicTmr64Studio", "firefly-gictmr64-studio", "firefly-gictmr64-e2e"),
+    ("FireflyPinNoc64Studio", "firefly-pinnoc64-studio", "firefly-pinnoc64-e2e"),
+    ("FireflyCruPll64Studio", "firefly-crupll64-studio", "firefly-crupll64-e2e"),
+    ("FireflyPhpAud64Studio", "firefly-phpaud64-studio", "firefly-phpaud64-e2e"),
+    ("FireflyUsbSys64Studio", "firefly-usbsys64-studio", "firefly-usbsys64-e2e"),
+    ("FireflyMipiVi64Studio", "firefly-mipivi64-studio", "firefly-mipivi64-e2e"),
+    ("FireflyPvtmCodecStudio", "firefly-pvtmcodec-studio", "firefly-pvtmcap-full32-e2e"),
+    ("FireflyGpuAudStudio", "firefly-gpuaud-studio", "firefly-gpuaud-vnode-e2e"),
+    ("FireflyVopUsbStudio", "firefly-vopusb-studio", "firefly-vopusb-poll-e2e"),
+    ("FireflyVoDphyStudio", "firefly-vodphy-studio", "firefly-vodphy-sig-e2e"),
+    ("FireflySramStudio", "firefly-sram-studio", "firefly-sramcpu-vmdup-e2e"),
+    ("FireflyEmmcStudio", "firefly-emmc-studio", "firefly-emmcphy-atgcd-e2e"),
+    ("FireflyGicStudio", "firefly-gic-studio", "firefly-gicphy-iov-e2e"),
+    ("FireflyPmuStudio", "firefly-pmu-studio", "firefly-pmucru-ioctl-e2e"),
+    ("FireflyIommuStudio", "firefly-iommu-studio", "firefly-iommu-kqueue-e2e"),
+    ("FireflyKernelStudio", "firefly-kernel-studio", "firefly-cdev-mmap-e2e"),
+    ("FireflyFabricStudio", "firefly-fabric-studio", "firefly-fabric-e2e"),
+    ("FireflySiliconStudio", "firefly-silicon-studio", None),
+    ("FireflyMaritimeStudio", "firefly-maritime-studio", None),
+    ("FireflyDispatchStudio", "firefly-dispatch-studio", None),
+    ("FireflyBroadcastStudio", "firefly-broadcast-studio", None),
+    ("FireflyCinemaStudio", "firefly-cinema-studio", None),
+    ("FireflyLithoStudio", "firefly-litho-studio", None),
+    ("FireflyCortexStudio", "firefly-cortex-studio", None),
+    ("FireflyGridStudio", "firefly-grid-studio", None),
+    ("FireflyRoboticsStudio", "firefly-robotics-studio", None),
+    ("FireflyAeroStudio", "firefly-aero-studio", None),
+    ("FireflyOceanStudio", "firefly-ocean-studio", None),
+    ("FireflyAstroStudio", "firefly-astro-studio", None),
+    ("FireflyClimateStudio", "firefly-climate-studio", None),
+    ("FireflyMaterialsStudio", "firefly-materials-studio", None),
+    ("FireflyBioChemStudio", "firefly-biochem-studio", None),
+    ("FireflyOrbitStudio", "firefly-orbit-studio", None),
+    ("FireflySeismicStudio", "firefly-seismic-studio", None),
+    ("FireflyAcousticStudio", "firefly-acoustic-studio", None),
+    ("FireflyPlasmaStudio", "firefly-plasma-studio", None),
+    ("FireflyPhotonicsStudio", "firefly-photonics-studio", None),
+    ("FireflyQuantumStudio", "firefly-quantum-studio", None),
+    ("FireflyLatticeStudio", "firefly-lattice-studio", None),
+    ("FireflyDynamicsStudio", "firefly-dynamics-studio", None),
+    ("FireflySpatialStudio", "firefly-spatial-studio", None),
+    ("FireflySemanticStudio", "firefly-semantic-studio", None),
+    ("FireflyScriptStudio", "firefly-script-studio", None),
+    ("FireflyRenderStudio", "firefly-render-studio", None),
+    ("FireflySignalLab", "firefly-signal-lab", None),
+    ("FireflyNeuralForge", "firefly-neural-forge", None),
+    ("FireflyVaultHub", "firefly-vault-hub", None),
+    ("FireflyReportStudio", "firefly-report-studio", None),
+    ("FireflyBenchLab", "firefly-bench-lab", None),
+    ("FireflyEdgeServer", "firefly-edge-server", None),
+    ("FireflyControlDeck", "firefly-control-deck", None),
+    ("FireflyMediaForge", "firefly-media-forge", None),
+    ("FireflyAudioStudio", "firefly-audio-studio", None),
+    ("FireflyVision", "firefly-vision", None),
+    ("FireflyMonitor", "firefly-monitor", None),
+]
+
+STANDALONE_BINS = [
+    "firefly-gmac-bench", "firefly-usb-bench", "firefly-drivers-e2e",
+    "firefly-netd", "firefly-net-bench", "firefly-wifi-sta",
+]
+
+setup_map = {n: (m & 0o777, b) for (n, m, b) in files}
+if "desktop/setup.sh" in setup_map:
+    s_mode, s_bytes = setup_map["desktop/setup.sh"]
+    s_txt = s_bytes.decode("utf-8").replace(
+        "/bin/cp -f /Library/GPUBundles/NativeMaliMetal.bundle/Contents/MacOS/firefly-adbd",
+        "/bin/cp -X -f /Library/GPUBundles/NativeMaliMetal.bundle/Contents/MacOS/firefly-adbd"
+    )
+    net_marker = "# --- FIREFLY_PROBE_220_NET_STACK ---"
+    net_end = "# --- END_FIREFLY_PROBE_220_NET_STACK ---"
+    block_lines = [net_marker]
+    for app, cli, e2e in SETUP_APPS:
+        block_lines.extend([
+            f"/bin/mkdir -p /Applications/{app}.app/Contents/MacOS 2>/dev/null || true",
+            f"/bin/cp -X -f /Library/GPUBundles/NativeMaliMetal.bundle/Contents/MacOS/{app} /Applications/{app}.app/Contents/MacOS/{app} 2>/dev/null || true",
+            f"/bin/chmod 0755 /Applications/{app}.app/Contents/MacOS/{app} 2>/dev/null || true",
+            f"/bin/cp -X -f /Library/GPUBundles/NativeMaliMetal.bundle/Contents/Resources/{app}-Info.plist /Applications/{app}.app/Contents/Info.plist 2>/dev/null || true",
+            f"/bin/chmod 0644 /Applications/{app}.app/Contents/Info.plist 2>/dev/null || true",
+            f"/bin/ln -sf /Applications/{app}.app/Contents/MacOS/{app} /usr/local/bin/{cli}",
+        ])
+        if e2e:
+            block_lines.append(f"/bin/ln -sf /Library/GPUBundles/NativeMaliMetal.bundle/Contents/MacOS/{e2e} /usr/local/bin/{e2e}")
+    for bname in STANDALONE_BINS:
+        block_lines.append(f"/bin/ln -sf /Library/GPUBundles/NativeMaliMetal.bundle/Contents/MacOS/{bname} /usr/local/bin/{bname}")
+    block_lines.extend([
+        "/bin/cp -X -f /Library/GPUBundles/NativeMaliMetal.bundle/Contents/Resources/org.unixnu.firefly.netd.plist /Library/LaunchDaemons/org.unixnu.firefly.netd.plist 2>/dev/null || true",
+        "/usr/sbin/chown root:wheel /Library/LaunchDaemons/org.unixnu.firefly.netd.plist 2>/dev/null || true",
+        "/bin/chmod 0644 /Library/LaunchDaemons/org.unixnu.firefly.netd.plist 2>/dev/null || true",
+        "if ! /bin/ps ax -o comm= | /usr/bin/grep -q 'firefly-netd'; then",
+        "  /Library/GPUBundles/NativeMaliMetal.bundle/Contents/MacOS/firefly-netd >/private/var/tmp/firefly-netd.log 2>&1 </dev/null &",
+        "fi",
+        net_end,
+    ])
+    net_block = "\n".join(block_lines)
+    if net_marker in s_txt and net_end in s_txt:
+        i0 = s_txt.index(net_marker)
+        i1 = s_txt.index(net_end) + len(net_end)
+        s_txt = s_txt[:i0] + net_block + s_txt[i1:]
+    else:
+        s_txt = s_txt.replace("echo DESKTOP_ADMIN_OK", net_block + "\necho DESKTOP_ADMIN_OK")
+    put_file("desktop/setup.sh", s_mode, s_txt.encode("utf-8"))
+
+clt = Path("/opt/unixnu-linux/CommandLineTools/usr/bin")
+def parse_cs_meta(b: bytes):
+    cpusub, ft, nc = struct.unpack_from("<III", b, 8)
+    off = 32; cs_off = 0; cs_sz = 0; t_off = 0; t_sz = 0
+    for _ in range(nc):
+        cmd, sz = struct.unpack_from("<II", b, off)
+        if cmd == 0x19 and b[off+8:off+24].split(b"\x00", 1)[0] == b"__TEXT":
+            t_off, t_sz = struct.unpack_from("<QQ", b, off + 40)
+        elif cmd == 0x1d:
+            cs_off, cs_sz = struct.unpack_from("<II", b, off + 8)
+        off += sz
+    return cpusub, ft, t_off, t_sz, cs_off, cs_sz
+
+def build_ld64_adhoc_cs(code_b: bytes, ident: str, exec_base: int, exec_lim: int, exec_flags: int, alloc_sz: int) -> bytes:
+    clim = len(code_b)
+    nslots = (clim + 4095) // 4096
+    idb = ident.encode("utf-8") + b"\x00"
+    idoff = 88
+    hoff = idoff + len(idb)
+    cdlen = hoff + nslots * 32
+    sblen = 20 + cdlen
+    assert sblen <= alloc_sz
+    hashes = b"".join(hashlib.sha256(code_b[i*4096:min((i+1)*4096, clim)]).digest() for i in range(nslots))
+    sb = struct.pack(">IIIII", 0xfade0cc0, sblen, 1, 0, 20)
+    cd = struct.pack(">IIIIIIIIIBBBBIIIIQQQQ", 0xfade0c02, cdlen, 0x20400, 0x20002, hoff, idoff, 0, nslots, clim, 32, 2, 0, 12, 0, 0, 0, 0, 0, exec_base, exec_lim, exec_flags)
+    raw = sb + cd + idb + hashes
+    return raw + bytes(alloc_sz - len(raw))
+
+STRIP_BINS = (
+    [a for a, _, _ in SETUP_APPS]
+    + [e for _, _, e in SETUP_APPS if e]
+    + STANDALONE_BINS
+    + [
+        "FireflyWireless", "FireflyPlayer",
+        "firefly-wifi-scan", "firefly-wireless-bench", "firefly-adbd",
+        "firefly-4k-codec-bench", "firefly-hdr10-vt-bench", "firefly-avfoundation-bench",
+        "firefly-venc-bench", "firefly-vdec-bench", "firefly-av1d-bench",
+        "mali-vk-bench", "firefly-avf-pure-client", "firefly-iep-bench",
+        "firefly-rga2-bench", "firefly-dma-bench", "firefly-jpegd-bench",
+        "firefly-vpu-bench", "firefly-rga-bench", "firefly-npu-bench", "firefly-audio-bench",
+    ]
+)
+
+fmap = {n: (m, b) for (n, m, b) in files}
+for bk in STRIP_BINS:
+    dest = f"GPUBundles/NativeMaliMetal.bundle/Contents/MacOS/{bk}"
+    if dest not in fmap:
+        continue
+    _, orig = fmap[dest]
+    csub, _, _, _, _, _ = parse_cs_meta(orig)
+    arch = "arm64e" if (csub & 0xff) == 2 else "arm64"
+    pin = scratch / f"{bk}.orig"; pst = scratch / f"{bk}.st"; pal = scratch / f"{bk}.al"
+    pin.write_bytes(orig)
+    subprocess.check_call([str(clt / "strip"), "-u", "-r", "-o", str(pst), str(pin)], stderr=subprocess.DEVNULL)
+    st_len = pst.stat().st_size
+    est = (st_len + 4095) // 4096 + 2
+    asz = ((20 + 88 + len(bk) + 1 + est * 32) + 15) & ~15
+    subprocess.check_call([str(clt / "codesign_allocate"), "-i", str(pst), "-a", arch, str(asz), "-o", str(pal)], stderr=subprocess.DEVNULL)
+    alb = pal.read_bytes()
+    _, ft2, to2, ts2, cso2, css2 = parse_cs_meta(alb)
+    signed = alb[:cso2] + build_ld64_adhoc_cs(alb[:cso2], bk, to2, ts2, 1 if ft2 == 2 else 0, css2)
+    if len(signed) + 512 < len(orig):
+        nh = calc_cdhash(signed)
+        cd_map[bk] = nh
+        put_file(dest, 0o755, signed)
+        print(f"[build-userland] Stripped LC_SYMTAB & re-signed {bk}: {len(orig)} -> {len(signed)} B (saved {len(orig)-len(signed)} B, cdhash={nh[:12]}...)")
+
+cd_path.write_text(json.dumps(cd_map, indent=2) + "\n")
+aad.write(str(addon_path), files)
+print(f"[build-userland] Updated NativeMaliMetal.gpuaddon ({len(files)} entries, {addon_path.stat().st_size} B)")
+PY
