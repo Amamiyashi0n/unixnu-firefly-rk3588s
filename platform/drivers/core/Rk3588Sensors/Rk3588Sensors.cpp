@@ -478,6 +478,43 @@ uint32_t probeRk8602Locked(bool ensureMin825Mv) {
 }
 
 unsigned decodeBcd(uint8_t v) { return (v & 0x0fu) + ((v >> 4) * 10u); }
+uint8_t encodeBcd(unsigned v) { return static_cast<uint8_t>(((v / 10u) << 4) | (v % 10u)); }
+
+bool writeHym8563Locked(int64_t epochSec) {
+  if (epochSec < 1700000000LL || epochSec > 4102444799LL) return false;
+  const int64_t days = epochSec / 86400LL;
+  const unsigned rem = static_cast<unsigned>(epochSec % 86400LL);
+  const unsigned hour = rem / 3600u;
+  const unsigned min  = (rem % 3600u) / 60u;
+  const unsigned sec  = rem % 60u;
+  const unsigned wday = static_cast<unsigned>((days + 4LL) % 7LL); // 1970-01-01 was Thursday (4)
+  // Howard Hinnant civil_from_days (pure integer, valid 2000..2099)
+  const int64_t z   = days + 719468LL;
+  const int64_t era = (z >= 0 ? z : z - 146096LL) / 146097LL;
+  const unsigned doe = static_cast<unsigned>(z - era * 146097LL);
+  const unsigned yoe = (doe - doe / 1460u + doe / 36524u - doe / 146096u) / 365u;
+  const int64_t y   = static_cast<int64_t>(yoe) + era * 400LL;
+  const unsigned doy = doe - (365u * yoe + yoe / 4u - yoe / 100u);
+  const unsigned mp  = (5u * doy + 2u) / 153u;
+  const unsigned day = doy - (153u * mp + 2u) / 5u + 1u;
+  const unsigned mon = mp + (mp < 10u ? 3u : -9u);
+  const unsigned year = static_cast<unsigned>(y + (mon <= 2u ? 1LL : 0LL));
+  if (year < 2000u || year > 2099u) return false;
+
+  const uint8_t regs[7] = {
+    static_cast<uint8_t>(encodeBcd(sec) & 0x7fu), // clear VL bit 7
+    encodeBcd(min),
+    encodeBcd(hour),
+    encodeBcd(day),
+    static_cast<uint8_t>(wday & 0x07u),
+    encodeBcd(mon), // century bit 7 = 0 => 2000..2099
+    encodeBcd(year - 2000u),
+  };
+  for (unsigned i = 0; i < 7u; ++i) {
+    if (!i2c2WriteRegLocked(0x51, static_cast<uint8_t>(0x02u + i), regs[i])) return false;
+  }
+  return true;
+}
 
 bool readHym8563Locked() {
   uint8_t b[7] = {};
@@ -493,30 +530,43 @@ bool readHym8563Locked() {
   if (mon < 1 || mon > 12 || day < 1 || day > 31 || hour > 23 || min > 59 || sec > 59) return false;
 
   static bool gCalendarSeeded = false;
+  static int64_t gLastRtcWriteSec = 0;
   if (gSensorLock) IOLockLock(gSensorLock);
   snprintf(gRtcIso, sizeof gRtcIso, "%04u-%02u-%02uT%02u:%02u:%02uZ%s",
            year, mon, day, hour, min, sec, vlLow ? "(VL)" : "");
   gRtcValid = true;
   if (gSensorLock) IOLockUnlock(gSensorLock);
 
+  int64_t y = static_cast<int64_t>(year) - (mon <= 2 ? 1 : 0);
+  const int64_t era = (y >= 0 ? y : y - 399) / 400;
+  const unsigned yoe = static_cast<unsigned>(y - era * 400);
+  const unsigned doy = (153u * (mon + (mon > 2 ? -3u : 9u)) + 2u) / 5u + day - 1u;
+  const unsigned doe = yoe * 365u + yoe / 4u - yoe / 100u + doy;
+  const int64_t days = era * 146097LL + static_cast<int64_t>(doe) - 719468LL;
+  const int64_t epochSec = days * 86400LL + static_cast<int64_t>(hour) * 3600LL +
+                           static_cast<int64_t>(min) * 60LL + static_cast<int64_t>(sec);
+  clock_sec_t curSec = 0;
+  clock_usec_t curUsec = 0;
+  clock_get_calendar_microtime(&curSec, &curUsec);
+
   if (!vlLow && year >= 2024 && !gCalendarSeeded) {
-    int64_t y = static_cast<int64_t>(year) - (mon <= 2 ? 1 : 0);
-    const int64_t era = (y >= 0 ? y : y - 399) / 400;
-    const unsigned yoe = static_cast<unsigned>(y - era * 400);
-    const unsigned doy = (153u * (mon + (mon > 2 ? -3u : 9u)) + 2u) / 5u + day - 1u;
-    const unsigned doe = yoe * 365u + yoe / 4u - yoe / 100u + doy;
-    const int64_t days = era * 146097LL + static_cast<int64_t>(doe) - 719468LL;
-    const int64_t epochSec = days * 86400LL + static_cast<int64_t>(hour) * 3600LL +
-                             static_cast<int64_t>(min) * 60LL + static_cast<int64_t>(sec);
-    clock_sec_t curSec = 0;
-    clock_usec_t curUsec = 0;
-    clock_get_calendar_microtime(&curSec, &curUsec);
     if (curSec < 1700000000 && epochSec >= 1700000000LL) {
       clock_set_calendar_microtime(static_cast<clock_sec_t>(epochSec), 0);
+      curSec = static_cast<clock_sec_t>(epochSec);
       printf("rk3588-sensors: seeded XNU calendar clock from HYM8563 RTC -> %s (epoch=%lld)\n",
              gRtcIso, static_cast<long long>(epochSec));
     }
     gCalendarSeeded = true;
+  } else if (curSec >= 1700000000) {
+    // Auto-sync XNU wall clock (e.g. NTP/timed/date) back to HYM8563 hardware RTC when drift > 5s
+    const int64_t diff = static_cast<int64_t>(curSec) - epochSec;
+    const int64_t absDiff = diff >= 0 ? diff : -diff;
+    if ((vlLow || absDiff > 5LL) && (gLastRtcWriteSec == 0 || (static_cast<int64_t>(curSec) - gLastRtcWriteSec) >= 60LL || static_cast<int64_t>(curSec) < gLastRtcWriteSec)) {
+      if (writeHym8563Locked(static_cast<int64_t>(curSec))) {
+        gLastRtcWriteSec = static_cast<int64_t>(curSec);
+        gCalendarSeeded = true;
+      }
+    }
   }
   return true;
 }

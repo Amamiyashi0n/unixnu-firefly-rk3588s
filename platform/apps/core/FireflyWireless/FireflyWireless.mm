@@ -124,6 +124,15 @@ struct WirelessDashboardState {
 
   Wpa2CryptoMetrics crypto;
   bool              privacyMaskNeighbors;
+  bool              interactiveUi;
+  bool              staOnline;
+  char              staSsid[64];
+  char              staIp[32];
+  char              staIfname[16];
+  char              staBand[16];
+  uint32_t          staChannel;
+  uint32_t          staBwMhz;
+  int32_t           staRssi;
   double            spectrumFps;
 };
 
@@ -942,9 +951,10 @@ static void renderFullWirelessWindowToContext(CGContextRef ctx, CGFloat winW, CG
   CGContextFillRect(ctx, CGRectMake(0.0, hdrY, winW, hdrH));
 
   NSString *hdrTitle = [NSString stringWithFormat:
-      @"FIREFLY RK3588S WIRELESS & BLUETOOTH CONTROL CENTER   |   RTL8821CU (0bda:c820 @ OHCI1)   |   FW v%u.%u (0x%04x)   |   USB %u txns (0 err)",
+      @"FIREFLY RK3588S WIRELESS & BLUETOOTH CONTROL CENTER   |   RTL8821CU (0bda:c820 @ %s)   |   FW v%u.%u (0x%04x)   |   USB %u txns (%u err)",
+      (st->hwInfo.ohci_rev == 0x20u) ? "EHCI1 480M" : "OHCI1 12M",
       st->hwInfo.wl_fw_ver, st->hwInfo.wl_fw_subver, st->hwInfo.wl_mcufw_ctrl,
-      st->hwInfo.ctrl_xfers + st->hwInfo.pipe_xfers];
+      st->hwInfo.ctrl_xfers + st->hwInfo.pipe_xfers, st->hwInfo.xfer_errors];
   drawTextLine(ctx, hdrTitle, 18.0, hdrY + 30.0, 12.5, true, 0.45, 0.88, 1.00);
 
   NSString *staBadge = @"RFE Type-2 Shared-Antenna PTA Coex Active";
@@ -955,10 +965,10 @@ static void renderFullWirelessWindowToContext(CGContextRef ctx, CGFloat winW, CG
       NSString *stStr = sj[@"state"];
       if ([stStr isEqualToString:@"connected"]) {
         NSString *ipShow = st->privacyMaskNeighbors ? @"LAN-DHCP" : (sj[@"ip"] ?: @"-");
-        staBadge = [NSString stringWithFormat:@"STA ONLINE (%@ %@ ch%@ %@ dBm ip=%@ up=%@s rx=%@kbps err=%@)",
-                    sj[@"ifname"] ?: @"utun", sj[@"band"] ?: @"5GHz", sj[@"channel"] ?: @0,
-                    sj[@"rssi_dbm"] ?: @0, ipShow, sj[@"uptime_s"] ?: @0,
-                    sj[@"rx_kbps"] ?: @0, sj[@"tx_errs"] ?: @0];
+        staBadge = [NSString stringWithFormat:@"STA ONLINE (%@ %@ %@MHz ch%@ %@ dBm ip=%@ rx=%@ tx=%@kbps err=%@)",
+                    sj[@"ifname"] ?: @"utun", sj[@"band"] ?: @"5GHz", sj[@"bw_mhz"] ?: @80,
+                    sj[@"channel"] ?: @0, sj[@"rssi_dbm"] ?: @0, ipShow,
+                    sj[@"rx_kbps"] ?: @0, sj[@"tx_kbps"] ?: @0, sj[@"tx_errs"] ?: @0];
       }
     }
   }
@@ -1103,26 +1113,33 @@ static void renderFullWirelessWindowToContext(CGContextRef ctx, CGFloat winW, CG
     drawTextLine(ctx, bRow, rightX + 10.0, ry, 10.2, false, 0.80, 0.90, 0.98);
   }
 
-  // Right Bottom Panel: IEEE 802.11i WPA2-PSK / RFC 3610 CCMP-128 & STA Engine Card
+  // Right Bottom Panel: Interactive Wi-Fi Connect Panel (live mode) OR WPA2-PSK/CCMP Card (benchmark mode)
   CGRect cryRect = CGRectMake(rightX, 36.0, rightW, cryptoCardH);
   CGContextSetRGBFillColor(ctx, 0.08, 0.14, 0.14, 1.0);
   CGContextFillRect(ctx, cryRect);
   CGContextSetRGBStrokeColor(ctx, 0.22, 0.62, 0.52, 1.0);
   CGContextStrokeRect(ctx, cryRect);
 
-  drawTextLine(ctx, @"IEEE 802.11i WPA2-PSK / AES-CCMP-128 & STA LINK ENGINE (CommonCrypto)",
-               rightX + 10.0, 36.0 + cryptoCardH - 22.0, 11.0, true, 0.42, 0.98, 0.78);
-  drawTextLine(ctx, [NSString stringWithFormat:@"PBKDF2-SHA1 Annex H.4 Vectors : %s   |   4-Way EAPOL KCK+KEK GTK : %s",
-                     (st->crypto.pbkdf2Vec1Ok && st->crypto.pbkdf2Vec2Ok) ? "BIT-EXACT PASS" : "FAIL",
-                     st->crypto.eapol4WayOk ? "VERIFIED" : "FAIL"],
-               rightX + 10.0, 36.0 + cryptoCardH - 48.0, 10.3, false, 0.86, 0.96, 0.90);
-  drawTextLine(ctx, [NSString stringWithFormat:@"RFC 3610 AES-128-CCM Vector   : %s   |   CCMP-128 Wire Speed     : %.1f Mbps",
-                     st->crypto.rfc3610CcmpOk ? "BIT-EXACT PASS" : "FAIL",
-                     st->crypto.ccmpMbps],
-               rightX + 10.0, 36.0 + cryptoCardH - 72.0, 10.3, false, 0.86, 0.96, 0.90);
-  drawTextLine(ctx, [NSString stringWithFormat:@"802.11 STA Frames Synthesized : Auth=%zuB Assoc=%zuB CCMP-QoS=%zuB (UID=%u)",
-                     st->crypto.authFrameLen, st->crypto.assocFrameLen, st->crypto.ccmpDataFrameLen, (unsigned)geteuid()],
-               rightX + 10.0, 36.0 + cryptoCardH - 96.0, 10.3, false, 0.74, 0.88, 0.98);
+  if (st->interactiveUi) {
+    drawTextLine(ctx, @"WI-FI STA QUICK CONNECT (802.11ac EHCI1 480M | Click AP Left to Fill SSID)",
+                 rightX + 10.0, 36.0 + cryptoCardH - 20.0, 10.6, true, 0.42, 0.98, 0.78);
+    drawTextLine(ctx, @"SSID:", rightX + 10.0, 36.0 + 78.0, 10.5, true, 0.80, 0.90, 0.98);
+    drawTextLine(ctx, @"PSK :", rightX + 10.0, 36.0 + 48.0, 10.5, true, 0.80, 0.90, 0.98);
+  } else {
+    drawTextLine(ctx, @"IEEE 802.11i WPA2-PSK / AES-CCMP-128 & STA LINK ENGINE (CommonCrypto)",
+                 rightX + 10.0, 36.0 + cryptoCardH - 22.0, 11.0, true, 0.42, 0.98, 0.78);
+    drawTextLine(ctx, [NSString stringWithFormat:@"PBKDF2-SHA1 Annex H.4 Vectors : %s   |   4-Way EAPOL KCK+KEK GTK : %s",
+                       (st->crypto.pbkdf2Vec1Ok && st->crypto.pbkdf2Vec2Ok) ? "BIT-EXACT PASS" : "FAIL",
+                       st->crypto.eapol4WayOk ? "VERIFIED" : "FAIL"],
+                 rightX + 10.0, 36.0 + cryptoCardH - 48.0, 10.3, false, 0.86, 0.96, 0.90);
+    drawTextLine(ctx, [NSString stringWithFormat:@"RFC 3610 AES-128-CCM Vector   : %s   |   CCMP-128 Wire Speed     : %.1f Mbps",
+                       st->crypto.rfc3610CcmpOk ? "BIT-EXACT PASS" : "FAIL",
+                       st->crypto.ccmpMbps],
+                 rightX + 10.0, 36.0 + cryptoCardH - 72.0, 10.3, false, 0.86, 0.96, 0.90);
+    drawTextLine(ctx, [NSString stringWithFormat:@"802.11 STA Frames Synthesized : Auth=%zuB Assoc=%zuB CCMP-QoS=%zuB (UID=%u)",
+                       st->crypto.authFrameLen, st->crypto.assocFrameLen, st->crypto.ccmpDataFrameLen, (unsigned)geteuid()],
+                 rightX + 10.0, 36.0 + cryptoCardH - 96.0, 10.3, false, 0.74, 0.88, 0.98);
+  }
 
   // Bottom Footer Status Bar (height 28)
   CGContextSetRGBFillColor(ctx, 0.10, 0.16, 0.28, 1.0);
@@ -1133,9 +1150,33 @@ static void renderFullWirelessWindowToContext(CGContextRef ctx, CGFloat winW, CG
   drawTextLine(ctx, footer, 10.0, 8.0, 10.8, true, 0.95, 0.98, 1.00);
 }
 
+static bool loadLiveStaStatusIntoState(WirelessDashboardState *st) {
+  NSData *staData = [NSData dataWithContentsOfFile:@"/private/var/run/firefly-wifi-sta.json"];
+  if (!staData) { st->staOnline = false; return false; }
+  NSDictionary *sj = [NSJSONSerialization JSONObjectWithData:staData options:0 error:nil];
+  if (![sj isKindOfClass:[NSDictionary class]]) { st->staOnline = false; return false; }
+  NSString *stStr = [sj[@"state"] isKindOfClass:[NSString class]] ? sj[@"state"] : @"";
+  st->staOnline = [stStr isEqualToString:@"connected"];
+  NSString *sSsid = [sj[@"ssid"] isKindOfClass:[NSString class]] ? sj[@"ssid"] : @"";
+  NSString *sIp   = [sj[@"ip"] isKindOfClass:[NSString class]] ? sj[@"ip"] : @"";
+  NSString *sIf   = [sj[@"ifname"] isKindOfClass:[NSString class]] ? sj[@"ifname"] : @"utun1";
+  NSString *sBand = [sj[@"band"] isKindOfClass:[NSString class]] ? sj[@"band"] : @"5GHz";
+  snprintf(st->staSsid, sizeof(st->staSsid), "%s", sSsid.UTF8String);
+  snprintf(st->staIp, sizeof(st->staIp), "%s", sIp.UTF8String);
+  snprintf(st->staIfname, sizeof(st->staIfname), "%s", sIf.UTF8String);
+  snprintf(st->staBand, sizeof(st->staBand), "%s", sBand.UTF8String);
+  st->staChannel = [sj[@"channel"] unsignedIntValue];
+  st->staBwMhz   = [sj[@"bw_mhz"] unsignedIntValue];
+  st->staRssi    = [sj[@"rssi_dbm"] intValue];
+  return st->staOnline;
+}
+
 @interface FireflyWirelessDashboardView : NSView
-@property(nonatomic, assign) const WirelessDashboardState *dashState;
+@property(nonatomic, assign) WirelessDashboardState *dashState;
 @property(nonatomic, assign) CGImageRef spectrumImage;
+@property(nonatomic, strong) id ssidField;
+@property(nonatomic, strong) id pskField;
+@property(nonatomic, strong) id actionStatusLabel;
 @end
 
 @implementation FireflyWirelessDashboardView
@@ -1148,6 +1189,137 @@ static void renderFullWirelessWindowToContext(CGContextRef ctx, CGFloat winW, CG
 }
 - (void)dealloc {
   if (_spectrumImage) { CGImageRelease(_spectrumImage); _spectrumImage = nullptr; }
+}
+- (void)mouseDown:(NSEvent *)event {
+  if (!_dashState || !_dashState->interactiveUi || !_ssidField) {
+    [super mouseDown:event];
+    return;
+  }
+  NSPoint pt = [self convertPoint:event.locationInWindow fromView:nil];
+  const CGFloat winW = self.bounds.size.width;
+  const CGFloat winH = self.bounds.size.height;
+  const CGFloat specY = (winH - 54.0) - 236.0 - 10.0;
+  const CGFloat tblH  = (specY - 12.0) - 36.0;
+  const CGFloat leftW = round((winW - 44.0) * 0.58);
+  if (pt.x >= 16.0 && pt.x <= 16.0 + leftW && pt.y >= 44.0 && pt.y <= 36.0 + tblH - 46.0) {
+    uint32_t maxWifiRows = _dashState->apCount < 15u ? _dashState->apCount : 15u;
+    for (uint32_t i = 0; i < maxWifiRows; ++i) {
+      CGFloat ry = 36.0 + tblH - 64.0 - (CGFloat)i * 25.5;
+      if (pt.y >= ry - 4.0 && pt.y <= ry + 18.0) {
+        const char *ssid = _dashState->aps[i].ssid;
+        if (ssid[0] && strcmp(ssid, "<hidden>") != 0) {
+          [(NSTextField *)_ssidField setStringValue:[NSString stringWithUTF8String:ssid]];
+          if (_actionStatusLabel) {
+            [(NSTextField *)_actionStatusLabel setStringValue:[NSString stringWithFormat:@"Selected '%s' (ch %u, %d dBm)",
+                                              ssid, _dashState->aps[i].channel, _dashState->aps[i].rssiDbm]];
+          }
+        }
+        break;
+      }
+    }
+  }
+  [super mouseDown:event];
+}
+- (void)installInteractiveControls {
+  const CGFloat winW = self.bounds.size.width;
+  const CGFloat leftW = round((winW - 44.0) * 0.58);
+  const CGFloat rightX = 16.0 + leftW + 12.0;
+  const CGFloat rightW = winW - rightX - 16.0;
+
+  Class clsTf  = NSClassFromString(@"NSTextField");
+  Class clsStf = NSClassFromString(@"NSSecureTextField");
+  Class clsBtn = NSClassFromString(@"NSButton");
+  if (!clsTf || !clsStf || !clsBtn) return;
+
+  NSTextField *sf = [[clsTf alloc] initWithFrame:NSMakeRect(rightX + 54.0, 36.0 + 74.0, rightW - 68.0, 22.0)];
+  sf.placeholderString = @"Wi-Fi Network Name (SSID)";
+  sf.font = [NSFont monospacedSystemFontOfSize:11.0 weight:0.0];
+  if (_dashState && _dashState->staSsid[0]) {
+    sf.stringValue = [NSString stringWithUTF8String:_dashState->staSsid];
+  }
+  _ssidField = sf;
+  [self addSubview:sf];
+
+  NSTextField *pf = [[clsStf alloc] initWithFrame:NSMakeRect(rightX + 54.0, 36.0 + 44.0, rightW - 68.0, 22.0)];
+  pf.placeholderString = @"WPA2 Passphrase (blank for Open)";
+  pf.font = [NSFont monospacedSystemFontOfSize:11.0 weight:0.0];
+  _pskField = pf;
+  [self addSubview:pf];
+
+  NSButton *btnConn = [[clsBtn alloc] initWithFrame:NSMakeRect(rightX + 10.0, 36.0 + 10.0, 128.0, 26.0)];
+  btnConn.title = @"Connect & Save";
+  btnConn.bezelStyle = NSBezelStyleRounded;
+  btnConn.target = self;
+  btnConn.action = @selector(onConnectClicked:);
+  [self addSubview:btnConn];
+
+  NSButton *btnDisc = [[clsBtn alloc] initWithFrame:NSMakeRect(rightX + 144.0, 36.0 + 10.0, 96.0, 26.0)];
+  btnDisc.title = @"Disconnect";
+  btnDisc.bezelStyle = NSBezelStyleRounded;
+  btnDisc.target = self;
+  btnDisc.action = @selector(onDisconnectClicked:);
+  [self addSubview:btnDisc];
+
+  NSTextField *lbl = [[clsTf alloc] initWithFrame:NSMakeRect(rightX + 248.0, 36.0 + 12.0, rightW - 258.0, 20.0)];
+  lbl.editable = NO;
+  lbl.bordered = NO;
+  lbl.drawsBackground = NO;
+  lbl.textColor = [NSColor colorWithDeviceRed:0.74 green:0.95 blue:0.86 alpha:1.0];
+  lbl.font = [NSFont monospacedSystemFontOfSize:10.0 weight:0.0];
+  lbl.stringValue = (_dashState && _dashState->staOnline)
+      ? [NSString stringWithFormat:@"Online: %s (%s)", _dashState->staSsid, _dashState->staIp]
+      : @"Idle — enter SSID/PSK";
+  _actionStatusLabel = lbl;
+  [self addSubview:lbl];
+}
+- (void)writeDaemonCmd:(NSString *)action ssid:(NSString *)ssid psk:(NSString *)psk {
+  const char *cmdPath = "/private/tmp/firefly-wifi-cmd.conf";
+  char tmpPath[128];
+  snprintf(tmpPath, sizeof(tmpPath), "%s.%d", cmdPath, (int)getpid());
+  int fd = open(tmpPath, O_CREAT | O_WRONLY | O_TRUNC, 0600);
+  if (fd >= 0) {
+    (void)fchmod(fd, 0600);
+    FILE *f = fdopen(fd, "w");
+    if (f) {
+      fprintf(f, "ACTION=%s\n", action.UTF8String);
+      if (ssid.length > 0) fprintf(f, "SSID=%s\n", ssid.UTF8String);
+      if (psk.length > 0) fprintf(f, "PSK=%s\n", psk.UTF8String);
+      fclose(f);
+      (void)rename(tmpPath, cmdPath);
+    } else {
+      close(fd);
+      unlink(tmpPath);
+    }
+  }
+}
+- (void)onConnectClicked:(id)sender {
+  (void)sender;
+  NSString *ssid = [[(NSTextField *)_ssidField stringValue] stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+  NSString *psk  = [(NSTextField *)_pskField stringValue] ?: @"";
+  if (ssid.length == 0) {
+    [(NSTextField *)_actionStatusLabel setStringValue:@"Enter an SSID first"];
+    return;
+  }
+  [self writeDaemonCmd:@"CONNECT" ssid:ssid psk:psk];
+  if (geteuid() == 0) {
+    int cfd = open("/private/etc/firefly-wifi.conf", O_CREAT | O_WRONLY | O_TRUNC, 0600);
+    if (cfd >= 0) {
+      (void)fchmod(cfd, 0600);
+      FILE *cf = fdopen(cfd, "w");
+      if (cf) {
+        fprintf(cf, "SSID=%s\n", ssid.UTF8String);
+        if (psk.length > 0) fprintf(cf, "PSK=%s\n", psk.UTF8String);
+        fclose(cf);
+      } else close(cfd);
+    }
+    (void)system("/bin/launchctl bootstrap system /Library/LaunchDaemons/org.unixnu.firefly.wifista.plist 2>/dev/null || true");
+  }
+  [(NSTextField *)_actionStatusLabel setStringValue:[NSString stringWithFormat:@"Connecting to %@...", ssid]];
+}
+- (void)onDisconnectClicked:(id)sender {
+  (void)sender;
+  [self writeDaemonCmd:@"DISCONNECT" ssid:@"" psk:@""];
+  [(NSTextField *)_actionStatusLabel setStringValue:@"Disconnect sent..."];
 }
 - (void)drawRect:(NSRect)dirtyRect {
   (void)dirtyRect;
@@ -1261,46 +1433,69 @@ static int runGuiWorker(bool interactiveLoop, const char *optSsid, const char *o
     static WirelessDashboardState st;
     memset(&st, 0, sizeof(st));
     st.privacyMaskNeighbors = !interactiveLoop;
+    st.interactiveUi = interactiveLoop;
+    (void)loadLiveStaStatusIntoState(&st);
 
-    // [1/6] Live Dual-Band (2.4 GHz & 5 GHz) 22-Channel Active OTA Wi-Fi Discovery as UID 501
-    if (!runDualBandWifiJsonScan(&st, 45u)) {
-      fprintf(stderr, "FAIL [1/6]: Dual-band Wi-Fi JSON scan failed (uid=%u)\n", (unsigned)geteuid());
-      return 11;
-    }
-    printf("[1/6] Live Dual-Band 802.11a/b/g/n/ac OTA Scan (UID=%u): usb=%04x:%04x mac=%02x:%02x:%02x:%02x:%02x:%02x "
-           "aps=%u(2.4GHz=%u, 5GHz=%u) tx_probe=%u rx_80211=%u(bcn=%u,presp=%u) scan_ms=%u\n",
-           (unsigned)geteuid(), st.hwInfo.usb_vid, st.hwInfo.usb_pid,
-           st.hwInfo.wl_mac_addr[0], st.hwInfo.wl_mac_addr[1], st.hwInfo.wl_mac_addr[2],
-           st.hwInfo.wl_mac_addr[3], st.hwInfo.wl_mac_addr[4], st.hwInfo.wl_mac_addr[5],
-           st.apCount, st.ap2gCount, st.ap5gCount, st.txProbeReqs, st.rx80211Ok,
-           st.rxBeacons, st.rxProbeResps, st.wifiScanMs);
-    if (st.ap2gCount < 1u || st.ap5gCount < 1u) {
-      fprintf(stderr, "FAIL [1/6]: Expected live APs on both 2.4 GHz and 5 GHz bands\n");
-      return 12;
-    }
+    if (interactiveLoop && st.staOnline) {
+      // Non-disruptive interactive launch while EHCI1 Wi-Fi STA is already online!
+      int fd = open("/dev/rkwireless", O_RDWR);
+      if (fd >= 0) {
+        (void)ioctl(fd, FIREFLY_WL_IOC_INFO, &st.hwInfo);
+        close(fd);
+      }
+      st.apCount = 1u;
+      st.ap5gCount = (strncmp(st.staBand, "5", 1) == 0) ? 1u : 0u;
+      st.ap2gCount = st.ap5gCount ? 0u : 1u;
+      snprintf(st.aps[0].ssid, sizeof(st.aps[0].ssid), "%s", st.staSsid[0] ? st.staSsid : "Connected-AP");
+      snprintf(st.aps[0].bssid, sizeof(st.aps[0].bssid), "ONLINE (%s)", st.staIfname);
+      st.aps[0].is5g = (st.ap5gCount == 1u);
+      st.aps[0].channel = st.staChannel;
+      st.aps[0].rssiDbm = st.staRssi;
+      snprintf(st.aps[0].phyMode, sizeof(st.aps[0].phyMode), "802.11ac %uM", st.staBwMhz ? st.staBwMhz : 80u);
+      snprintf(st.aps[0].security, sizeof(st.aps[0].security), "WPA2-CCMP");
+      printf("[1/6] Live Wi-Fi STA Active (%s %s ch%u %d dBm ip=%s) — preserving live EHCI1 link\n",
+             st.staIfname, st.staBand, st.staChannel, st.staRssi, st.staIp);
+    } else {
+      // [1/6] Live Dual-Band (2.4 GHz & 5 GHz) 22-Channel Active OTA Wi-Fi Discovery as UID 501
+      if (!runDualBandWifiJsonScan(&st, 45u)) {
+        fprintf(stderr, "FAIL [1/6]: Dual-band Wi-Fi JSON scan failed (uid=%u)\n", (unsigned)geteuid());
+        return 11;
+      }
+      printf("[1/6] Live Dual-Band 802.11a/b/g/n/ac OTA Scan (UID=%u): usb=%04x:%04x mac=%02x:%02x:%02x:%02x:%02x:%02x "
+             "aps=%u(2.4GHz=%u, 5GHz=%u) tx_probe=%u rx_80211=%u(bcn=%u,presp=%u) scan_ms=%u\n",
+             (unsigned)geteuid(), st.hwInfo.usb_vid, st.hwInfo.usb_pid,
+             st.hwInfo.wl_mac_addr[0], st.hwInfo.wl_mac_addr[1], st.hwInfo.wl_mac_addr[2],
+             st.hwInfo.wl_mac_addr[3], st.hwInfo.wl_mac_addr[4], st.hwInfo.wl_mac_addr[5],
+             st.apCount, st.ap2gCount, st.ap5gCount, st.txProbeReqs, st.rx80211Ok,
+             st.rxBeacons, st.rxProbeResps, st.wifiScanMs);
+      if (st.ap2gCount < 1u || st.ap5gCount < 1u) {
+        fprintf(stderr, "FAIL [1/6]: Expected live APs on both 2.4 GHz and 5 GHz bands\n");
+        return 12;
+      }
 
-    // [2/6] Live Bluetooth 4.2 Active BLE Scan (SCAN_REQ/SCAN_RSP + GAP AD Decoder) as UID 501
-    if (!runActiveBle42Scan(&st, 1200u)) {
-      fprintf(stderr, "FAIL [2/6]: Active Bluetooth 4.2 BLE scan failed\n");
-      return 21;
-    }
-    printf("[2/6] Live Bluetooth 4.2 Active BLE Scan & GAP AD Inspector: BD_ADDR=%02x:%02x:%02x:%02x:%02x:%02x "
-           "fw=0x%04x/0x%04x peers=%u reports=%u scan_rsp=%u strongest_rssi=%d dBm\n",
-           st.hwInfo.bt_bdaddr[0], st.hwInfo.bt_bdaddr[1], st.hwInfo.bt_bdaddr[2],
-           st.hwInfo.bt_bdaddr[3], st.hwInfo.bt_bdaddr[4], st.hwInfo.bt_bdaddr[5],
-           st.hwInfo.bt_hci_rev, st.hwInfo.bt_lmp_subver,
-           st.blePeerCount, st.bleTotalReports, st.bleScanRspCount, st.bleBestRssi);
+      // [2/6] Live Bluetooth 4.2 Active BLE Scan (SCAN_REQ/SCAN_RSP + GAP AD Decoder) as UID 501
+      if (!runActiveBle42Scan(&st, 1200u)) {
+        fprintf(stderr, "FAIL [2/6]: Active Bluetooth 4.2 BLE scan failed\n");
+        return 21;
+      }
+      printf("[2/6] Live Bluetooth 4.2 Active BLE Scan & GAP AD Inspector: BD_ADDR=%02x:%02x:%02x:%02x:%02x:%02x "
+             "fw=0x%04x/0x%04x peers=%u reports=%u scan_rsp=%u strongest_rssi=%d dBm\n",
+             st.hwInfo.bt_bdaddr[0], st.hwInfo.bt_bdaddr[1], st.hwInfo.bt_bdaddr[2],
+             st.hwInfo.bt_bdaddr[3], st.hwInfo.bt_bdaddr[4], st.hwInfo.bt_bdaddr[5],
+             st.hwInfo.bt_hci_rev, st.hwInfo.bt_lmp_subver,
+             st.blePeerCount, st.bleTotalReports, st.bleScanRspCount, st.bleBestRssi);
 
-    // [3/6] IEEE 802.11i WPA2-PSK (PBKDF2 / PRF-384 / EAPOL / RFC 3610 CCMP-128) & STA Frame Engine
-    if (!runWpa2PskCcmpEngineVerification(st.hwInfo.wl_mac_addr, optSsid, optPsk, &st.crypto)) {
-      fprintf(stderr, "FAIL [3/6]: WPA2-PSK / CCMP-128 cryptographic engine self-test failed\n");
-      return 31;
+      // [3/6] IEEE 802.11i WPA2-PSK (PBKDF2 / PRF-384 / EAPOL / RFC 3610 CCMP-128) & STA Frame Engine
+      if (!runWpa2PskCcmpEngineVerification(st.hwInfo.wl_mac_addr, optSsid, optPsk, &st.crypto)) {
+        fprintf(stderr, "FAIL [3/6]: WPA2-PSK / CCMP-128 cryptographic engine self-test failed\n");
+        return 31;
+      }
+      printf("[3/6] IEEE 802.11i WPA2-PSK & RFC 3610 CCMP-128 Engine: pbkdf2=[%d,%d] eapol_4way_gtk=%d "
+             "rfc3610_ccm=%d sta_frames=[auth:%zuB,assoc:%zuB,ccmp_qos:%zuB] wire_speed=%.1f Mbps (%u pkts)\n",
+             (int)st.crypto.pbkdf2Vec1Ok, (int)st.crypto.pbkdf2Vec2Ok, (int)st.crypto.eapol4WayOk,
+             (int)st.crypto.rfc3610CcmpOk, st.crypto.authFrameLen, st.crypto.assocFrameLen,
+             st.crypto.ccmpDataFrameLen, st.crypto.ccmpMbps, st.crypto.ccmpPackets);
     }
-    printf("[3/6] IEEE 802.11i WPA2-PSK & RFC 3610 CCMP-128 Engine: pbkdf2=[%d,%d] eapol_4way_gtk=%d "
-           "rfc3610_ccm=%d sta_frames=[auth:%zuB,assoc:%zuB,ccmp_qos:%zuB] wire_speed=%.1f Mbps (%u pkts)\n",
-           (int)st.crypto.pbkdf2Vec1Ok, (int)st.crypto.pbkdf2Vec2Ok, (int)st.crypto.eapol4WayOk,
-           (int)st.crypto.rfc3610CcmpOk, st.crypto.authFrameLen, st.crypto.assocFrameLen,
-           st.crypto.ccmpDataFrameLen, st.crypto.ccmpMbps, st.crypto.ccmpPackets);
 
     // [4/6] Create Centered Aqua NSWindow + Mali-G610 CAMetalLayer Dual-Band RF Spectrum Pipeline
     [NSApplication sharedApplication];
@@ -1440,6 +1635,7 @@ static int runGuiWorker(bool interactiveLoop, const char *optSsid, const char *o
 
     FireflyWirelessDashboardView *dashView = [[FireflyWirelessDashboardView alloc] initWithFrame:NSMakeRect(0.0, 0.0, winW, winH)];
     dashView.dashState = &st;
+    if (interactiveLoop) [dashView installInteractiveControls];
     [window.contentView addSubview:dashView];
 
     auto renderSpectrumFrame = [&](float phase, bool alsoDrawable) {
@@ -1505,9 +1701,20 @@ static int runGuiWorker(bool interactiveLoop, const char *optSsid, const char *o
     if (window.windowNumber <= 0) return 46;
 
     if (interactiveLoop) {
+      uint32_t tick = 0;
       while (window.isVisible) {
         static float ph = 0.0f;
         ph += 0.02f;
+        if ((++tick % 20u) == 0u) {
+          (void)loadLiveStaStatusIntoState(&st);
+          int rfd = open("/dev/rkwireless", O_RDWR);
+          if (rfd >= 0) { (void)ioctl(rfd, FIREFLY_WL_IOC_INFO, &st.hwInfo); close(rfd); }
+          if (dashView.actionStatusLabel) {
+            [(NSTextField *)dashView.actionStatusLabel setStringValue:st.staOnline
+                ? [NSString stringWithFormat:@"Online: %s (%s)", st.staSsid, st.staIp]
+                : @"Disconnected"];
+          }
+        }
         renderSpectrumFrame(ph, false);
         CGImageRef liveCg = createCgImageFromBgraIosurface(specSurf, specW, specH);
         dashView.spectrumImage = liveCg;

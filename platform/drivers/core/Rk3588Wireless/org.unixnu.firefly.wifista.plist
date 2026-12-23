@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>org.unixnu.firefly.wifista</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/Library/GPUBundles/NativeMaliMetal.bundle/Contents/MacOS/firefly-wifi-sta</string>
+    <string>--config=/private/etc/firefly-wifi.conf</string>
+  </array>
+  <key>KeepAlive</key>
+  <dict>
+    <key>PathState</key>
+    <dict>
+      <key>/private/etc/firefly-wifi.conf</key>
+      <true/>
+    </dict>
+  </dict>
+  <key>ThrottleInterval</key>
+  <integer>3</integer>
+  <key>StandardOutPath</key>
+  <string>/private/var/tmp/firefly-wifi-sta.log</string>
+  <key>StandardErrorPath</key>
+  <string>/private/var/tmp/firefly-wifi-sta.log</string>
+</dict>
+</plist>

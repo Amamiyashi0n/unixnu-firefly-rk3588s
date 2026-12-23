@@ -241,7 +241,19 @@ for t in targets:
     elif t == "firefly-netd":
         ld_src = root / "platform/drivers/core/Rk3588Net/org.unixnu.firefly.netd.plist"
         put_file("GPUBundles/NativeMaliMetal.bundle/Contents/Resources/org.unixnu.firefly.netd.plist", 0o644, ld_src.read_bytes())
+    elif t == "firefly-wifi-sta":
+        wl_src = root / "platform/drivers/core/Rk3588Wireless/org.unixnu.firefly.wifista.plist"
+        put_file("GPUBundles/NativeMaliMetal.bundle/Contents/Resources/org.unixnu.firefly.wifista.plist", 0o644, wl_src.read_bytes())
     print(f"  [OK] {t}: {len(data)} B, CDHash={h}")
+
+# Always keep LaunchDaemon plists synchronized in the addon bundle
+for ld_rel, ld_name in (
+    ("platform/drivers/core/Rk3588Net/org.unixnu.firefly.netd.plist", "org.unixnu.firefly.netd.plist"),
+    ("platform/drivers/core/Rk3588Wireless/org.unixnu.firefly.wifista.plist", "org.unixnu.firefly.wifista.plist"),
+):
+    lp = root / ld_rel
+    if lp.is_file():
+        put_file(f"GPUBundles/NativeMaliMetal.bundle/Contents/Resources/{ld_name}", 0o644, lp.read_bytes())
 
 SETUP_APPS = [
     ("FireflyGicTmr64Studio", "firefly-gictmr64-studio", "firefly-gictmr64-e2e"),
@@ -299,6 +311,7 @@ SETUP_APPS = [
     ("FireflyAudioStudio", "firefly-audio-studio", None),
     ("FireflyVision", "firefly-vision", None),
     ("FireflyMonitor", "firefly-monitor", None),
+    ("FireflyWireless", "firefly-wireless", None),
 ]
 
 STANDALONE_BINS = [
@@ -333,12 +346,17 @@ if "desktop/setup.sh" in setup_map:
         "/bin/cp -X -f /Library/GPUBundles/NativeMaliMetal.bundle/Contents/Resources/org.unixnu.firefly.netd.plist /Library/LaunchDaemons/org.unixnu.firefly.netd.plist 2>/dev/null || true",
         "/usr/sbin/chown root:wheel /Library/LaunchDaemons/org.unixnu.firefly.netd.plist 2>/dev/null || true",
         "/bin/chmod 0644 /Library/LaunchDaemons/org.unixnu.firefly.netd.plist 2>/dev/null || true",
+        "/bin/cp -X -f /Library/GPUBundles/NativeMaliMetal.bundle/Contents/Resources/org.unixnu.firefly.wifista.plist /Library/LaunchDaemons/org.unixnu.firefly.wifista.plist 2>/dev/null || true",
+        "/usr/sbin/chown root:wheel /Library/LaunchDaemons/org.unixnu.firefly.wifista.plist 2>/dev/null || true",
+        "/bin/chmod 0644 /Library/LaunchDaemons/org.unixnu.firefly.wifista.plist 2>/dev/null || true",
         "if ! /bin/ps ax -o comm= | /usr/bin/grep -q 'firefly-netd'; then",
         "  /Library/GPUBundles/NativeMaliMetal.bundle/Contents/MacOS/firefly-netd >/private/var/tmp/firefly-netd.log 2>&1 </dev/null &",
         "fi",
-        "if [ -f /private/etc/firefly-wifi.conf ] && ! /bin/ps ax -o comm= | /usr/bin/grep -q 'firefly-wifi-sta'; then",
-        "  (/usr/local/bin/firefly-wifi-sta --config=/private/etc/firefly-wifi.conf >/private/var/tmp/firefly-wifi-sta.log 2>&1) </dev/null >/dev/null 2>&1 &",
-        "fi",
+        "/bin/launchctl bootstrap system /Library/LaunchDaemons/org.unixnu.firefly.wifista.plist 2>/dev/null || (",
+        "  if [ -f /private/etc/firefly-wifi.conf ] && ! /bin/ps ax -o comm= | /usr/bin/grep -q 'firefly-wifi-sta'; then",
+        "    (/usr/local/bin/firefly-wifi-sta --config=/private/etc/firefly-wifi.conf >/private/var/tmp/firefly-wifi-sta.log 2>&1) </dev/null >/dev/null 2>&1 &",
+        "  fi",
+        ")",
         net_end,
     ])
     net_block = "\n".join(block_lines)

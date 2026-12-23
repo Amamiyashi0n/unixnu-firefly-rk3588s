@@ -17,6 +17,7 @@
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <sys/file.h>
 #include <mach/mach.h>
 #include <mach/task_special_ports.h>
 #include <net/if.h>
@@ -45,13 +46,18 @@
 #include "Rk3588WirelessPhy.inc"
 
 #define STA_STATUS_PATH "/private/var/run/firefly-wifi-sta.json"
+#define STA_LOCK_PATH   "/private/var/run/firefly-wifi-sta.lock"
+#define STA_CMD_PATH    "/private/tmp/firefly-wifi-cmd.conf"
+#define STA_CONF_PATH   "/private/etc/firefly-wifi.conf"
 #define STA_MTU         1500
 #define TX_RING_SLOTS   256
 #define TX_MAX_FRAME    1600
 #define ARP_CACHE_SIZE  32
 
 static volatile sig_atomic_t g_stop = 0;
+static volatile sig_atomic_t g_reload = 0;
 static void on_signal(int sig) { (void)sig; g_stop = 1; }
+static void on_sighup(int sig) { (void)sig; g_reload = 1; }
 
 static uint64_t now_us(void) {
   struct timespec ts;
@@ -1928,7 +1934,7 @@ typedef SCDynamicStoreRef_t (*fn_SCDynamicStoreCreate)(CFAllocatorRef, CFStringR
 typedef Boolean (*fn_SCDynamicStoreSetValue)(SCDynamicStoreRef_t, CFStringRef, CFPropertyListRef);
 
 static int attach_configd_bootstrap(void) {
-  for (int tries = 0; tries < 10; ++tries) {
+  for (int tries = 0; tries < 40; ++tries) {
     int mib[4] = { CTL_KERN, KERN_PROC, KERN_PROC_ALL, 0 };
     size_t len = 0; pid_t donor = 0;
     if (sysctl(mib, 3, NULL, &len, NULL, 0) == 0 && len > 0) {
@@ -3459,6 +3465,61 @@ static int load_config_file(const char *path, WifiStaCtx *s) {
   return 0;
 }
 
+static int save_config_file_atomic(const char *path, const char *ssid, const char *psk, uint8_t hint_ch) {
+  char tmp[256];
+  snprintf(tmp, sizeof(tmp), "%s.tmp.%d", path, (int)getpid());
+  int fd = open(tmp, O_CREAT | O_WRONLY | O_TRUNC, 0600);
+  if (fd < 0) return -1;
+  (void)fchmod(fd, 0600);
+  FILE *f = fdopen(fd, "w");
+  if (!f) { close(fd); unlink(tmp); return -1; }
+  fprintf(f, "SSID=%s\n", ssid);
+  if (psk && psk[0]) fprintf(f, "PSK=%s\n", psk);
+  if (hint_ch > 0u) fprintf(f, "CHANNEL=%u\n", (unsigned)hint_ch);
+  fflush(f);
+  fsync(fileno(f));
+  fclose(f);
+  if (rename(tmp, path) != 0) { unlink(tmp); return -1; }
+  return 0;
+}
+
+static bool poll_gui_connect_cmd(WifiStaCtx *s, const char *conf_path) {
+  struct stat st;
+  if (stat(STA_CMD_PATH, &st) != 0 || !S_ISREG(st.st_mode)) return false;
+  if (st.st_uid != 0 && st.st_uid != 501) return false;
+  FILE *f = fopen(STA_CMD_PATH, "r");
+  if (!f) return false;
+  char action[32] = "CONNECT", ssid[64] = "", psk[128] = "";
+  uint8_t ch = 0;
+  char line[256];
+  while (fgets(line, sizeof(line), f)) {
+    size_t n = strlen(line);
+    while (n > 0 && (line[n - 1] == '\n' || line[n - 1] == '\r')) line[--n] = '\0';
+    if (strncmp(line, "ACTION=", 7) == 0) strlcpy(action, line + 7, sizeof(action));
+    else if (strncmp(line, "SSID=", 5) == 0) strlcpy(ssid, line + 5, sizeof(ssid));
+    else if (strncmp(line, "PSK=", 4) == 0) strlcpy(psk, line + 4, sizeof(psk));
+    else if (strncmp(line, "CHANNEL=", 8) == 0) ch = (uint8_t)strtoul(line + 8, NULL, 10);
+  }
+  fclose(f);
+  unlink(STA_CMD_PATH);
+  if (strcmp(action, "DISCONNECT") == 0) {
+    printf("[sta] GUI requested disconnect\n");
+    g_stop = 1;
+    return true;
+  }
+  if (strcmp(action, "CONNECT") == 0 && ssid[0] != '\0') {
+    strlcpy(s->ssid, ssid, sizeof(s->ssid));
+    strlcpy(s->psk, psk, sizeof(s->psk));
+    s->hint_ch = ch;
+    const char *save_dst = (conf_path && conf_path[0]) ? conf_path : STA_CONF_PATH;
+    if (geteuid() == 0) (void)save_config_file_atomic(save_dst, s->ssid, s->psk, s->hint_ch);
+    printf("[sta] GUI requested switch to SSID='%s' (ch=%u) -> reconnecting\n", s->ssid, (unsigned)s->hint_ch);
+    s->need_reconnect = true;
+    return true;
+  }
+  return false;
+}
+
 static int print_live_status(void) {
   printf("=== Firefly RK3588S RTL8821CU Wi-Fi Driver & STA Runtime Status ===\n");
   int fd = open("/dev/rkwireless", O_RDWR);
@@ -3500,6 +3561,7 @@ static void usage(void) {
 int main(int argc, char **argv) {
   signal(SIGINT, on_signal);
   signal(SIGTERM, on_signal);
+  signal(SIGHUP, on_sighup);
   signal(SIGPIPE, SIG_IGN);
   setvbuf(stdout, NULL, _IONBF, 0);
 
@@ -3530,6 +3592,7 @@ int main(int argc, char **argv) {
   uint32_t max_run_sec = 0;
   bool no_utun = false;
   bool force_fs = false;
+  const char *config_path = NULL;
 
   for (int i = 1; i < argc; ++i) {
     if (strncmp(argv[i], "--ssid=", 7) == 0) strlcpy(s.ssid, argv[i] + 7, sizeof(s.ssid));
@@ -3538,7 +3601,8 @@ int main(int argc, char **argv) {
       const char *v = getenv(argv[i] + 10);
       if (v) strlcpy(s.psk, v, sizeof(s.psk));
     } else if (strncmp(argv[i], "--config=", 9) == 0) {
-      if (load_config_file(argv[i] + 9, &s) != 0) return 2;
+      config_path = argv[i] + 9;
+      if (load_config_file(config_path, &s) != 0) return 2;
     } else if (strncmp(argv[i], "--channel=", 10) == 0) {
       s.hint_ch = (uint8_t)strtoul(argv[i] + 10, NULL, 10);
     } else if (strncmp(argv[i], "--timeout=", 10) == 0) {
@@ -3598,16 +3662,49 @@ int main(int argc, char **argv) {
   }
   if (s.ssid[0] == '\0') { usage(); return 2; }
 
-  if (!no_utun && !getenv("FIREFLY_WIFISTA_BS") && geteuid() == 0) {
+  // Skip task_for_pid(configd) + execv when already running under root launchd with valid bootstrap
+  const bool need_bs = (getppid() != 1) || (getenv("XPC_NULL_BOOTSTRAP") != NULL);
+  if (!no_utun && need_bs && !getenv("FIREFLY_WIFISTA_BS") && geteuid() == 0) {
     if (attach_configd_bootstrap()) {
       setenv("FIREFLY_WIFISTA_BS", "1", 1);
       execv(argv[0], argv);
     }
   }
 
+  int lock_fd = open(STA_LOCK_PATH, O_CREAT | O_RDWR, 0644);
+  if (lock_fd >= 0) {
+    if (flock(lock_fd, LOCK_EX | LOCK_NB) != 0) {
+      fprintf(stderr, "[sta] Another firefly-wifi-sta instance is already running (lock %s busy)\n", STA_LOCK_PATH);
+      close(lock_fd);
+      return 0;
+    }
+    (void)ftruncate(lock_fd, 0);
+    dprintf(lock_fd, "%d\n", (int)getpid());
+  }
+
   printf("=== Firefly RK3588S RTL8821CU Native macOS Sequoia Wi-Fi STA ===\n");
-  s.wl_fd = open("/dev/rkwireless", O_RDWR);
-  if (s.wl_fd < 0) { perror("open(/dev/rkwireless)"); return 1; }
+  // Cold-boot resilience: wait up to 30 s for /dev/rkwireless RTL8821CU USB enumeration
+  s.wl_fd = -1;
+  bool hw_ready = false;
+  for (int w = 0; w < 60 && !g_stop; ++w) {
+    if (s.wl_fd < 0) s.wl_fd = open("/dev/rkwireless", O_RDWR);
+    if (s.wl_fd >= 0) {
+      if (ioctl(s.wl_fd, FIREFLY_WL_IOC_INFO, &s.info) == 0 &&
+          s.info.magic == FIREFLY_WL_MAGIC && s.info.ready &&
+          s.info.usb_vid == 0x0bdau && s.info.usb_pid == 0xc820u) {
+        hw_ready = true;
+        break;
+      }
+    }
+    usleep(500000);
+  }
+  if (s.wl_fd < 0) { perror("open(/dev/rkwireless)"); if (lock_fd >= 0) close(lock_fd); return 1; }
+  if (!hw_ready) {
+    fprintf(stderr, "FAIL: /dev/rkwireless RTL8821CU (0bda:c820) not ready after 30 s\n");
+    close(s.wl_fd);
+    if (lock_fd >= 0) close(lock_fd);
+    return 2;
+  }
   s.usb_mps = 64u;
   if (!force_fs) {
     uint32_t hs_en = 1u;
@@ -3625,6 +3722,7 @@ int main(int argc, char **argv) {
     fprintf(stderr, "FAIL: /dev/rkwireless RTL8821CU (0bda:c820) not ready\n");
     if (s.high_speed) { uint32_t hs_off = 0u; (void)ioctl(s.wl_fd, FIREFLY_WL_IOC_SET_HS, &hs_off); }
     close(s.wl_fd);
+    if (lock_fd >= 0) close(lock_fd);
     return 2;
   }
   s.ep_in   = s.info.wl_bulk_in_ep;
@@ -3760,6 +3858,14 @@ int main(int argc, char **argv) {
       rtw8821cu_update_dig_and_bb_stats(&s, false);
       write_sta_status_json(&s);
       last_stat = now;
+      if (g_reload) {
+        g_reload = 0;
+        if (config_path && load_config_file(config_path, &s) == 0) {
+          printf("[sta] SIGHUP reloaded %s -> reconnecting\n", config_path);
+          s.need_reconnect = true;
+        }
+      }
+      (void)poll_gui_connect_cmd(&s, config_path);
     }
     if (max_run_sec > 0u && (now - t_start) >= (uint64_t)max_run_sec * 1000000ULL) break;
   }
@@ -3785,5 +3891,6 @@ int main(int argc, char **argv) {
   if (s.wake_pipe[1] >= 0) close(s.wake_pipe[1]);
   if (s.utun_fd >= 0) close(s.utun_fd);
   close(s.wl_fd);
+  if (lock_fd >= 0) close(lock_fd);
   return 0;
 }
