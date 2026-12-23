@@ -359,7 +359,7 @@ enum : uint32_t {
   kPmuPwr = 0x150, kPmuMem = 0x1a8, kPmuRepair = 0x290
 };
 constexpr uint32_t kPdAudioRepair = 1u << 19;
-constexpr uint32_t kPdVo1Repair   = 1u << 13;
+constexpr uint32_t kPdVo1Repair   = 1u << 18; // PMU_REPAIR_STATUS bit 18 = PD_VO1 (HDMI0/I2S5; bit 13 is PD_FEC)
 
 // CRU I2S0_8CH clocks
 enum : uint32_t {

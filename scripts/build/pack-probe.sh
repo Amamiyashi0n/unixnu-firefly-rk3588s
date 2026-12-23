@@ -49,6 +49,10 @@ tc_bundle = struct.pack(f"<{1 + len(modules)}I", len(modules), *offsets) + b"".j
 base_img = root / "build/sequoia-xnu/sequoia-probe.img"
 assert base_img.is_file(), "Base build/sequoia-xnu/sequoia-probe.img missing"
 toml_b = subprocess.check_output(["mtype", "-i", str(base_img), "::/EFI/UniXNU/unixnu.toml"])
+toml_s = toml_b.decode("utf-8")
+if "firefly-hdmi-audio=1" not in toml_s:
+    toml_s = toml_s.replace("firefly-early-pauth=1\"", "firefly-early-pauth=1 firefly-hdmi-audio=1\"")
+    toml_b = toml_s.encode("utf-8")
 kern_b = subprocess.check_output(["mtype", "-i", str(base_img), "::/EFI/UniXNU/Payloads/kernel.macho"])
 adt_b = subprocess.check_output(["mtype", "-i", str(base_img), "::/EFI/UniXNU/Payloads/kernel.macho.adt"])
 

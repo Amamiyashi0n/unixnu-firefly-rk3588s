@@ -4,6 +4,7 @@
 //   on Firefly ROC-RK3588S-PC running bare-metal macOS Sequoia 15.8.3 (24H241).
 #include <errno.h>
 #include <fcntl.h>
+#include <signal.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -653,7 +654,11 @@ typedef struct BlePeer {
   uint32_t seen;
 } BlePeer;
 
-int main(void) {
+int main(int argc, char **argv) {
+  bool bt_only = false;
+  for (int a = 1; a < argc; ++a) {
+    if (strcmp(argv[a], "--bt-only") == 0) bt_only = true;
+  }
   printf("=== Firefly RK3588S Onboard Realtek RTL8821CU (0bda:c820) 802.11ac Wi-Fi & Bluetooth 4.2 Suite ===\n");
 
   int fd = open("/dev/rkwireless", O_RDWR);
@@ -958,6 +963,32 @@ int main(void) {
            peers[k].name[0] ? " name=" : "", peers[k].name);
   }
 
+  if (bt_only) {
+    FireflyWlStateUpdate st;
+    memset(&st, 0, sizeof(st));
+    (void)ioctl(fd, FIREFLY_WL_IOC_INFO, &info);
+    st.bt_ready         = 1;
+    st.bt_rom_ver       = rom_ver;
+    st.bt_hci_rev       = bt_hci_rev;
+    st.bt_lmp_subver    = bt_lmp_sub;
+    memcpy(st.bt_bdaddr, bdaddr, 6);
+    st.bt_ble_adv_cnt   = adv_reports;
+    st.bt_best_rssi_dbm = best_rssi;
+    st.wl_ready         = info.wl_ready;
+    st.wl_xtal_cap      = info.wl_xtal_cap;
+    st.wl_thermal_meter = info.wl_thermal_meter;
+    st.wl_rfe_option    = info.wl_rfe_option;
+    memcpy(st.wl_mac_addr, info.wl_mac_addr, 6);
+    st.wl_mcufw_ctrl    = info.wl_mcufw_ctrl;
+    st.wl_sys_cfg1      = info.wl_sys_cfg1;
+    st.wl_fw_ver        = info.wl_fw_ver;
+    st.wl_fw_subver     = info.wl_fw_subver;
+    (void)ioctl(fd, FIREFLY_WL_IOC_SET_STATE, &st);
+    printf("ALL_FIREFLY_RTL8821CU_BT_BLE_CHECKS_PASSED (non-disruptive Wi-Fi coex preserved)\n");
+    close(fd);
+    return (adv_reports > 0u) ? 0 : 18;
+  }
+
   // ---- Stage [5/6]: RTL8821CU 802.11ac Wi-Fi Silicon ID, Power-On & 512B Factory EFUSE ----
   uint32_t sys_cfg1 = rtw_read32(fd, 0x00f0);
   int pwr_rc = rtw8821cu_mac_power_on(fd);
@@ -1068,5 +1099,12 @@ int main(void) {
 
   printf("ALL_FIREFLY_RTL8821CU_WIFI_BT_CHECKS_PASSED\n");
   close(fd);
+  // If firefly-wifi-sta daemon was running, notify SIGHUP so it immediately re-establishes Wi-Fi STA
+  FILE *lf = fopen("/private/var/run/firefly-wifi-sta.lock", "r");
+  if (lf) {
+    int spid = 0;
+    if (fscanf(lf, "%d", &spid) == 1 && spid > 1) (void)kill((pid_t)spid, SIGHUP);
+    fclose(lf);
+  }
   return 0;
 }

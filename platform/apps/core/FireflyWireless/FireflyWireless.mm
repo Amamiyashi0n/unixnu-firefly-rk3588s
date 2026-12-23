@@ -1455,6 +1455,11 @@ static int runGuiWorker(bool interactiveLoop, const char *optSsid, const char *o
       snprintf(st.aps[0].security, sizeof(st.aps[0].security), "WPA2-CCMP");
       printf("[1/6] Live Wi-Fi STA Active (%s %s ch%u %d dBm ip=%s) — preserving live EHCI1 link\n",
              st.staIfname, st.staBand, st.staChannel, st.staRssi, st.staIp);
+      // Concurrent non-disruptive Bluetooth 4.2 BLE Active Scan over EHCI1 Interface 0 (zero Wi-Fi MAC touch)
+      if (runActiveBle42Scan(&st, 800u)) {
+        printf("[2/6] Concurrent BLE 4.2 Scan over EHCI1 OK: peers=%u reports=%u strongest=%d dBm\n",
+               st.blePeerCount, st.bleTotalReports, st.bleBestRssi);
+      }
     } else {
       // [1/6] Live Dual-Band (2.4 GHz & 5 GHz) 22-Channel Active OTA Wi-Fi Discovery as UID 501
       if (!runDualBandWifiJsonScan(&st, 45u)) {

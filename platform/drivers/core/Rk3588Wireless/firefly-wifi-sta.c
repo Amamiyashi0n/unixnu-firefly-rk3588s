@@ -904,21 +904,153 @@ static int8_t rtw8821c_query_rssi(const uint8_t *phy, bool wlg_at_btg) {
   return (int8_t)pwr;
 }
 
-static void bt_pre_reset_for_coex(int fd, const FireflyWlInfo *info) {
-  for (int i = 0; i < 6; ++i) {
+static int bt_recv_one_evt_sta(int fd, uint8_t ep, uint8_t mps, uint8_t *buf, uint32_t *blen,
+                               uint8_t *evt_out, uint32_t *elen_out, uint32_t timeout_ms) {
+  const uint64_t deadline = now_us() + (uint64_t)timeout_ms * 1000ULL;
+  uint16_t ask = mps ? mps : 16u;
+  while (1) {
+    if (*blen >= 2u) {
+      uint32_t need = 2u + (uint32_t)buf[1];
+      if (*blen >= need && need <= 260u) {
+        memcpy(evt_out, buf, need);
+        *elen_out = need;
+        if (*blen > need) memmove(buf, buf + need, *blen - need);
+        *blen -= need;
+        return 0;
+      }
+    }
+    uint64_t now = now_us();
+    if (now >= deadline) return -1;
+    uint32_t rem = (uint32_t)((deadline - now) / 1000ULL);
+    if (rem == 0u) rem = 1u;
+    uint8_t chunk[64]; uint16_t act = 0; uint32_t cc = 0;
+    (void)wl_pipe(fd, ep, ask, chunk, ask, rem > 35u ? 35u : rem, &act, &cc);
+    if (act > 0u) {
+      if (*blen + act <= 512u) { memcpy(buf + *blen, chunk, act); *blen += act; }
+      else *blen = 0u;
+    }
+  }
+}
+
+static int bt_hci_cmd_sta(int fd, uint8_t ep, uint8_t mps, uint8_t *ebuf, uint32_t *eblen,
+                          uint16_t opcode, const void *param, uint8_t plen,
+                          uint8_t *rp_out, uint32_t rp_cap, uint32_t *rp_len_out, uint32_t timeout_ms) {
+  uint8_t cmd[260];
+  cmd[0] = (uint8_t)(opcode & 0xffu);
+  cmd[1] = (uint8_t)(opcode >> 8);
+  cmd[2] = plen;
+  if (plen > 0u && param) memcpy(cmd + 3, param, plen);
+  uint16_t clen = (uint16_t)(3u + plen);
+  const uint8_t setup[8] = { 0x20u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u,
+                             (uint8_t)(clen & 0xffu), (uint8_t)(clen >> 8) };
+  if (wl_ctrl(fd, 0, setup, cmd, clen, 500, NULL) != 0) return -1;
+  uint64_t deadline = now_us() + (uint64_t)timeout_ms * 1000ULL;
+  while (now_us() < deadline) {
+    uint8_t evt[260]; uint32_t elen = 0;
+    uint32_t rem = (uint32_t)((deadline - now_us()) / 1000ULL);
+    if (rem == 0u) rem = 1u;
+    if (bt_recv_one_evt_sta(fd, ep, mps, ebuf, eblen, evt, &elen, rem) != 0) break;
+    if (evt[0] == 0x0eu && elen >= 5u && rd_le16(evt + 3) == opcode) {
+      uint32_t pay = elen - 5u;
+      if (rp_out && pay > 0u) memcpy(rp_out, evt + 5, pay < rp_cap ? pay : rp_cap);
+      if (rp_len_out) *rp_len_out = pay;
+      return 0;
+    }
+  }
+  return -1;
+}
+
+static void bt_pre_reset_for_coex(int fd, FireflyWlInfo *info) {
+  uint8_t ep = info->bt_evt_ep ? info->bt_evt_ep : 0x81u;
+  uint8_t mps = info->bt_evt_mps ? info->bt_evt_mps : 16u;
+  uint8_t ebuf[512]; uint32_t eblen = 0;
+  for (int i = 0; i < 8; ++i) {
     uint8_t tmp[64]; uint16_t act = 0; uint32_t cc = 0;
-    wl_pipe(fd, info->bt_evt_ep, info->bt_evt_mps ? info->bt_evt_mps : 16u, tmp, 16, 8, &act, &cc);
+    wl_pipe(fd, ep, mps, tmp, mps, 8, &act, &cc);
     if (act == 0u) break;
   }
+
+  uint8_t rp[32] = {0}; uint32_t rplen = 0;
+  if (bt_hci_cmd_sta(fd, ep, mps, ebuf, &eblen, 0x1001u, NULL, 0, rp, sizeof(rp), &rplen, 600) == 0 &&
+      rplen >= 9u && rp[0] == 0u) {
+    uint16_t lmp_sub = rd_le16(rp + 7);
+    uint8_t rom_ver = info->bt_rom_ver ? info->bt_rom_ver : 1u;
+    uint32_t dl_bytes = 0;
+    if (lmp_sub == 0x8821u) {
+      uint8_t rom_rp[8] = {0}; uint32_t rom_len = 0;
+      if (bt_hci_cmd_sta(fd, ep, mps, ebuf, &eblen, 0xfc6du, NULL, 0, rom_rp, sizeof(rom_rp), &rom_len, 600) == 0 &&
+          rom_len >= 2u && rom_rp[0] == 0u) {
+        rom_ver = rom_rp[1];
+        const uint8_t *fw = kRtl8821cBtFw;
+        const uint32_t fw_len = (uint32_t)sizeof(kRtl8821cBtFw);
+        if (fw_len >= 32u && memcmp(fw, "Realtech", 8) == 0) {
+          uint16_t n_patches = rd_le16(fw + 12);
+          const uint8_t *cid_b = fw + 14;
+          const uint8_t *len_b = cid_b + 2u * n_patches;
+          const uint8_t *off_b = len_b + 2u * n_patches;
+          uint16_t plen = 0; uint32_t poff = 0;
+          for (uint16_t i = 0; i < n_patches; ++i) {
+            if (rd_le16(cid_b + 2u * i) == (uint16_t)(rom_ver + 1u)) {
+              plen = rd_le16(len_b + 2u * i); poff = rd_le32(off_b + 4u * i); break;
+            }
+          }
+          if (poff > 0u && plen >= 8u && poff + plen <= fw_len) {
+            uint32_t cfg_len = (uint32_t)sizeof(kRtl8821cBtCfg);
+            uint32_t total = (uint32_t)plen + cfg_len;
+            uint8_t *pbuf = (uint8_t *)malloc(total);
+            if (pbuf) {
+              memcpy(pbuf, fw + poff, plen - 4u);
+              memcpy(pbuf + plen - 4u, fw + 8, 4u);
+              memcpy(pbuf + plen, kRtl8821cBtCfg, cfg_len);
+              uint32_t fnum = total / 252u + 1u;
+              uint8_t j = 0; bool ok = true;
+              for (uint32_t i = 0; i < fnum && ok; ++i) {
+                uint8_t dl[253]; uint8_t idx = j++;
+                if (idx == 0x7fu) j = 1;
+                uint32_t flen = (i == fnum - 1u) ? (total % 252u) : 252u;
+                if (i == fnum - 1u) idx |= 0x80u;
+                dl[0] = idx;
+                if (flen > 0u) memcpy(dl + 1, pbuf + i * 252u, flen);
+                uint8_t drp[8] = {0}; uint32_t dlen = 0;
+                if (bt_hci_cmd_sta(fd, ep, mps, ebuf, &eblen, 0xfc20u, dl, (uint8_t)(flen + 1u),
+                                   drp, sizeof(drp), &dlen, 600) != 0 || dlen < 2u || drp[0] != 0u) ok = false;
+              }
+              if (ok) dl_bytes = total;
+              free(pbuf);
+            }
+          }
+        }
+      }
+    }
+    (void)bt_hci_cmd_sta(fd, ep, mps, ebuf, &eblen, 0x0c03u, NULL, 0, rp, sizeof(rp), &rplen, 800);
+    if (bt_hci_cmd_sta(fd, ep, mps, ebuf, &eblen, 0x1001u, NULL, 0, rp, sizeof(rp), &rplen, 600) == 0 &&
+        rplen >= 9u && rp[0] == 0u) {
+      info->bt_rom_ver    = rom_ver;
+      info->bt_hci_rev    = rd_le16(rp + 2);
+      info->bt_lmp_subver = rd_le16(rp + 7);
+      info->bt_ready      = (info->bt_lmp_subver != 0x8821u) ? 1u : 0u;
+    }
+    if (bt_hci_cmd_sta(fd, ep, mps, ebuf, &eblen, 0x1009u, NULL, 0, rp, sizeof(rp), &rplen, 600) == 0 &&
+        rplen >= 7u && rp[0] == 0u) {
+      memcpy(info->bt_bdaddr, rp + 1, 6);
+    }
+    uint8_t wname[248]; memset(wname, 0, sizeof(wname));
+    strlcpy((char *)wname, "Firefly-RK3588S-Sequoia", sizeof(wname));
+    (void)bt_hci_cmd_sta(fd, ep, mps, ebuf, &eblen, 0x0c13u, wname, 248, rp, sizeof(rp), &rplen, 600);
+    if (info->bt_ready) {
+      printf("  [BT] Bluetooth 4.2 EPATCH Ready: rom=%u fw=0x%04x/0x%04x dl=%uB bd=%02x:%02x:%02x:%02x:%02x:%02x\n",
+             info->bt_rom_ver, info->bt_hci_rev, info->bt_lmp_subver, dl_bytes,
+             info->bt_bdaddr[5], info->bt_bdaddr[4], info->bt_bdaddr[3],
+             info->bt_bdaddr[2], info->bt_bdaddr[1], info->bt_bdaddr[0]);
+    }
+    return;
+  }
+
+  // Fallback bare HCI_Reset if controller didn't respond to version query
   uint8_t cmd[3] = { 0x03u, 0x0cu, 0x00u };
   const uint8_t setup[8] = { 0x20u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x03u, 0x00u };
   (void)wl_ctrl(fd, 0, setup, cmd, 3, 400, NULL);
   usleep(20000);
-  for (int i = 0; i < 4; ++i) {
-    uint8_t tmp[64]; uint16_t act = 0; uint32_t cc = 0;
-    wl_pipe(fd, info->bt_evt_ep, info->bt_evt_mps ? info->bt_evt_mps : 16u, tmp, 16, 10, &act, &cc);
-    if (act == 0u) break;
-  }
 }
 
 // ============================================================================
@@ -2188,6 +2320,7 @@ static void write_sta_status_json(WifiStaCtx *s) {
           "\"tx_ip_pkts\":%llu,\"tx_acks_coalesced\":%llu,\"rx_ip_pkts\":%llu,\"arp_replies\":%llu,\"addba_acks\":%llu,\"tx_ba_acks\":%llu,\"rx_amsdu\":%llu,\"rx_amsdu_sub\":%llu,\"ba_reorders\":%llu,"
           "\"prof_ms\":{\"usb_rx\":%llu,\"crypto\":%llu,\"utun\":%llu,\"usb_tx\":%llu,\"rx_naks\":%llu},"
           "\"rekeys\":%llu,\"reconnects\":%llu,"
+          "\"bt_ready\":%u,\"bt_fw\":\"0x%04x_%04x\","
           "\"usb_ctrl\":%u,\"usb_pipe\":%u,\"usb_err\":%u}\n",
           s->state_str, s->utun_name[0] ? s->utun_name : "none",
           s->high_speed ? "HS-480M" : "FS-12M", s->channel, s->center_ch ? s->center_ch : s->channel,
@@ -2212,6 +2345,9 @@ static void write_sta_status_json(WifiStaCtx *s) {
           (unsigned long long)(s->prof_utun_us / 1000ULL), (unsigned long long)(s->prof_usb_tx_us / 1000ULL),
           (unsigned long long)s->prof_rx_naks,
           (unsigned long long)s->rekeys, (unsigned long long)s->reconnects,
+          (unsigned)(cur_info.bt_ready ? cur_info.bt_ready : s->info.bt_ready),
+          (unsigned)(cur_info.bt_hci_rev ? cur_info.bt_hci_rev : s->info.bt_hci_rev),
+          (unsigned)(cur_info.bt_lmp_subver ? cur_info.bt_lmp_subver : s->info.bt_lmp_subver),
           cur_info.ctrl_xfers, cur_info.pipe_xfers, cur_info.xfer_errors);
   fclose(f);
   chmod(STA_STATUS_PATH ".tmp", 0644);
@@ -2224,9 +2360,11 @@ static void update_kernel_wl_state(const WifiStaCtx *s) {
   if (ioctl(s->wl_fd, FIREFLY_WL_IOC_INFO, &cur) != 0) return;
   FireflyWlStateUpdate upd;
   memset(&upd, 0, sizeof(upd));
-  upd.bt_ready = cur.bt_ready; upd.bt_rom_ver = cur.bt_rom_ver;
-  upd.bt_hci_rev = cur.bt_hci_rev; upd.bt_lmp_subver = cur.bt_lmp_subver;
-  memcpy(upd.bt_bdaddr, cur.bt_bdaddr, 6);
+  upd.bt_ready = s->info.bt_ready ? s->info.bt_ready : cur.bt_ready;
+  upd.bt_rom_ver = s->info.bt_rom_ver ? s->info.bt_rom_ver : cur.bt_rom_ver;
+  upd.bt_hci_rev = s->info.bt_hci_rev ? s->info.bt_hci_rev : cur.bt_hci_rev;
+  upd.bt_lmp_subver = s->info.bt_lmp_subver ? s->info.bt_lmp_subver : cur.bt_lmp_subver;
+  memcpy(upd.bt_bdaddr, s->info.bt_ready ? s->info.bt_bdaddr : cur.bt_bdaddr, 6);
   upd.bt_ble_adv_cnt = cur.bt_ble_adv_cnt; upd.bt_best_rssi_dbm = cur.bt_best_rssi_dbm;
   upd.wl_ready = 1u; upd.wl_xtal_cap = s->xtal_cap;
   upd.wl_thermal_meter = cur.wl_thermal_meter ? cur.wl_thermal_meter : 0x1du;

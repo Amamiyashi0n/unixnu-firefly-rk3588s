@@ -5,6 +5,7 @@
 //   on Firefly ROC-RK3588S-PC running bare-metal macOS Sequoia 15.8.3 (24H241).
 #include <errno.h>
 #include <fcntl.h>
+#include <signal.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -1716,6 +1717,14 @@ int main(int argc, char **argv) {
     }
     if (!opt_json) {
       printf("ALL_FIREFLY_RTL8821CU_DUALBAND_WIFI_SCAN_CHECKS_PASSED\n");
+    }
+  }
+  {
+    FILE *lf = fopen("/private/var/run/firefly-wifi-sta.lock", "r");
+    if (lf) {
+      int spid = 0;
+      if (fscanf(lf, "%d", &spid) == 1 && spid > 1) (void)kill((pid_t)spid, SIGHUP);
+      fclose(lf);
     }
   }
   return (st.ap_count > 0u) ? 0 : 8;
