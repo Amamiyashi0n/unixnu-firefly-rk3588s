@@ -4,9 +4,9 @@ Bare-metal **macOS Sequoia 15.8.3 (24H241)** porting workspace for the **Firefly
 
 ## Current Status
 
-- **最新完整收官里程碑（Probe 276 — 内核 OHCI1 加固与 30 分钟 5 GHz Wi-Fi STA 长稳）**：
-  - 自主冷启动至完整 `UID 501` Aqua 桌面（`xnu-11417.140.69` 16 KiB ARM64e + 2,048 槽 Soft-PAuth 快路径 + 4×Cortex-A76 调度，`0` `armcpu` 警告），冻结零膨胀内核 `v276`（`129,892,352 B`，248 槽自定义虚表 PAC 对齐，修复 `Rk3588Wireless` OHCI 1.0a `ED.sKip` + `SF` 帧边界停表与 `FireflyHid` 控制队列礼让）。
-  - 已完成 **38/38** `/dev/rk*` 64 位 Dual-Arena 驱动、**40/40** `sysctl` 遥测域、**57 款**原生 `arm64e` (`PAC00`) Aqua 工作站、**172 个**零重叠系统框架、**94/94** 冷启动端到端回归 `FAILS=0`；**真实 5 GHz WPA2-PSK Wi-Fi STA (`firefly-wifi-sta`)** 已实测 **30 分钟连续长稳在线**（`0%` 丢包、`min 3.86 ms` 网关 / `3.88 ms` 公网、`tx_errs=0`、`rx_mic_errs=0`、`--config`/`--status`/自动重连就绪），连续 **211+ 次**免手动物理按键在线刷盘与冷启动。
+- **最新完整收官里程碑（Probe 277 — OHCI1 零等待快路径、USB RX 聚合与开机自动连网 5 GHz Wi-Fi STA）**：
+  - 自主冷启动至完整 `UID 501` Aqua 桌面（`xnu-11417.140.69` 16 KiB ARM64e + 2,048 槽 Soft-PAuth 快路径 + 4×Cortex-A76 调度，`0` `armcpu` 警告），冻结零膨胀内核 `v277`（`129,892,352 B`，248 槽自定义虚表 PAC 对齐，`Rk3588Wireless` 集成 OHCI 1.0a `SF` 停表、空闲 ED 零等待快路径、`FireflyHid` 控制队列礼让与 `cc=3` 翻转无缝重试）。
+  - 已完成 **38/38** `/dev/rk*` 64 位 Dual-Arena 驱动、**40/40** `sysctl` 遥测域、**57 款**原生 `arm64e` (`PAC00`) Aqua 工作站（`FireflyWireless.app` 顶栏已集成实时 STA 在线 HUD）、**172 个**零重叠系统框架、**94/94** 冷启动端到端回归 `FAILS=0`；**真实 5 GHz WPA2-PSK Wi-Fi STA (`firefly-wifi-sta`)** 支持开机免命令自动连网与 USB RX 硬件聚合，实测 **30 分钟长稳零丢包**、公网 HTTPS **`330.1 KB/s` (`2.64 Mbps`, 7.4× 提速)**、网关 **`min 3.15 ms`**（`tx_errs=0`、`rx_mic_errs=0`、`rx_crc_errs=0`），连续 **212+ 次**免手动物理按键在线刷盘与冷启动。
   - 全仓已按 [`docs/TREE.md`](docs/TREE.md) 完成结构重构与 P0/P1 冗余清理（净释放 ~21+ GiB），下一阶段转入实用能力增强（U 盘 `IOBlockStorageDevice` 自动挂载、真实 Wi-Fi STA 联网）。
 
 ## Core Capabilities Matrix

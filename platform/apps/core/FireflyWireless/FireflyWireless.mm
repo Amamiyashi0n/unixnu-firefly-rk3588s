@@ -947,13 +947,28 @@ static void renderFullWirelessWindowToContext(CGContextRef ctx, CGFloat winW, CG
       st->hwInfo.ctrl_xfers + st->hwInfo.pipe_xfers];
   drawTextLine(ctx, hdrTitle, 18.0, hdrY + 30.0, 12.5, true, 0.45, 0.88, 1.00);
 
+  NSString *staBadge = @"RFE Type-2 Shared-Antenna PTA Coex Active";
+  NSData *staData = [NSData dataWithContentsOfFile:@"/private/var/run/firefly-wifi-sta.json"];
+  if (staData) {
+    NSDictionary *sj = [NSJSONSerialization JSONObjectWithData:staData options:0 error:nil];
+    if ([sj isKindOfClass:[NSDictionary class]] && [sj[@"state"] isKindOfClass:[NSString class]]) {
+      NSString *stStr = sj[@"state"];
+      if ([stStr isEqualToString:@"connected"]) {
+        NSString *ipShow = st->privacyMaskNeighbors ? @"LAN-DHCP" : (sj[@"ip"] ?: @"-");
+        staBadge = [NSString stringWithFormat:@"STA ONLINE (%@ %@ ch%@ %@ dBm ip=%@ up=%@s rx=%@kbps err=%@)",
+                    sj[@"ifname"] ?: @"utun", sj[@"band"] ?: @"5GHz", sj[@"channel"] ?: @0,
+                    sj[@"rssi_dbm"] ?: @0, ipShow, sj[@"uptime_s"] ?: @0,
+                    sj[@"rx_kbps"] ?: @0, sj[@"tx_errs"] ?: @0];
+      }
+    }
+  }
   NSString *hdrSub = [NSString stringWithFormat:
-      @"Wi-Fi MAC %02x:%02x:%02x:%02x:%02x:%02x   |   BT 4.2 BD_ADDR %02x:%02x:%02x:%02x:%02x:%02x (EPATCH 0x%04x/0x%04x)   |   RFE Type-2 Shared-Antenna PTA Coex Active",
+      @"Wi-Fi MAC %02x:%02x:%02x:%02x:%02x:%02x   |   BT 4.2 BD_ADDR %02x:%02x:%02x:%02x:%02x:%02x (EPATCH 0x%04x/0x%04x)   |   %@",
       st->hwInfo.wl_mac_addr[0], st->hwInfo.wl_mac_addr[1], st->hwInfo.wl_mac_addr[2],
       st->hwInfo.wl_mac_addr[3], st->hwInfo.wl_mac_addr[4], st->hwInfo.wl_mac_addr[5],
       st->hwInfo.bt_bdaddr[0], st->hwInfo.bt_bdaddr[1], st->hwInfo.bt_bdaddr[2],
       st->hwInfo.bt_bdaddr[3], st->hwInfo.bt_bdaddr[4], st->hwInfo.bt_bdaddr[5],
-      st->hwInfo.bt_hci_rev, st->hwInfo.bt_lmp_subver];
+      st->hwInfo.bt_hci_rev, st->hwInfo.bt_lmp_subver, staBadge];
   drawTextLine(ctx, hdrSub, 18.0, hdrY + 11.0, 11.0, false, 0.76, 0.83, 0.94);
 
   // Mali-G610 CAMetalLayer Dual-Band RF Spectrum Panel (height 236)

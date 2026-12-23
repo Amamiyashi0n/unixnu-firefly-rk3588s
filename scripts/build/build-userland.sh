@@ -336,6 +336,9 @@ if "desktop/setup.sh" in setup_map:
         "if ! /bin/ps ax -o comm= | /usr/bin/grep -q 'firefly-netd'; then",
         "  /Library/GPUBundles/NativeMaliMetal.bundle/Contents/MacOS/firefly-netd >/private/var/tmp/firefly-netd.log 2>&1 </dev/null &",
         "fi",
+        "if [ -f /private/etc/firefly-wifi.conf ] && ! /bin/ps ax -o comm= | /usr/bin/grep -q 'firefly-wifi-sta'; then",
+        "  (/usr/local/bin/firefly-wifi-sta --config=/private/etc/firefly-wifi.conf >/private/var/tmp/firefly-wifi-sta.log 2>&1) </dev/null >/dev/null 2>&1 &",
+        "fi",
         net_end,
     ])
     net_block = "\n".join(block_lines)

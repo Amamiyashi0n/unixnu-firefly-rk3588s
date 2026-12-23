@@ -557,7 +557,8 @@ static int rtw8821cu_mac_init_full(int fd, uint8_t out_pipes, const uint8_t mac[
   rtw_write16(fd, 0x020c, (uint16_t)(rtw_read16(fd, 0x020c) | 0x0200u));
   rtw_write8(fd, 0x010c, (uint8_t)(rtw_read8(fd, 0x010c) | 0x04u));
   rtw_write8(fd, 0x0283, (uint8_t)(rtw_read8(fd, 0x0283) & 0x7fu));
-  rtw_write16(fd, 0x0280, 0x0100u);
+  // Enable USB RX aggregation: size_th=3 (3 KiB, fits inside 4 KiB OHCI Bulk IN buffer), timeout=6 (~192 us)
+  rtw_write16(fd, 0x0280, 0x0603u);
 
   for (int i = 0; i < 6; ++i) {
     rtw_write8(fd, (uint16_t)(0x0610u + i), mac[i]);
@@ -1122,6 +1123,11 @@ typedef struct {
   uint64_t         arp_replies;
   uint64_t         rekeys;
   uint64_t         reconnects;
+  uint64_t         rate_sample_us;
+  uint64_t         rate_prev_tx_bytes;
+  uint64_t         rate_prev_rx_bytes;
+  uint32_t         tx_kbps;
+  uint32_t         rx_kbps;
   uint16_t         fw_ver;
   uint16_t         fw_sub;
   uint16_t         mcufw_ctrl;
@@ -1657,7 +1663,7 @@ static void configure_wifi_utun_and_dns(WifiStaCtx *s) {
   s->utun_configured = true;
 }
 
-static void write_sta_status_json(const WifiStaCtx *s) {
+static void write_sta_status_json(WifiStaCtx *s) {
   char ip_s[20], mask_s[20], gw_s[20], dns_s[20];
   fmt_ip(s->our_ip, ip_s); fmt_ip(s->netmask, mask_s);
   fmt_ip(s->gw_ip, gw_s);  fmt_ip(s->dns_ip, dns_s);
@@ -1666,7 +1672,22 @@ static void write_sta_status_json(const WifiStaCtx *s) {
   memset(&cur_info, 0, sizeof(cur_info));
   (void)ioctl(s->wl_fd, FIREFLY_WL_IOC_INFO, &cur_info);
 
-  uint64_t up_s = (s->connected_since_us > 0u) ? ((now_us() - s->connected_since_us) / 1000000ULL) : 0ULL;
+  uint64_t now = now_us();
+  uint64_t up_s = (s->connected_since_us > 0u) ? ((now - s->connected_since_us) / 1000000ULL) : 0ULL;
+  if (s->rate_sample_us > 0u && now > s->rate_sample_us + 500000ULL) {
+    uint64_t dt_ms = (now - s->rate_sample_us) / 1000ULL;
+    uint64_t dtx = (s->tx_bytes >= s->rate_prev_tx_bytes) ? (s->tx_bytes - s->rate_prev_tx_bytes) : 0ULL;
+    uint64_t drx = (s->rx_bytes >= s->rate_prev_rx_bytes) ? (s->rx_bytes - s->rate_prev_rx_bytes) : 0ULL;
+    s->tx_kbps = (uint32_t)((dtx * 8ULL) / dt_ms);
+    s->rx_kbps = (uint32_t)((drx * 8ULL) / dt_ms);
+    s->rate_sample_us = now;
+    s->rate_prev_tx_bytes = s->tx_bytes;
+    s->rate_prev_rx_bytes = s->rx_bytes;
+  } else if (s->rate_sample_us == 0u) {
+    s->rate_sample_us = now;
+    s->rate_prev_tx_bytes = s->tx_bytes;
+    s->rate_prev_rx_bytes = s->rx_bytes;
+  }
 
   FILE *f = fopen(STA_STATUS_PATH ".tmp", "w");
   if (!f) return;
@@ -1675,8 +1696,8 @@ static void write_sta_status_json(const WifiStaCtx *s) {
           "\"rssi_dbm\":%d,\"aid\":%u,\"wpa2\":%u,\"ptk_installed\":%u,\"gtk_id\":%u,"
           "\"ip\":\"%s\",\"netmask\":\"%s\",\"gateway\":\"%s\",\"dns\":\"%s\","
           "\"sc_dns_ok\":%d,\"pid\":%d,\"uptime_s\":%llu,"
-          "\"tx_frames\":%llu,\"tx_bytes\":%llu,\"tx_errs\":%llu,"
-          "\"rx_frames\":%llu,\"rx_bytes\":%llu,\"rx_mic_errs\":%llu,\"rx_crc_errs\":%llu,"
+          "\"tx_frames\":%llu,\"tx_bytes\":%llu,\"tx_errs\":%llu,\"tx_kbps\":%u,"
+          "\"rx_frames\":%llu,\"rx_bytes\":%llu,\"rx_mic_errs\":%llu,\"rx_crc_errs\":%llu,\"rx_kbps\":%u,"
           "\"tx_ip_pkts\":%llu,\"rx_ip_pkts\":%llu,\"arp_replies\":%llu,"
           "\"rekeys\":%llu,\"reconnects\":%llu,"
           "\"usb_ctrl\":%u,\"usb_pipe\":%u,\"usb_err\":%u}\n",
@@ -1685,11 +1706,12 @@ static void write_sta_status_json(const WifiStaCtx *s) {
           s->use_wpa2 ? 1u : 0u, s->ptk_installed ? 1u : 0u, (unsigned)s->gtk_active_id,
           ip_s, mask_s, gw_s, dns_s, s->sc_dns_ok, (int)getpid(), (unsigned long long)up_s,
           (unsigned long long)s->tx_frames, (unsigned long long)s->tx_bytes,
-          (unsigned long long)s->tx_errs, (unsigned long long)s->rx_frames,
-          (unsigned long long)s->rx_bytes, (unsigned long long)s->rx_mic_errs,
-          (unsigned long long)s->rx_crc_errs, (unsigned long long)s->tx_ip_pkts,
-          (unsigned long long)s->rx_ip_pkts, (unsigned long long)s->arp_replies,
-          (unsigned long long)s->rekeys, (unsigned long long)s->reconnects,
+          (unsigned long long)s->tx_errs, s->tx_kbps,
+          (unsigned long long)s->rx_frames, (unsigned long long)s->rx_bytes,
+          (unsigned long long)s->rx_mic_errs, (unsigned long long)s->rx_crc_errs, s->rx_kbps,
+          (unsigned long long)s->tx_ip_pkts, (unsigned long long)s->rx_ip_pkts,
+          (unsigned long long)s->arp_replies, (unsigned long long)s->rekeys,
+          (unsigned long long)s->reconnects,
           cur_info.ctrl_xfers, cur_info.pipe_xfers, cur_info.xfer_errors);
   fclose(f);
   chmod(STA_STATUS_PATH ".tmp", 0644);

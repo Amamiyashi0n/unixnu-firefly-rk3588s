@@ -6,7 +6,7 @@
 
 ---
 
-## 1. Consolidated Milestone Summary (Probes 1–276)
+## 1. Consolidated Milestone Summary (Probes 1–277)
 
 | Stage / Probes | Milestone Summary | Key Verified Metrics |
 | --- | --- | --- |
@@ -20,7 +20,7 @@
 | **Probes 263–269** | 满 32 位 (`0xffffffff`) `/dev/rk*` 收官 | 32/32 `/dev/rk*`、34 域 `sysctl`、51 款原生应用、148 系统框架、`0x314d0000` 独立汇总页、82/82 冷启动回归 `FAILS=0` |
 | **Probes 270–274** | 64 位 Dual-Arena (`0x1fffffffffULL`) 与 `cdevsw` 次设备复用 | 突破 32 槽上限（Arena 0 `0x31400000` + Arena 1 `0x31500000+`）、零新 major 复用（`0x3e/0x3d/0x3c:1`）、**37/37** `/dev/rk*`、**39/39** `sysctl`、**56 款**应用、**168** 框架、**92/92** `FAILS=0`（已推 `origin/main` `626455c`） |
 | **Probe 275** | 第 38 路 `Rk3588GicTmrWdt64` (`/dev/rkgictmr64`, `0x3b:1`) + 第 57 款 `FireflyGicTmr64Studio.app` (172 框架) + 94/94 回归 | **38/38** `/dev/rk*`、**40/40** `sysctl`、**57 款**应用、**172** 框架、**94/94** `FAILS=0` |
-| **Probe 276 (Wi-Fi STA & OHCI1 加固)** | 内核 `v276`（`129,892,352 B` 零膨胀 + 248 槽 PAC 对齐）：修复 `Rk3588Wireless.cpp` OHCI 1.0a §5.2.7.1.2 `ED.sKip` -> `BLE=0` -> `SF` 帧边界停止顺序与 `FireflyHid` 控制队列礼让；`firefly-wifi-sta` 加固单调时钟、自适应空闲/突发调度、`--config`/`--status` 与自动重连 | 根除 15s/12min OHCI1 锁死，实测 **30 分钟连续 5 GHz WPA2-PSK 长稳在线**（`0%` 丢包、`min 3.86 ms` 网关 / `3.88 ms` 公网、`tx_errs=0`、`rx_mic_errs=0`、零 SLIRP 实测公网 HTTPS `HTTP/2 200`）；`16/16` `./firefly.sh doctor` 全绿 |
+| **Probe 276–277 (OHCI1 快路径 + 高速自动连网 Wi-Fi STA)** | 内核 `v277`（`129,892,352 B` 零膨胀 + 248 槽 PAC 对齐）：`Rk3588Wireless.cpp` OHCI 1.0a §5.2.7.1.2 `SF` 停表 + §6.4.2.5 空闲 ED 零等待快路径 + `FireflyHid` 礼让 + `cc=3` 翻转自动重试；`firefly-wifi-sta` 硬件 USB RX 聚合 (`0x0603`) + 实时速率遥测 + 开机免命令自动连网；`FireflyWireless.app` 顶栏 STA 状态集成 | 根除 OHCI1 锁死（实测 30 分钟连续在线 `0%` 丢包）；HTTPS 实测从 `44.4 KB/s` 暴涨 **7.4× 至 `330.1 KB/s` (`2.64 Mbps`, `0.768 s`)**，网关延迟 **`min 3.15 ms` / `avg 4.56 ms`**，`tx_errs=0`、`rx_mic_errs=0`、`rx_crc_errs=0`，`16/16` `./firefly.sh doctor` 全绿 |
 
 > 完整逐轮技术参数、CDHash、SHA-256 与日志路径见 `.agent/history-probes.md`、`inventory/INDEX.md` 与 `inventory/SHA256SUMS`。
 

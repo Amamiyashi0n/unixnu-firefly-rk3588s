@@ -197,7 +197,10 @@ void waitOhciSofLocked() {
 }
 
 void stopBulkListLocked(OhciEd *ed, bool wasDone) {
-  if (ed) {
+  // OHCI 1.0a §6.4.2.5 fastpath: if transfer retired cleanly (headP == tailP) and HC already
+  // advanced HcBulkCurrentED to 0 (end of list), no active Bulk TD remains -> skip 1ms SOF wait!
+  const bool hwIdle = wasDone && (rd32(gOhci1, kHcBulkCurrED) == 0u);
+  if (!hwIdle && ed) {
     ed->info |= (1u << 14); // sKip bit: prevent HC from fetching any further TDs on this ED
     dmaCleanInv(ed, sizeof(OhciEd));
   }
@@ -212,9 +215,11 @@ void stopBulkListLocked(OhciEd *ed, bool wasDone) {
     }
     break;
   }
-  // MUST wait for Start-of-Frame AFTER clearing BLE before modifying HcBulkHeadED/HcBulkCurrED!
-  waitOhciSofLocked();
-  if (!wasDone) IODelay(50);
+  if (!hwIdle) {
+    // MUST wait for Start-of-Frame AFTER clearing BLE before modifying HcBulkHeadED/HcBulkCurrED!
+    waitOhciSofLocked();
+    if (!wasDone) IODelay(50);
+  }
   wr32(gOhci1, kHcBulkHeadED, 0u);
   wr32(gOhci1, kHcBulkCurrED, 0u);
 }
@@ -409,56 +414,62 @@ int doPipeXferLocked(uint8_t addr, uint8_t epAddr, uint16_t mps,
     dmaCleanInv(gDmaVirt + kOffDataBuf, len);
   }
 
-  tdDum->info = 0u; tdDum->cbp = 0u; tdDum->nextTD = 0u; tdDum->be = 0u;
-
   uint8_t &tog = dirIn ? gToggleIn[epNum] : gToggleOut[epNum];
   const uint32_t pid = dirIn ? (2u << 19) : (1u << 19);
-  td0->info   = (0xfu << 28) | (0u << 24) | pid | (dirIn ? (1u << 18) : 0u);
-  td0->cbp    = (len > 0u) ? (kDmaPhysBase + kOffDataBuf) : 0u;
-  td0->be     = (len > 0u) ? (kDmaPhysBase + kOffDataBuf + len - 1u) : 0u;
-  td0->nextTD = kDmaPhysBase + kOffTdDummy;
 
-  ed->info   = (static_cast<uint32_t>(mps) << 16) |
-               (static_cast<uint32_t>(epNum) << 7) |
-               (static_cast<uint32_t>(addr) & 0x7fu);
-  ed->tailP  = kDmaPhysBase + kOffTdDummy;
-  ed->headP  = (kDmaPhysBase + kOffTd0) | (tog ? 2u : 0u);
-  ed->nextED = 0u;
-
-  dmaCleanInv(gDmaVirt + kOffEd, 0x200u);
-  const bool done = runBulkHeadEdLocked(ed, kDmaPhysBase + kOffEd, timeoutMs);
-  dmaCleanInv(td0, sizeof(OhciTd));
-
-  const uint32_t cc = (td0->info >> 28) & 0xfu;
-  if (ccOut) *ccOut = cc;
-
+  uint32_t cc = 0xfu;
   uint16_t actual = 0u;
-  if (done && (cc == 0u || cc == 9u)) {
-    tog = static_cast<uint8_t>((ed->headP >> 1) & 1u);
-    if (len > 0u) {
-      actual = (td0->cbp == 0u) ? len : static_cast<uint16_t>(td0->cbp - (kDmaPhysBase + kOffDataBuf));
-      if (actual > len) actual = len;
+  for (int attempt = 0; attempt < 2; ++attempt) {
+    tdDum->info = 0u; tdDum->cbp = 0u; tdDum->nextTD = 0u; tdDum->be = 0u;
+    td0->info   = (0xfu << 28) | (0u << 24) | pid | (dirIn ? (1u << 18) : 0u);
+    td0->cbp    = (len > 0u) ? (kDmaPhysBase + kOffDataBuf) : 0u;
+    td0->be     = (len > 0u) ? (kDmaPhysBase + kOffDataBuf + len - 1u) : 0u;
+    td0->nextTD = kDmaPhysBase + kOffTdDummy;
+
+    ed->info   = (static_cast<uint32_t>(mps) << 16) |
+                 (static_cast<uint32_t>(epNum) << 7) |
+                 (static_cast<uint32_t>(addr) & 0x7fu);
+    ed->tailP  = kDmaPhysBase + kOffTdDummy;
+    ed->headP  = (kDmaPhysBase + kOffTd0) | (tog ? 2u : 0u);
+    ed->nextED = 0u;
+
+    dmaCleanInv(gDmaVirt + kOffEd, 0x200u);
+    const bool done = runBulkHeadEdLocked(ed, kDmaPhysBase + kOffEd, timeoutMs);
+    dmaCleanInv(td0, sizeof(OhciTd));
+
+    cc = (td0->info >> 28) & 0xfu;
+    if (done && (cc == 0u || cc == 9u)) {
+      tog = static_cast<uint8_t>((ed->headP >> 1) & 1u);
+      if (len > 0u) {
+        actual = (td0->cbp == 0u) ? len : static_cast<uint16_t>(td0->cbp - (kDmaPhysBase + kOffDataBuf));
+        if (actual > len) actual = len;
+        if (dirIn && data && actual > 0u) {
+          dmaCleanInv(gDmaVirt + kOffDataBuf, actual);
+          for (uint16_t i = 0; i < actual; ++i) data[i] = gDmaVirt[kOffDataBuf + i];
+        }
+      }
+      if (ccOut) *ccOut = cc;
+      if (actualOut) *actualOut = actual;
+      __atomic_fetch_add(&gInfo.pipe_xfers, 1u, __ATOMIC_RELAXED);
+      return 0;
+    }
+
+    if ((ed->headP & 1u) != 0u && cc == 3u) {
+      tog ^= 1u; // DataToggleMismatch: resync and immediately retry once seamlessly
+      if (attempt == 0) continue;
+    } else if (td0->cbp > (kDmaPhysBase + kOffDataBuf) && td0->cbp <= (kDmaPhysBase + kOffDataBuf + len)) {
+      // Partial packets transferred before NAK timeout: preserve OHCI toggleCarry & partial IN bytes
+      tog = static_cast<uint8_t>((ed->headP >> 1) & 1u);
+      actual = static_cast<uint16_t>(td0->cbp - (kDmaPhysBase + kOffDataBuf));
       if (dirIn && data && actual > 0u) {
         dmaCleanInv(gDmaVirt + kOffDataBuf, actual);
         for (uint16_t i = 0; i < actual; ++i) data[i] = gDmaVirt[kOffDataBuf + i];
       }
     }
-    if (actualOut) *actualOut = actual;
-    __atomic_fetch_add(&gInfo.pipe_xfers, 1u, __ATOMIC_RELAXED);
-    return 0;
+    break;
   }
 
-  if ((ed->headP & 1u) != 0u && cc == 3u) {
-    tog ^= 1u; // DataToggleMismatch auto-resync
-  } else if (td0->cbp > (kDmaPhysBase + kOffDataBuf) && td0->cbp <= (kDmaPhysBase + kOffDataBuf + len)) {
-    // Partial packets transferred before NAK timeout: preserve OHCI toggleCarry & partial IN bytes
-    tog = static_cast<uint8_t>((ed->headP >> 1) & 1u);
-    actual = static_cast<uint16_t>(td0->cbp - (kDmaPhysBase + kOffDataBuf));
-    if (dirIn && data && actual > 0u) {
-      dmaCleanInv(gDmaVirt + kOffDataBuf, actual);
-      for (uint16_t i = 0; i < actual; ++i) data[i] = gDmaVirt[kOffDataBuf + i];
-    }
-  }
+  if (ccOut) *ccOut = cc;
   if (actualOut) *actualOut = actual;
   if (cc != 0xfu) {
     __atomic_fetch_add(&gInfo.xfer_errors, 1u, __ATOMIC_RELAXED);
