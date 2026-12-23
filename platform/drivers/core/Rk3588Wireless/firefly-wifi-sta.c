@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// firefly-wifi-sta.c: Native macOS Sequoia 15.8.3 (arm64e PAC) Real-World IEEE 802.11
-//   Infrastructure STA Daemon for Onboard Realtek RTL8821CU (0bda:c820) on RK3588S.
+// firefly-wifi-sta.c: Production-Grade Native macOS Sequoia 15.8.3 (arm64e PAC)
+//   IEEE 802.11 Infrastructure STA Daemon for Onboard Realtek RTL8821CU (0bda:c820).
 //   Features: Dual-Band 2.4/5 GHz Radio Bring-Up, Directed Scan, Open Auth + Assoc,
 //   IEEE 802.11i WPA2-PSK 4-Way Handshake + GTK Group Rekey, Software AES-128-CCM,
-//   RFC 2131 DHCPv4 Client, ARP Responder/Resolver, Native XNU utun L3 Data Plane,
-//   and SCDynamicStore Global IPv4/DNS Integration.
-//   Credentials are supplied strictly at runtime via CLI/env (never hardcoded).
+//   RFC 2131 DHCPv4 Client + Lease Renewal, ARP Responder/Liveness Probe, Native XNU
+//   utun L3 Data Plane, SCDynamicStore Global DNS, Adaptive Idle/Burst OHCI1 Pacing,
+//   Deauth/Stall Auto-Reconnect, --config (0600) & --status Diagnostics.
+//   Credentials are supplied strictly at runtime via CLI/env/local-config (never hardcoded).
 
 #include <CommonCrypto/CommonCryptor.h>
 #include <CommonCrypto/CommonDigest.h>
@@ -45,7 +46,7 @@
 
 #define STA_STATUS_PATH "/private/var/run/firefly-wifi-sta.json"
 #define STA_MTU         1460
-#define TX_RING_SLOTS   64
+#define TX_RING_SLOTS   128
 #define TX_MAX_FRAME    1600
 #define ARP_CACHE_SIZE  32
 
@@ -53,9 +54,9 @@ static volatile sig_atomic_t g_stop = 0;
 static void on_signal(int sig) { (void)sig; g_stop = 1; }
 
 static uint64_t now_us(void) {
-  struct timeval tv;
-  gettimeofday(&tv, NULL);
-  return (uint64_t)tv.tv_sec * 1000000ULL + (uint64_t)tv.tv_usec;
+  struct timespec ts;
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return (uint64_t)ts.tv_sec * 1000000ULL + (uint64_t)(ts.tv_nsec / 1000LL);
 }
 
 static uint16_t rd_le16(const uint8_t *p) { return (uint16_t)p[0] | ((uint16_t)p[1] << 8); }
@@ -126,20 +127,25 @@ static int wl_pipe(int fd, uint8_t ep, uint16_t mps, void *data, uint16_t len,
   return rc;
 }
 
+static void wl_clear_ep_halt(int fd, uint8_t ep) {
+  const uint8_t setup[8] = { 0x02u, 0x01u, 0x00u, 0x00u, ep, 0x00u, 0x00u, 0x00u };
+  (void)wl_ctrl(fd, 0, setup, NULL, 0, 200, NULL);
+}
+
 static int rtw_read(int fd, uint16_t reg, void *out, uint16_t len) {
   const uint8_t setup[8] = {
     0xc0u, 0x05u, (uint8_t)(reg & 0xffu), (uint8_t)(reg >> 8),
     0x00u, 0x00u, (uint8_t)(len & 0xffu), (uint8_t)(len >> 8)
   };
   uint16_t act = 0;
-  return (wl_ctrl(fd, 0, setup, out, len, 500, &act) == 0 && act == len) ? 0 : -1;
+  return (wl_ctrl(fd, 0, setup, out, len, 400, &act) == 0 && act == len) ? 0 : -1;
 }
 static int rtw_write(int fd, uint16_t reg, const void *in, uint16_t len) {
   const uint8_t setup[8] = {
     0x40u, 0x05u, (uint8_t)(reg & 0xffu), (uint8_t)(reg >> 8),
     0x00u, 0x00u, (uint8_t)(len & 0xffu), (uint8_t)(len >> 8)
   };
-  return wl_ctrl(fd, 0, setup, (void *)in, len, 500, NULL);
+  return wl_ctrl(fd, 0, setup, (void *)in, len, 400, NULL);
 }
 static uint8_t rtw_read8(int fd, uint16_t reg) { uint8_t v = 0; rtw_read(fd, reg, &v, 1); return v; }
 static uint16_t rtw_read16(int fd, uint16_t reg) { uint8_t b[2] = {0, 0}; rtw_read(fd, reg, b, 2); return rd_le16(b); }
@@ -180,24 +186,28 @@ static void rtw_write_rf(int fd, uint8_t addr, uint32_t mask, uint32_t data) {
 }
 
 static int rtw_ltecoex_read(int fd, uint16_t reg, uint32_t *out) {
-  for (int i = 0; i < 500; ++i) {
-    if (rtw_read32(fd, 0x1700) & 0x20000000u) {
+  for (int i = 0; i < 40; ++i) {
+    uint32_t st = 0;
+    if (rtw_read(fd, 0x1700, &st, 4) != 0) return -1;
+    if (st & 0x20000000u) {
       rtw_write32(fd, 0x1700, 0x800f0000u | reg);
       *out = rtw_read32(fd, 0x1708);
       return 0;
     }
-    usleep(100);
+    usleep(200);
   }
   return -1;
 }
 static int rtw_ltecoex_write(int fd, uint16_t reg, uint32_t val) {
-  for (int i = 0; i < 500; ++i) {
-    if (rtw_read32(fd, 0x1700) & 0x20000000u) {
+  for (int i = 0; i < 40; ++i) {
+    uint32_t st = 0;
+    if (rtw_read(fd, 0x1700, &st, 4) != 0) return -1;
+    if (st & 0x20000000u) {
       rtw_write32(fd, 0x1704, val);
       rtw_write32(fd, 0x1700, 0xc00f0000u | reg);
       return 0;
     }
-    usleep(100);
+    usleep(200);
   }
   return -1;
 }
@@ -278,8 +288,7 @@ static int rtw8821cu_read_efuse(int fd, uint8_t phys_map[512], uint8_t log_map[5
   uint32_t ctl_base = rtw_read32(fd, 0x0030) & 0x7ffc0000u;
   for (uint32_t addr = 0; addr < 512u; ++addr) {
     rtw_write32(fd, 0x0030, ctl_base | ((addr & 0x3ffu) << 8));
-    uint32_t v = 0;
-    int ok = 0;
+    uint32_t v = 0; int ok = 0;
     for (int t = 0; t < 500; ++t) {
       v = rtw_read32(fd, 0x0030);
       if (v & 0x80000000u) { ok = 1; break; }
@@ -295,8 +304,7 @@ static int rtw8821cu_read_efuse(int fd, uint8_t phys_map[512], uint8_t log_map[5
   const uint32_t avail = 512u - 0x60u;
   while (i < avail && phys_map[i] != 0xffu) {
     uint8_t hdr = phys_map[i++];
-    uint32_t offset = 0;
-    uint8_t wren = 0;
+    uint32_t offset = 0; uint8_t wren = 0;
     if ((hdr & 0x1fu) == 0x0fu) {
       if (i >= avail) break;
       uint8_t hdr2 = phys_map[i++];
@@ -378,8 +386,7 @@ static int rtw_download_fw_section(int fd, uint8_t bulk_out_ep, const uint8_t *d
       usleep(100);
     }
     if (!dma_ok) return -2;
-    first = 0;
-    off += chunk;
+    first = 0; off += chunk;
   }
   uint8_t fw_ctrl = rtw_read8(fd, 0x0080);
   if (rtw_read32(fd, 0x1208) & (1u << 27)) return -3;
@@ -477,7 +484,7 @@ static int rtw8821cu_mac_init_full(int fd, uint8_t out_pipes, const uint8_t mac[
   rtw_write32(fd, 0x1330, 0x80000000u);
   rtw_write8(fd, 0x010c, (uint8_t)(rtw_read8(fd, 0x010c) | 0x01u));
 
-  uint16_t lpq  = (out_pipes >= 3) ? 0x0010u : 0x0000u;
+  uint16_t lpq  = (out_pipes >= 3) ? 0x0020u : 0x0000u; // Generous LPQ for BE data bursts
   uint16_t npq  = 0x0010u;
   uint16_t hpq  = 0x0010u;
   uint16_t pubq = (uint16_t)(0x01ccu - (hpq + npq + lpq + 1u));
@@ -657,7 +664,6 @@ static void rtw8821cu_phy_set_param(int fd, Rtw8821cRadioCtx *ctx) {
   ctx->def_aac = rtw_read32(fd, 0x0aac);
   rtw_write32(fd, 0x1c94, 0xafffafffu);
 
-  // Pure SW crypto pass-through (REG_SECCFG=0, ENSEC=0), generous retry limits, full RX filters
   rtw_write8(fd, 0x0101, 0x00u);
   rtw_write16(fd, 0x0680, 0x0000u);
   rtw_write16(fd, 0x042a, 0x3030u);
@@ -700,7 +706,7 @@ static void rtw8821cu_coex_grant_wifi(int fd, Rtw8821cRadioCtx *ctx, bool is_5g)
 static void rtw8821cu_coex_restore_bt_shared(int fd, const Rtw8821cRadioCtx *ctx) {
   uint32_t v38 = ctx->lte38_orig ? ctx->lte38_orig : 0x00004700u;
   v38 = (v38 & 0xffff00ffu) | 0x00004700u;
-  (void)rtw_ltecoex_write(fd, 0x38, v38);
+  if (rtw_ltecoex_write(fd, 0x38, v38) != 0) return;
   rtw_write8(fd, 0x0073, (uint8_t)(rtw_read8(fd, 0x0073) & ~0x04u));
   rtw_write8(fd, 0x0cb4, 0x77u);
   rtw_write32(fd, 0x0cb4, (rtw_read32(fd, 0x0cb4) & 0x0fffffffu) | 0x10000000u);
@@ -856,7 +862,6 @@ static void wpa2_prf384(const uint8_t pmk[32], const uint8_t aa[6], const uint8_
   memcpy(out_ptk, full, 48u);
 }
 
-// General-length RFC 3394 AES-128 Key Unwrap (supports any n >= 2 64-bit blocks, up to 512 B)
 static bool rfc3394_aes_unwrap(const uint8_t kek[16], const uint8_t *wrapped, size_t wrapped_len,
                                uint8_t *out_plain, size_t *out_plain_len) {
   if (wrapped_len < 24u || (wrapped_len & 7u) != 0u || wrapped_len > 520u) return false;
@@ -1019,7 +1024,7 @@ static bool aes128_ccm_decrypt(const uint8_t key[16], const uint8_t nonce[13],
 }
 
 // ============================================================================
-// Part 3: STA State, TX Ring, ARP Cache & macOS XNU utun + SCDynamicStore
+// Part 3: STA State, TX Ring, Wakeup Pipe, ARP Cache & macOS XNU utun
 // ============================================================================
 typedef struct {
   uint32_t ip_be;
@@ -1042,6 +1047,7 @@ typedef struct {
 
   char             ssid[36];
   char             psk[68];
+  uint8_t          hint_ch;
   uint8_t          sta_mac[6];
   uint8_t          bssid[6];
   uint8_t          channel;
@@ -1055,6 +1061,7 @@ typedef struct {
 
   // WPA2-PSK Keys
   uint8_t          pmk[32];
+  bool             pmk_ready;
   uint8_t          kck[16];
   uint8_t          kek[16];
   uint8_t          tk[16];
@@ -1075,20 +1082,32 @@ typedef struct {
   uint32_t         dns_ip;
   uint32_t         dhcp_server_ip;
   uint32_t         lease_sec;
+  uint64_t         lease_acquired_us;
   uint8_t          gw_mac[6];
   bool             have_gw_mac;
   ArpEntry         arp[ARP_CACHE_SIZE];
 
-  // macOS utun
+  // macOS utun + instant TX wakeup pipe
   int              utun_fd;
   char             utun_name[IFNAMSIZ];
   int              sc_dns_ok;
+  bool             utun_configured;
+  int              wake_pipe[2];
 
   // Outbound IPv4 TX ring (utun reader -> Wi-Fi loop)
   pthread_mutex_t  tx_mu;
   TxSlot           tx_ring[TX_RING_SLOTS];
   uint32_t         tx_head;
   uint32_t         tx_tail;
+
+  // Link health & adaptive pacing
+  bool             need_reconnect;
+  uint32_t         consec_tx_errs;
+  uint32_t         missed_arp_probes;
+  uint64_t         last_rx_any_us;
+  uint64_t         last_gw_arp_us;
+  uint64_t         last_active_us;
+  uint64_t         connected_since_us;
 
   // Telemetry counters
   uint64_t         tx_frames;
@@ -1102,6 +1121,7 @@ typedef struct {
   uint64_t         rx_ip_pkts;
   uint64_t         arp_replies;
   uint64_t         rekeys;
+  uint64_t         reconnects;
   uint16_t         fw_ver;
   uint16_t         fw_sub;
   uint16_t         mcufw_ctrl;
@@ -1123,8 +1143,10 @@ static int rtw_tx_mpdu(WifiStaCtx *s, const uint8_t *mpdu, uint32_t len,
   uint32_t qsel = is_mgmt ? 0x12u : 0x00u;
   uint32_t rate_id = s->is_5g ? 4u : 6u;
   uint32_t dw1 = (qsel << 8) | (rate_id << 16) | (1u << 29);
-  uint32_t dw3 = (1u << 8) | (1u << 10) | (1u << 15); // disdatafb | disrtsfb | use_rate
-  uint32_t hw_rate = basic_rate ? (s->is_5g ? 0x04u : 0x00u) : 0x08u; // 6M/1M basic, 24M OFDM data
+  uint32_t dw3 = (1u << 8) | (1u << 10) | (1u << 15);
+  // 24 Mbps OFDM (0x08, 16-QAM) on 5G data for +8 dB link margin at -76 dBm (still 3x faster than OHCI1 12 Mbps),
+  // 18 Mbps (0x07) on 2.4G, 6M/1M basic rates for mgmt/EAPOL
+  uint32_t hw_rate = basic_rate ? (s->is_5g ? 0x04u : 0x00u) : (s->is_5g ? 0x08u : 0x07u);
   uint32_t dw4 = hw_rate | 0x0001ff00u;
   uint32_t dw9 = ((uint32_t)seq << 12);
 
@@ -1135,7 +1157,6 @@ static int rtw_tx_mpdu(WifiStaCtx *s, const uint8_t *mpdu, uint32_t len,
   wr_le32(pkt + 0x24, dw9);
   rtw_fill_txdesc_csum(pkt);
 
-  // Avoid exact 64B Full-Speed USB MPS multiple by appending 4 zero pad bytes after MPDU (dw0 keeps exact len!)
   uint32_t usb_len = 48u + len;
   if ((usb_len & 63u) == 0u) {
     memset(pkt + usb_len, 0, 4);
@@ -1148,9 +1169,16 @@ static int rtw_tx_mpdu(WifiStaCtx *s, const uint8_t *mpdu, uint32_t len,
   if (rc == 0 && act == (uint16_t)usb_len) {
     s->tx_frames++;
     s->tx_bytes += len;
+    s->consec_tx_errs = 0;
     return 0;
   }
   s->tx_errs++;
+  s->consec_tx_errs++;
+  if (s->consec_tx_errs <= 3u || s->consec_tx_errs == 8u) {
+    fprintf(stderr, "[sta] TX err #%u on ep=0x%02x len=%u rc=%d act=%u cc=0x%x\n",
+            s->consec_tx_errs, (unsigned)ep, (unsigned)usb_len, rc, (unsigned)act, cc);
+  }
+  if (s->consec_tx_errs >= 8u) s->need_reconnect = true;
   return -1;
 }
 
@@ -1165,12 +1193,12 @@ static int sta_send_data_frame(WifiStaCtx *s, const uint8_t dst_mac[6], uint16_t
   size_t plain_len = 8u + pay_len;
 
   uint8_t mpdu[24 + 8 + 8 + 1536 + 8];
-  uint16_t fc = encrypt ? 0x4108u : 0x0108u; // Data | ToDS | [Protected]
+  uint16_t fc = encrypt ? 0x4108u : 0x0108u;
   wr_le16(mpdu + 0, fc);
   wr_le16(mpdu + 2, 0x0000u);
-  memcpy(mpdu + 4,  s->bssid, 6);   // A1 = BSSID (ToDS=1)
-  memcpy(mpdu + 10, s->sta_mac, 6); // A2 = SA
-  memcpy(mpdu + 16, dst_mac, 6);    // A3 = DA
+  memcpy(mpdu + 4,  s->bssid, 6);
+  memcpy(mpdu + 10, s->sta_mac, 6);
+  memcpy(mpdu + 16, dst_mac, 6);
   uint16_t seq = (s->tx_seq++) & 0x0fffu;
   wr_le16(mpdu + 22, (uint16_t)(seq << 4));
 
@@ -1181,7 +1209,7 @@ static int sta_send_data_frame(WifiStaCtx *s, const uint8_t dst_mac[6], uint16_t
     ccmp[0] = (uint8_t)(pn & 0xffu);
     ccmp[1] = (uint8_t)((pn >> 8) & 0xffu);
     ccmp[2] = 0x00u;
-    ccmp[3] = 0x20u; // ExtIV=1, KeyID=0
+    ccmp[3] = 0x20u;
     ccmp[4] = (uint8_t)((pn >> 16) & 0xffu);
     ccmp[5] = (uint8_t)((pn >> 24) & 0xffu);
     ccmp[6] = (uint8_t)((pn >> 32) & 0xffu);
@@ -1191,7 +1219,7 @@ static int sta_send_data_frame(WifiStaCtx *s, const uint8_t dst_mac[6], uint16_t
     uint8_t aad[22];
     aad[0] = mpdu[0] & 0x8fu;
     aad[1] = mpdu[1] & 0xc7u;
-    memcpy(aad + 2, mpdu + 4, 18); // A1, A2, A3
+    memcpy(aad + 2, mpdu + 4, 18);
     aad[20] = mpdu[22] & 0x0fu;
     aad[21] = 0x00u;
 
@@ -1211,26 +1239,13 @@ static int sta_send_data_frame(WifiStaCtx *s, const uint8_t dst_mac[6], uint16_t
     memcpy(mpdu + 24, plain, plain_len);
     mpdu_len = 24u + (uint32_t)plain_len;
   }
-
-  // Note: ToDS=1 frames always have unicast A1=BSSID on the air (BMC=0 so AP ACKs them!)
   return rtw_tx_mpdu(s, mpdu, mpdu_len, false, false, (eth_type == 0x888eu));
-}
-
-static void sta_send_null_keepalive(WifiStaCtx *s) {
-  uint8_t mpdu[24];
-  memset(mpdu, 0, sizeof(mpdu));
-  wr_le16(mpdu + 0, 0x0148u); // Null Data | ToDS | PwrMgt=0
-  memcpy(mpdu + 4,  s->bssid, 6);
-  memcpy(mpdu + 10, s->sta_mac, 6);
-  memcpy(mpdu + 16, s->bssid, 6);
-  wr_le16(mpdu + 22, (uint16_t)(((s->tx_seq++) & 0x0fffu) << 4));
-  (void)rtw_tx_mpdu(s, mpdu, 24u, false, false, true);
 }
 
 static void sta_send_deauth(WifiStaCtx *s, uint16_t reason) {
   uint8_t mpdu[26];
   memset(mpdu, 0, sizeof(mpdu));
-  wr_le16(mpdu + 0, 0x00c0u); // Deauth
+  wr_le16(mpdu + 0, 0x00c0u);
   memcpy(mpdu + 4,  s->bssid, 6);
   memcpy(mpdu + 10, s->sta_mac, 6);
   memcpy(mpdu + 16, s->bssid, 6);
@@ -1272,14 +1287,14 @@ static void sta_send_probe_req(WifiStaCtx *s, uint8_t ch, const char *opt_ssid) 
 static void sta_send_auth_req(WifiStaCtx *s) {
   uint8_t mpdu[30];
   memset(mpdu, 0, sizeof(mpdu));
-  wr_le16(mpdu + 0, 0x00b0u); // Auth
+  wr_le16(mpdu + 0, 0x00b0u);
   memcpy(mpdu + 4,  s->bssid, 6);
   memcpy(mpdu + 10, s->sta_mac, 6);
   memcpy(mpdu + 16, s->bssid, 6);
   wr_le16(mpdu + 22, (uint16_t)(((s->tx_seq++) & 0x0fffu) << 4));
-  wr_le16(mpdu + 24, 0x0000u); // Open System
-  wr_le16(mpdu + 26, 0x0001u); // Seq 1
-  wr_le16(mpdu + 28, 0x0000u); // Status 0
+  wr_le16(mpdu + 24, 0x0000u);
+  wr_le16(mpdu + 26, 0x0001u);
+  wr_le16(mpdu + 28, 0x0000u);
   (void)rtw_tx_mpdu(s, mpdu, 30u, true, false, true);
 }
 
@@ -1292,11 +1307,11 @@ static void sta_send_assoc_req(WifiStaCtx *s) {
   memcpy(mpdu + n, s->bssid, 6); n += 6;
   wr_le16(mpdu + n, (uint16_t)(((s->tx_seq++) & 0x0fffu) << 4)); n += 2;
 
-  uint16_t capab = 0x0001u | 0x0400u; // ESS | ShortSlot
-  if (s->use_wpa2) capab |= 0x0010u;  // Privacy
-  if (!s->is_5g)   capab |= 0x0020u;  // ShortPreamble
+  uint16_t capab = 0x0001u | 0x0400u;
+  if (s->use_wpa2) capab |= 0x0010u;
+  if (!s->is_5g)   capab |= 0x0020u;
   wr_le16(mpdu + n, capab); n += 2;
-  wr_le16(mpdu + n, 10u);   n += 2;   // Listen Interval = 10
+  wr_le16(mpdu + n, 10u);   n += 2;
 
   size_t slen = strlen(s->ssid);
   mpdu[n++] = 0x00u; mpdu[n++] = (uint8_t)slen;
@@ -1311,7 +1326,6 @@ static void sta_send_assoc_req(WifiStaCtx *s) {
     static const uint8_t r5g[8] = { 0x8c,0x12,0x98,0x24,0xb0,0x48,0x60,0x6c };
     mpdu[n++] = 1u; mpdu[n++] = 8u; memcpy(mpdu + n, r5g, 8); n += 8;
   }
-
   if (s->use_wpa2) {
     memcpy(mpdu + n, s->sta_rsn_ie, sizeof(s->sta_rsn_ie));
     n += (uint32_t)sizeof(s->sta_rsn_ie);
@@ -1333,11 +1347,13 @@ static uint16_t inet_csum(const uint8_t *buf, size_t len) {
 
 static void arp_update(WifiStaCtx *s, uint32_t ip_be, const uint8_t mac[6]) {
   if (ip_be == 0u || (mac[0] & 1u)) return;
+  uint64_t now = now_us();
   if (s->gw_ip && ip_be == s->gw_ip) {
     memcpy(s->gw_mac, mac, 6);
     s->have_gw_mac = true;
+    s->last_gw_arp_us = now;
+    s->missed_arp_probes = 0;
   }
-  uint64_t now = now_us();
   int free_idx = -1, oldest = 0;
   for (int i = 0; i < ARP_CACHE_SIZE; ++i) {
     if (s->arp[i].ip_be == ip_be) {
@@ -1368,10 +1384,10 @@ static bool arp_lookup(WifiStaCtx *s, uint32_t ip_be, uint8_t out_mac[6]) {
   return false;
 }
 
-static void sta_send_arp(WifiStaCtx *s, uint16_t op, const uint8_t tha[6], uint32_t tpa_be) {
+static void sta_send_arp(WifiStaCtx *s, uint16_t op, const uint8_t tha[6], uint32_t tpa_be, bool unicast_dst) {
   uint8_t arp[28];
-  wr_be16(arp + 0, 1u);       // HTYPE Ethernet
-  wr_be16(arp + 2, 0x0800u);  // PTYPE IPv4
+  wr_be16(arp + 0, 1u);
+  wr_be16(arp + 2, 0x0800u);
   arp[4] = 6u; arp[5] = 4u;
   wr_be16(arp + 6, op);
   memcpy(arp + 8, s->sta_mac, 6);
@@ -1379,7 +1395,8 @@ static void sta_send_arp(WifiStaCtx *s, uint16_t op, const uint8_t tha[6], uint3
   memcpy(arp + 18, tha, 6);
   wr_be32(arp + 24, tpa_be);
   static const uint8_t kBcast[6] = { 0xff,0xff,0xff,0xff,0xff,0xff };
-  (void)sta_send_data_frame(s, (op == 1u) ? kBcast : tha, 0x0806u, arp, sizeof(arp), s->ptk_installed);
+  const uint8_t *dst = (op == 1u && !unicast_dst) ? kBcast : tha;
+  (void)sta_send_data_frame(s, dst, 0x0806u, arp, sizeof(arp), s->ptk_installed);
 }
 
 static void sta_handle_arp(WifiStaCtx *s, const uint8_t *arp, size_t len) {
@@ -1391,7 +1408,7 @@ static void sta_handle_arp(WifiStaCtx *s, const uint8_t *arp, size_t len) {
   uint32_t tpa = rd_be32(arp + 24);
   arp_update(s, spa, sha);
   if (op == 1u && s->our_ip != 0u && tpa == s->our_ip) {
-    sta_send_arp(s, 2u, sha, spa);
+    sta_send_arp(s, 2u, sha, spa, true);
     s->arp_replies++;
   }
 }
@@ -1405,9 +1422,9 @@ static void sta_send_dhcp(WifiStaCtx *s, uint8_t msg_type, uint32_t xid,
 
   bo[0] = 1u; bo[1] = 1u; bo[2] = 6u; bo[3] = 0u;
   wr_be32(bo + 4, xid);
-  wr_be16(bo + 10, 0x0000u); // Unicast flag (works seamlessly with PTK CCMP-128!)
+  wr_be16(bo + 10, 0x0000u);
   memcpy(bo + 28, s->sta_mac, 6);
-  bo[236] = 99; bo[237] = 130; bo[238] = 83; bo[239] = 99; // DHCP Magic Cookie
+  bo[236] = 99; bo[237] = 130; bo[238] = 83; bo[239] = 99;
 
   size_t o = 240;
   bo[o++] = 53; bo[o++] = 1; bo[o++] = msg_type;
@@ -1425,20 +1442,17 @@ static void sta_send_dhcp(WifiStaCtx *s, uint8_t msg_type, uint32_t xid,
 
   uint16_t udp_len = (uint16_t)(8u + o);
   uint16_t ip_len  = (uint16_t)(20u + udp_len);
-
   ip_pkt[0] = 0x45u; ip_pkt[1] = 0x00u;
   wr_be16(ip_pkt + 2, ip_len);
   wr_be16(ip_pkt + 4, (uint16_t)(xid & 0xffffu));
   wr_be16(ip_pkt + 6, 0x0000u);
-  ip_pkt[8] = 64u; ip_pkt[9] = 17u; // UDP
+  ip_pkt[8] = 64u; ip_pkt[9] = 17u;
   wr_be32(ip_pkt + 12, 0x00000000u);
   wr_be32(ip_pkt + 16, 0xffffffffu);
   wr_be16(ip_pkt + 10, inet_csum(ip_pkt, 20u));
 
-  wr_be16(udp + 0, 68u);
-  wr_be16(udp + 2, 67u);
-  wr_be16(udp + 4, udp_len);
-  wr_be16(udp + 6, 0u); // UDP checksum optional for IPv4
+  wr_be16(udp + 0, 68u); wr_be16(udp + 2, 67u);
+  wr_be16(udp + 4, udp_len); wr_be16(udp + 6, 0u);
 
   static const uint8_t kBcast[6] = { 0xff,0xff,0xff,0xff,0xff,0xff };
   (void)sta_send_data_frame(s, kBcast, 0x0800u, ip_pkt, ip_len, s->ptk_installed);
@@ -1446,12 +1460,7 @@ static void sta_send_dhcp(WifiStaCtx *s, uint8_t msg_type, uint32_t xid,
 
 typedef struct {
   uint8_t  msg_type;
-  uint32_t yiaddr;
-  uint32_t netmask;
-  uint32_t router;
-  uint32_t dns;
-  uint32_t server_id;
-  uint32_t lease_sec;
+  uint32_t yiaddr, netmask, router, dns, server_id, lease_sec;
 } DhcpParsed;
 
 static bool parse_dhcp_ip_pkt(const uint8_t *ip, size_t len, uint32_t expect_xid,
@@ -1504,8 +1513,7 @@ typedef Boolean (*fn_SCDynamicStoreSetValue)(SCDynamicStoreRef_t, CFStringRef, C
 static int attach_configd_bootstrap(void) {
   for (int tries = 0; tries < 10; ++tries) {
     int mib[4] = { CTL_KERN, KERN_PROC, KERN_PROC_ALL, 0 };
-    size_t len = 0;
-    pid_t donor = 0;
+    size_t len = 0; pid_t donor = 0;
     if (sysctl(mib, 3, NULL, &len, NULL, 0) == 0 && len > 0) {
       struct kinfo_proc *procs = (struct kinfo_proc *)malloc(len);
       if (procs) {
@@ -1559,10 +1567,8 @@ static int open_utun_interface(char *ifname_out, size_t cap) {
 
 static void configure_wifi_utun_and_dns(WifiStaCtx *s) {
   char ip_s[20], mask_s[20], gw_s[20], dns_s[20], net_s[20];
-  fmt_ip(s->our_ip, ip_s);
-  fmt_ip(s->netmask, mask_s);
-  fmt_ip(s->gw_ip, gw_s);
-  fmt_ip(s->dns_ip, dns_s);
+  fmt_ip(s->our_ip, ip_s); fmt_ip(s->netmask, mask_s);
+  fmt_ip(s->gw_ip, gw_s);  fmt_ip(s->dns_ip, dns_s);
   fmt_ip(s->our_ip & s->netmask, net_s);
 
   int prefix = __builtin_popcount(s->netmask);
@@ -1571,13 +1577,11 @@ static void configure_wifi_utun_and_dns(WifiStaCtx *s) {
            "/sbin/ifconfig %s inet %s %s netmask %s mtu %d up >/dev/null 2>&1",
            s->utun_name, ip_s, gw_s, mask_s, STA_MTU);
   (void)system(cmd);
-
   snprintf(cmd, sizeof(cmd),
            "/sbin/route -n delete -net %s/%d >/dev/null 2>&1 || true; "
            "/sbin/route -n add -net %s/%d -interface %s >/dev/null 2>&1 || true",
            net_s, prefix, net_s, prefix, s->utun_name);
   (void)system(cmd);
-
   snprintf(cmd, sizeof(cmd),
            "/sbin/route -n delete -net default >/dev/null 2>&1 || true; "
            "/sbin/route -n add -net default -interface %s >/dev/null 2>&1 || "
@@ -1601,11 +1605,11 @@ static void configure_wifi_utun_and_dns(WifiStaCtx *s) {
     if (fn_create && fn_set) {
       SCDynamicStoreRef_t sc = fn_create(NULL, CFSTR("org.unixnu.firefly.wifi"), NULL, NULL);
       if (sc) {
-        CFStringRef gw_cf  = CFStringCreateWithCString(NULL, gw_s, kCFStringEncodingUTF8);
-        CFStringRef lip_cf = CFStringCreateWithCString(NULL, ip_s, kCFStringEncodingUTF8);
-        CFStringRef dns_cf = CFStringCreateWithCString(NULL, dns_s, kCFStringEncodingUTF8);
+        CFStringRef gw_cf   = CFStringCreateWithCString(NULL, gw_s, kCFStringEncodingUTF8);
+        CFStringRef lip_cf  = CFStringCreateWithCString(NULL, ip_s, kCFStringEncodingUTF8);
+        CFStringRef dns_cf  = CFStringCreateWithCString(NULL, dns_s, kCFStringEncodingUTF8);
         CFStringRef dns2_cf = CFSTR("1.1.1.1");
-        CFStringRef if_cf  = CFStringCreateWithCString(NULL, s->utun_name, kCFStringEncodingUTF8);
+        CFStringRef if_cf   = CFStringCreateWithCString(NULL, s->utun_name, kCFStringEncodingUTF8);
         CFStringRef empty_dom = CFSTR("");
 
         const void *dns_addrs[2] = { dns_cf, dns2_cf };
@@ -1638,7 +1642,6 @@ static void configure_wifi_utun_and_dns(WifiStaCtx *s) {
         Boolean b3 = fn_set(sc, CFSTR("Setup:/Network/Service/org.unixnu.firefly.wifi/DNS"), dns_dict);
         Boolean b4 = fn_set(sc, CFSTR("State:/Network/Global/IPv4"), ip_dict);
         Boolean b5 = fn_set(sc, CFSTR("State:/Network/Global/DNS"), dns_dict);
-        /* Override stale offline SLIRP utun service DNS/IPv4 so mDNSResponder resolver #1 uses live Wi-Fi */
         (void)fn_set(sc, CFSTR("State:/Network/Service/org.unixnu.firefly.utun/IPv4"), ip_dict);
         (void)fn_set(sc, CFSTR("State:/Network/Service/org.unixnu.firefly.utun/DNS"), dns_dict);
         (void)fn_set(sc, CFSTR("Setup:/Network/Service/org.unixnu.firefly.utun/DNS"), dns_dict);
@@ -1651,18 +1654,19 @@ static void configure_wifi_utun_and_dns(WifiStaCtx *s) {
     }
   }
   (void)system("/usr/bin/killall -HUP mDNSResponder >/dev/null 2>&1 || true");
+  s->utun_configured = true;
 }
 
 static void write_sta_status_json(const WifiStaCtx *s) {
   char ip_s[20], mask_s[20], gw_s[20], dns_s[20];
-  fmt_ip(s->our_ip, ip_s);
-  fmt_ip(s->netmask, mask_s);
-  fmt_ip(s->gw_ip, gw_s);
-  fmt_ip(s->dns_ip, dns_s);
+  fmt_ip(s->our_ip, ip_s); fmt_ip(s->netmask, mask_s);
+  fmt_ip(s->gw_ip, gw_s);  fmt_ip(s->dns_ip, dns_s);
 
   FireflyWlInfo cur_info;
   memset(&cur_info, 0, sizeof(cur_info));
   (void)ioctl(s->wl_fd, FIREFLY_WL_IOC_INFO, &cur_info);
+
+  uint64_t up_s = (s->connected_since_us > 0u) ? ((now_us() - s->connected_since_us) / 1000000ULL) : 0ULL;
 
   FILE *f = fopen(STA_STATUS_PATH ".tmp", "w");
   if (!f) return;
@@ -1670,22 +1674,23 @@ static void write_sta_status_json(const WifiStaCtx *s) {
           "{\"state\":\"%s\",\"ifname\":\"%s\",\"channel\":%u,\"band\":\"%s\","
           "\"rssi_dbm\":%d,\"aid\":%u,\"wpa2\":%u,\"ptk_installed\":%u,\"gtk_id\":%u,"
           "\"ip\":\"%s\",\"netmask\":\"%s\",\"gateway\":\"%s\",\"dns\":\"%s\","
-          "\"sc_dns_ok\":%d,\"pid\":%d,"
+          "\"sc_dns_ok\":%d,\"pid\":%d,\"uptime_s\":%llu,"
           "\"tx_frames\":%llu,\"tx_bytes\":%llu,\"tx_errs\":%llu,"
           "\"rx_frames\":%llu,\"rx_bytes\":%llu,\"rx_mic_errs\":%llu,\"rx_crc_errs\":%llu,"
-          "\"tx_ip_pkts\":%llu,\"rx_ip_pkts\":%llu,\"arp_replies\":%llu,\"rekeys\":%llu,"
+          "\"tx_ip_pkts\":%llu,\"rx_ip_pkts\":%llu,\"arp_replies\":%llu,"
+          "\"rekeys\":%llu,\"reconnects\":%llu,"
           "\"usb_ctrl\":%u,\"usb_pipe\":%u,\"usb_err\":%u}\n",
           s->state_str, s->utun_name[0] ? s->utun_name : "none", s->channel,
           s->is_5g ? "5GHz" : "2.4GHz", (int)s->rssi, (unsigned)s->aid,
           s->use_wpa2 ? 1u : 0u, s->ptk_installed ? 1u : 0u, (unsigned)s->gtk_active_id,
-          ip_s, mask_s, gw_s, dns_s, s->sc_dns_ok, (int)getpid(),
+          ip_s, mask_s, gw_s, dns_s, s->sc_dns_ok, (int)getpid(), (unsigned long long)up_s,
           (unsigned long long)s->tx_frames, (unsigned long long)s->tx_bytes,
           (unsigned long long)s->tx_errs, (unsigned long long)s->rx_frames,
           (unsigned long long)s->rx_bytes, (unsigned long long)s->rx_mic_errs,
           (unsigned long long)s->rx_crc_errs, (unsigned long long)s->tx_ip_pkts,
           (unsigned long long)s->rx_ip_pkts, (unsigned long long)s->arp_replies,
-          (unsigned long long)s->rekeys, cur_info.ctrl_xfers, cur_info.pipe_xfers,
-          cur_info.xfer_errors);
+          (unsigned long long)s->rekeys, (unsigned long long)s->reconnects,
+          cur_info.ctrl_xfers, cur_info.pipe_xfers, cur_info.xfer_errors);
   fclose(f);
   chmod(STA_STATUS_PATH ".tmp", 0644);
   rename(STA_STATUS_PATH ".tmp", STA_STATUS_PATH);
@@ -1697,22 +1702,16 @@ static void update_kernel_wl_state(const WifiStaCtx *s) {
   if (ioctl(s->wl_fd, FIREFLY_WL_IOC_INFO, &cur) != 0) return;
   FireflyWlStateUpdate upd;
   memset(&upd, 0, sizeof(upd));
-  upd.bt_ready = cur.bt_ready;
-  upd.bt_rom_ver = cur.bt_rom_ver;
-  upd.bt_hci_rev = cur.bt_hci_rev;
-  upd.bt_lmp_subver = cur.bt_lmp_subver;
+  upd.bt_ready = cur.bt_ready; upd.bt_rom_ver = cur.bt_rom_ver;
+  upd.bt_hci_rev = cur.bt_hci_rev; upd.bt_lmp_subver = cur.bt_lmp_subver;
   memcpy(upd.bt_bdaddr, cur.bt_bdaddr, 6);
-  upd.bt_ble_adv_cnt = cur.bt_ble_adv_cnt;
-  upd.bt_best_rssi_dbm = cur.bt_best_rssi_dbm;
-  upd.wl_ready = 1u;
-  upd.wl_xtal_cap = s->xtal_cap;
+  upd.bt_ble_adv_cnt = cur.bt_ble_adv_cnt; upd.bt_best_rssi_dbm = cur.bt_best_rssi_dbm;
+  upd.wl_ready = 1u; upd.wl_xtal_cap = s->xtal_cap;
   upd.wl_thermal_meter = cur.wl_thermal_meter ? cur.wl_thermal_meter : 0x1du;
   upd.wl_rfe_option = s->rfe_opt;
   memcpy(upd.wl_mac_addr, s->sta_mac, 6);
-  upd.wl_mcufw_ctrl = s->mcufw_ctrl;
-  upd.wl_sys_cfg1 = s->sys_cfg1;
-  upd.wl_fw_ver = s->fw_ver;
-  upd.wl_fw_subver = s->fw_sub;
+  upd.wl_mcufw_ctrl = s->mcufw_ctrl; upd.wl_sys_cfg1 = s->sys_cfg1;
+  upd.wl_fw_ver = s->fw_ver; upd.wl_fw_subver = s->fw_sub;
   (void)ioctl(s->wl_fd, FIREFLY_WL_IOC_SET_STATE, &upd);
 }
 
@@ -1721,12 +1720,13 @@ static void update_kernel_wl_state(const WifiStaCtx *s) {
 // ============================================================================
 typedef void (*rx_mpdu_cb)(WifiStaCtx *s, const uint8_t *mpdu, uint32_t mpdu_len, int8_t rssi, void *arg);
 
-static void rtw_poll_rx_once(WifiStaCtx *s, uint32_t timeout_ms, rx_mpdu_cb cb, void *arg) {
+static uint32_t rtw_poll_rx_once(WifiStaCtx *s, uint32_t timeout_ms, rx_mpdu_cb cb, void *arg) {
   uint8_t rxbuf[FIREFLY_WL_MAX_PIPE_BYTES];
   uint16_t act = 0; uint32_t cc = 0;
   (void)wl_pipe(s->wl_fd, s->ep_in, 64, rxbuf, 4096, timeout_ms, &act, &cc);
-  if (act < 24u) return;
+  if (act < 24u) return 0u;
 
+  uint32_t frames = 0;
   uint32_t off = 0;
   while (off + 24u <= act) {
     uint32_t dw0 = rd_le32(rxbuf + off);
@@ -1753,24 +1753,23 @@ static void rtw_poll_rx_once(WifiStaCtx *s, uint32_t timeout_ms, rx_mpdu_cb cb, 
         }
         s->rx_frames++;
         s->rx_bytes += (pkt_len - 4u);
+        s->last_rx_any_us = now_us();
         cb(s, rxbuf + off + hdr_off, pkt_len - 4u, rssi, arg);
+        frames++;
       }
     }
     off = (off + total + 7u) & ~7u;
   }
+  return frames;
 }
 
-typedef struct {
-  bool    found;
-  uint8_t tuned_ch;
-} ScanTargetCtx;
+typedef struct { bool found; uint8_t tuned_ch; } ScanTargetCtx;
 
 static void cb_scan_target(WifiStaCtx *s, const uint8_t *mpdu, uint32_t len, int8_t rssi, void *arg) {
   ScanTargetCtx *sc = (ScanTargetCtx *)arg;
   if (sc->found || len < 36u) return;
-  uint16_t fc = rd_le16(mpdu);
-  uint16_t fsub = fc & 0x00fcu;
-  if (fsub != 0x0080u && fsub != 0x0050u) return; // Beacon or ProbeResp
+  uint16_t fsub = rd_le16(mpdu) & 0x00fcu;
+  if (fsub != 0x0080u && fsub != 0x0050u) return;
 
   char found_ssid[36] = {0};
   uint8_t ie_ch = 0;
@@ -1782,17 +1781,10 @@ static void cb_scan_target(WifiStaCtx *s, const uint8_t *mpdu, uint32_t len, int
     uint8_t id = mpdu[pos], ilen = mpdu[pos + 1u];
     if (pos + 2u + ilen > len) break;
     const uint8_t *v = mpdu + pos + 2u;
-    if (id == 0u && ilen <= 32u) {
-      memcpy(found_ssid, v, ilen);
-      found_ssid[ilen] = '\0';
-    } else if (id == 3u && ilen >= 1u) {
-      ie_ch = v[0];
-    } else if (id == 61u && ilen >= 1u && ie_ch == 0u) {
-      ie_ch = v[0];
-    } else if (id == 48u && ilen >= 6u) {
-      has_rsn = true;
-      memcpy(grp, v + 2, 4);
-    }
+    if (id == 0u && ilen <= 32u) { memcpy(found_ssid, v, ilen); found_ssid[ilen] = '\0'; }
+    else if (id == 3u && ilen >= 1u) ie_ch = v[0];
+    else if (id == 61u && ilen >= 1u && ie_ch == 0u) ie_ch = v[0];
+    else if (id == 48u && ilen >= 6u) { has_rsn = true; memcpy(grp, v + 2, 4); }
     pos += 2u + ilen;
   }
   if (strcmp(found_ssid, s->ssid) != 0) return;
@@ -1800,11 +1792,10 @@ static void cb_scan_target(WifiStaCtx *s, const uint8_t *mpdu, uint32_t len, int
   memcpy(s->bssid, mpdu + 16, 6);
   s->channel = ie_ch ? ie_ch : sc->tuned_ch;
   s->is_5g = (s->channel > 14u);
-  s->rssi = rssi;
+  if (rssi > -115) s->rssi = rssi;
   s->use_wpa2 = has_rsn;
   memcpy(s->grp_cipher, grp, 4);
 
-  // Build exact 22-byte STA RSN IE (used identically in AssocReq & EAPOL M2)
   uint8_t ie[22] = {
     0x30, 20, 0x01, 0x00,
     grp[0], grp[1], grp[2], grp[3],
@@ -1821,45 +1812,40 @@ typedef struct { bool done; uint16_t status; uint16_t aid; } MgmtWaitCtx;
 static void cb_wait_auth(WifiStaCtx *s, const uint8_t *mpdu, uint32_t len, int8_t rssi, void *arg) {
   MgmtWaitCtx *w = (MgmtWaitCtx *)arg;
   if (w->done || len < 30u) return;
-  uint16_t fc = rd_le16(mpdu);
-  if ((fc & 0x00fcu) != 0x00b0u) return;
+  if ((rd_le16(mpdu) & 0x00fcu) != 0x00b0u) return;
   if (memcmp(mpdu + 4, s->sta_mac, 6) != 0 || memcmp(mpdu + 16, s->bssid, 6) != 0) return;
   if (rd_le16(mpdu + 24) == 0u && rd_le16(mpdu + 26) == 2u) {
-    w->status = rd_le16(mpdu + 28);
-    w->done = true;
-    s->rssi = rssi;
+    w->status = rd_le16(mpdu + 28); w->done = true;
+    if (rssi > -115) s->rssi = rssi;
   }
 }
 
 static void cb_wait_assoc(WifiStaCtx *s, const uint8_t *mpdu, uint32_t len, int8_t rssi, void *arg) {
   MgmtWaitCtx *w = (MgmtWaitCtx *)arg;
   if (w->done || len < 30u) return;
-  uint16_t fc = rd_le16(mpdu);
-  if ((fc & 0x00fcu) != 0x0010u) return;
+  if ((rd_le16(mpdu) & 0x00fcu) != 0x0010u) return;
   if (memcmp(mpdu + 4, s->sta_mac, 6) != 0 || memcmp(mpdu + 16, s->bssid, 6) != 0) return;
   w->status = rd_le16(mpdu + 26);
   w->aid    = rd_le16(mpdu + 28) & 0x3fffu;
-  w->done = true;
-  s->rssi = rssi;
+  w->done   = true;
+  if (rssi > -115) s->rssi = rssi;
 }
 
-// Parse & decrypt an incoming 802.11 Data frame -> LLC/SNAP eth_type + payload
 static bool decode_rx_data_frame(WifiStaCtx *s, const uint8_t *mpdu, uint32_t len,
                                  uint16_t *out_eth_type, uint8_t *out_buf, size_t *out_len) {
   if (len < 32u) return false;
   uint16_t fc = rd_le16(mpdu);
   uint16_t ftype = fc & 0x000cu;
   uint16_t fsub  = (fc >> 4) & 0x0fu;
-  if (ftype != 0x0008u) return false;               // Must be Data
-  if ((fc & 0x0300u) != 0x0200u) return false;      // Must be FromDS=1, ToDS=0
-  if (fsub != 0u && fsub != 8u) return false;       // Data or QoS Data only (skip Null)
+  if (ftype != 0x0008u) return false;
+  if ((fc & 0x0300u) != 0x0200u) return false;
+  if (fsub != 0u && fsub != 8u) return false;
   if (memcmp(mpdu + 10, s->bssid, 6) != 0) return false;
 
   bool is_mcast = (mpdu[4] & 0x01u) != 0u;
   if (!is_mcast && memcmp(mpdu + 4, s->sta_mac, 6) != 0) return false;
-  if (is_mcast && memcmp(mpdu + 16, s->sta_mac, 6) == 0) return false; // Ignore own echoed bcast
+  if (is_mcast && memcmp(mpdu + 16, s->sta_mac, 6) == 0) return false;
 
-  // Duplicate retry filter
   uint16_t seq_ctrl = rd_le16(mpdu + 22);
   bool is_retry = (fc & 0x0800u) != 0u;
   if (is_mcast) {
@@ -1872,21 +1858,21 @@ static bool decode_rx_data_frame(WifiStaCtx *s, const uint8_t *mpdu, uint32_t le
 
   bool is_qos = (fsub == 8u);
   uint32_t hdr_len = is_qos ? 26u : 24u;
-  if (fc & 0x8000u) hdr_len += 4u; // +HTC order
+  if (fc & 0x8000u) hdr_len += 4u;
   if (len <= hdr_len + 8u) return false;
 
   const uint8_t *llc = NULL;
   size_t llc_len = 0;
   uint8_t dec_buf[1700];
 
-  if (fc & 0x4000u) { // Protected (CCMP-128)
+  if (fc & 0x4000u) {
     if (len < hdr_len + 8u + 8u + 8u) return false;
     const uint8_t *ccmp = mpdu + hdr_len;
-    if (!(ccmp[3] & 0x20u)) return false; // ExtIV must be set for CCMP
+    if (!(ccmp[3] & 0x20u)) return false;
     uint8_t key_id = (uint8_t)((ccmp[3] >> 6) & 0x03u);
     const uint8_t *key = NULL;
     if (is_mcast) {
-      if (s->grp_cipher[3] != 0x04u) return false; /* Skip non-CCMP (e.g. TKIP) group multicast frames */
+      if (s->grp_cipher[3] != 0x04u) return false;
       if (!s->gtk_valid[key_id]) return false;
       key = s->gtk[key_id];
     } else {
@@ -1898,17 +1884,14 @@ static bool decode_rx_data_frame(WifiStaCtx *s, const uint8_t *mpdu, uint32_t le
     size_t aad_len = is_qos ? 24u : 22u;
     aad[0] = mpdu[0] & 0x8fu;
     aad[1] = mpdu[1] & 0xc7u;
-    memcpy(aad + 2, mpdu + 4, 18); // A1, A2, A3
+    memcpy(aad + 2, mpdu + 4, 18);
     aad[20] = mpdu[22] & 0x0fu;
     aad[21] = 0x00u;
-    if (is_qos) {
-      aad[22] = mpdu[24] & 0x0fu;
-      aad[23] = 0x00u;
-    }
+    if (is_qos) { aad[22] = mpdu[24] & 0x0fu; aad[23] = 0x00u; }
 
     uint8_t nonce[13];
     nonce[0] = is_qos ? (mpdu[24] & 0x0fu) : 0x00u;
-    memcpy(nonce + 1, mpdu + 10, 6); // A2 = BSSID
+    memcpy(nonce + 1, mpdu + 10, 6);
     nonce[7]  = ccmp[7]; nonce[8]  = ccmp[6]; nonce[9]  = ccmp[5];
     nonce[10] = ccmp[4]; nonce[11] = ccmp[1]; nonce[12] = ccmp[0];
 
@@ -1941,7 +1924,7 @@ static bool extract_gtk_from_kdes(const uint8_t *kdes, size_t len, uint8_t *out_
   size_t o = 0;
   while (o + 2u <= len) {
     uint8_t tag = kdes[o];
-    if (tag == 0xdd && o + 2u <= len) {
+    if (tag == 0xdd) {
       uint8_t klen = kdes[o + 1u];
       if (o + 2u + klen > len) break;
       const uint8_t *v = kdes + o + 2u;
@@ -1951,8 +1934,6 @@ static bool extract_gtk_from_kdes(const uint8_t *kdes, size_t len, uint8_t *out_
         return true;
       }
       o += 2u + klen;
-    } else if (tag == 0xdd) {
-      break;
     } else if (tag == 0x00) {
       break;
     } else {
@@ -1974,18 +1955,14 @@ static bool verify_eapol_mic(const uint8_t kck[16], const uint8_t *eapol, size_t
   return memcmp(hmac, eapol + 81, 16) == 0;
 }
 
-typedef struct {
-  bool got_m1;
-  bool got_m3;
-  uint8_t snonce[32];
-} HandshakeCtx;
+typedef struct { bool got_m1; bool got_m3; uint8_t snonce[32]; } HandshakeCtx;
 
 static void cb_wpa2_4way(WifiStaCtx *s, const uint8_t *mpdu, uint32_t len, int8_t rssi, void *arg) {
   HandshakeCtx *hs = (HandshakeCtx *)arg;
   uint16_t eth = 0; uint8_t pay[1600]; size_t plen = 0;
   if (!decode_rx_data_frame(s, mpdu, len, &eth, pay, &plen)) return;
   if (eth != 0x888eu || plen < 99u) return;
-  if (pay[1] != 0x03u || pay[4] != 0x02u) return; // EAPOL-Key, RSN
+  if (pay[1] != 0x03u || pay[4] != 0x02u) return;
   uint16_t body_len = rd_be16(pay + 2);
   size_t eapol_len = 4u + body_len;
   if (eapol_len > plen) return;
@@ -1994,17 +1971,14 @@ static void cb_wpa2_4way(WifiStaCtx *s, const uint8_t *mpdu, uint32_t len, int8_
   const uint8_t *replay = pay + 9;
   const uint8_t *anonce = pay + 17;
   uint16_t kd_len = rd_be16(pay + 97);
-  s->rssi = rssi;
+  if (rssi > -115) s->rssi = rssi;
 
-  // Message 1/4: Pairwise(0x0008)=1, Ack(0x0080)=1, MIC(0x0100)=0
   if ((ki & 0x0188u) == 0x0088u) {
     if (!hs->got_m1) {
       arc4random_buf(hs->snonce, 32);
       uint8_t ptk[48];
       wpa2_prf384(s->pmk, s->bssid, s->sta_mac, anonce, hs->snonce, ptk);
-      memcpy(s->kck, ptk, 16);
-      memcpy(s->kek, ptk + 16, 16);
-      memcpy(s->tk,  ptk + 32, 16);
+      memcpy(s->kck, ptk, 16); memcpy(s->kek, ptk + 16, 16); memcpy(s->tk, ptk + 32, 16);
       hs->got_m1 = true;
     }
     uint8_t m2[99 + 22];
@@ -2012,8 +1986,7 @@ static void cb_wpa2_4way(WifiStaCtx *s, const uint8_t *mpdu, uint32_t len, int8_
     m2[0] = 0x01u; m2[1] = 0x03u;
     wr_be16(m2 + 2, (uint16_t)(95u + 22u));
     m2[4] = 0x02u;
-    wr_be16(m2 + 5, (uint16_t)(0x0108u | (ki & 0x0007u))); // MIC | Pairwise | same ver
-    wr_be16(m2 + 7, 0x0000u);
+    wr_be16(m2 + 5, (uint16_t)(0x0108u | (ki & 0x0007u)));
     memcpy(m2 + 9, replay, 8);
     memcpy(m2 + 17, hs->snonce, 32);
     wr_be16(m2 + 97, 22u);
@@ -2026,10 +1999,9 @@ static void cb_wpa2_4way(WifiStaCtx *s, const uint8_t *mpdu, uint32_t len, int8_
     return;
   }
 
-  // Message 3/4: Pairwise(0x0008)=1, Ack(0x0080)=1, MIC(0x0100)=1, Secure(0x0200)=1
   if (hs->got_m1 && (ki & 0x0388u) == 0x0388u) {
     if (!verify_eapol_mic(s->kck, pay, eapol_len)) {
-      fprintf(stderr, "  [4-way] WARN: M3/4 MIC mismatch (wrong passphrase?)\n");
+      fprintf(stderr, "  [4-way] WARN: M3/4 MIC mismatch\n");
       return;
     }
     if ((ki & 0x1000u) && kd_len >= 24u && 99u + kd_len <= eapol_len) {
@@ -2043,13 +2015,12 @@ static void cb_wpa2_4way(WifiStaCtx *s, const uint8_t *mpdu, uint32_t len, int8_
         }
       }
     }
-    // Send M4/4 unencrypted BEFORE installing PTK
     uint8_t m4[99];
     memset(m4, 0, sizeof(m4));
     m4[0] = 0x01u; m4[1] = 0x03u;
     wr_be16(m4 + 2, 95u);
     m4[4] = 0x02u;
-    wr_be16(m4 + 5, (uint16_t)(0x0308u | (ki & 0x0007u))); // Secure | MIC | Pairwise | ver
+    wr_be16(m4 + 5, (uint16_t)(0x0308u | (ki & 0x0007u)));
     memcpy(m4 + 9, replay, 8);
     uint8_t hmac[20];
     CCHmac(kCCHmacAlgSHA1, s->kck, 16u, m4, sizeof(m4), hmac);
@@ -2064,12 +2035,7 @@ static void cb_wpa2_4way(WifiStaCtx *s, const uint8_t *mpdu, uint32_t len, int8_
   }
 }
 
-typedef struct {
-  uint32_t   xid;
-  uint8_t    expect_msg;
-  bool       got;
-  DhcpParsed res;
-} DhcpWaitCtx;
+typedef struct { uint32_t xid; uint8_t expect_msg; bool got; DhcpParsed res; } DhcpWaitCtx;
 
 static void cb_wait_dhcp(WifiStaCtx *s, const uint8_t *mpdu, uint32_t len, int8_t rssi, void *arg) {
   DhcpWaitCtx *dw = (DhcpWaitCtx *)arg;
@@ -2081,8 +2047,7 @@ static void cb_wait_dhcp(WifiStaCtx *s, const uint8_t *mpdu, uint32_t len, int8_
   } else if (eth == 0x0800u && !dw->got) {
     DhcpParsed parsed;
     if (parse_dhcp_ip_pkt(pay, plen, dw->xid, s->sta_mac, &parsed) && parsed.msg_type == dw->expect_msg) {
-      dw->res = parsed;
-      dw->got = true;
+      dw->res = parsed; dw->got = true;
     }
   }
 }
@@ -2093,7 +2058,6 @@ static void handle_group_rekey(WifiStaCtx *s, const uint8_t *pay, size_t plen) {
   size_t eapol_len = 4u + body_len;
   if (eapol_len > plen) return;
   uint16_t ki = rd_be16(pay + 5);
-  // Group Key Msg 1/2: Pairwise=0, Ack=1, MIC=1, Secure=1, EncryptedKeyData=1
   if ((ki & 0x1388u) != 0x1380u) return;
   if (!verify_eapol_mic(s->kck, pay, eapol_len)) return;
   uint16_t kd_len = rd_be16(pay + 97);
@@ -2114,7 +2078,7 @@ static void handle_group_rekey(WifiStaCtx *s, const uint8_t *pay, size_t plen) {
   g2[0] = 0x01u; g2[1] = 0x03u;
   wr_be16(g2 + 2, 95u);
   g2[4] = 0x02u;
-  wr_be16(g2 + 5, (uint16_t)(0x0300u | (ki & 0x0007u))); // Secure | MIC | Group | ver
+  wr_be16(g2 + 5, (uint16_t)(0x0300u | (ki & 0x0007u)));
   memcpy(g2 + 9, pay + 9, 8);
   uint8_t hmac[20];
   CCHmac(kCCHmacAlgSHA1, s->kck, 16u, g2, sizeof(g2), hmac);
@@ -2124,9 +2088,24 @@ static void handle_group_rekey(WifiStaCtx *s, const uint8_t *pay, size_t plen) {
 
 static void cb_data_plane(WifiStaCtx *s, const uint8_t *mpdu, uint32_t len, int8_t rssi, void *arg) {
   (void)arg;
+  // Detect AP Deauth (0x00c0) or Disassoc (0x00a0) directed at our STA -> trigger instant auto-reconnect
+  if (len >= 26u) {
+    uint16_t fc = rd_le16(mpdu);
+    uint16_t fsub = fc & 0x00fcu;
+    if ((fsub == 0x00c0u || fsub == 0x00a0u) &&
+        memcmp(mpdu + 4, s->sta_mac, 6) == 0 && memcmp(mpdu + 16, s->bssid, 6) == 0) {
+      fprintf(stderr, "[sta] RX AP %s (reason=%u) -> scheduling auto-reconnect\n",
+              (fsub == 0x00c0u) ? "Deauth" : "Disassoc", (unsigned)rd_le16(mpdu + 24));
+      s->need_reconnect = true;
+      return;
+    }
+  }
+
   uint16_t eth = 0; uint8_t pay[1600]; size_t plen = 0;
   if (!decode_rx_data_frame(s, mpdu, len, &eth, pay, &plen)) return;
   if (rssi > -115) s->rssi = rssi;
+  s->last_active_us = now_us();
+
   if (eth == 0x0806u) {
     sta_handle_arp(s, pay, plen);
   } else if (eth == 0x888eu) {
@@ -2164,12 +2143,17 @@ static void *utun_reader_thread(void *arg) {
       s->tx_head = next;
     }
     pthread_mutex_unlock(&s->tx_mu);
+    if (s->wake_pipe[1] >= 0) {
+      uint8_t one = 1;
+      (void)write(s->wake_pipe[1], &one, 1);
+    }
   }
   return NULL;
 }
 
-static void drain_tx_ring(WifiStaCtx *s) {
-  for (int burst = 0; burst < 8; ++burst) {
+static uint32_t drain_tx_ring(WifiStaCtx *s) {
+  uint32_t sent = 0;
+  for (int burst = 0; burst < 16; ++burst) {
     uint8_t ip[TX_MAX_FRAME];
     uint16_t len = 0;
     pthread_mutex_lock(&s->tx_mu);
@@ -2194,20 +2178,274 @@ static void drain_tx_ring(WifiStaCtx *s) {
       uint32_t next_hop = ((dst_ip & s->netmask) == (s->our_ip & s->netmask)) ? dst_ip : s->gw_ip;
       if (!arp_lookup(s, next_hop, dst_mac)) {
         static const uint8_t kZero[6] = {0};
-        sta_send_arp(s, 1u, kZero, next_hop);
+        sta_send_arp(s, 1u, kZero, next_hop, false);
         if (s->have_gw_mac) memcpy(dst_mac, s->gw_mac, 6);
         else continue;
       }
     }
     if (sta_send_data_frame(s, dst_mac, 0x0800u, ip, len, s->ptk_installed) == 0) {
       s->tx_ip_pkts++;
+      s->last_active_us = now_us();
+      sent++;
     }
   }
+  return sent;
+}
+
+// ============================================================================
+// Part 7: Full Connect / Reconnect Sequence, Config Parser & --status Mode
+// ============================================================================
+static int sta_bringup_and_connect(WifiStaCtx *s, bool full_radio_reset) {
+  s->ptk_installed = false;
+  s->have_rx_seq_u = false;
+  s->have_rx_seq_m = false;
+  s->need_reconnect = false;
+  s->consec_tx_errs = 0;
+  s->missed_arp_probes = 0;
+  memset(s->gtk_valid, 0, sizeof(s->gtk_valid));
+
+  if (full_radio_reset) {
+    (void)ioctl(s->wl_fd, FIREFLY_WL_IOC_RESET_TOG, 0);
+    wl_clear_ep_halt(s->wl_fd, s->ep_in);
+    wl_clear_ep_halt(s->wl_fd, s->ep_mgmt);
+    wl_clear_ep_halt(s->wl_fd, s->ep_data);
+    bt_pre_reset_for_coex(s->wl_fd, &s->info);
+    if (rtw8821cu_mac_power_on(s->wl_fd) != 0) { fprintf(stderr, "FAIL: mac_power_on\n"); return 3; }
+    s->sys_cfg1 = rtw_read32(s->wl_fd, 0x00f0);
+    uint8_t phys_ef[512], log_ef[512];
+    if (rtw8821cu_read_efuse(s->wl_fd, phys_ef, log_ef) != 0 || rd_le16(log_ef) != 0x8129u) {
+      fprintf(stderr, "FAIL: efuse read\n"); return 4;
+    }
+    memcpy(s->sta_mac, log_ef + 0x107u, 6);
+    if (((s->sta_mac[0] & s->sta_mac[1] & s->sta_mac[2] & s->sta_mac[3] & s->sta_mac[4] & s->sta_mac[5]) == 0xffu) ||
+        ((s->sta_mac[0] | s->sta_mac[1] | s->sta_mac[2] | s->sta_mac[3] | s->sta_mac[4] | s->sta_mac[5]) == 0x00u)) {
+      memcpy(s->sta_mac, log_ef + 0x11au, 6);
+    }
+    s->xtal_cap = log_ef[0x0b9u];
+    s->rfe_opt  = (uint8_t)(log_ef[0x0cau] & 0x1fu);
+
+    if (rtw8821cu_download_and_boot_fw(s->wl_fd, s->ep_mgmt, &s->fw_ver, &s->fw_sub, &s->mcufw_ctrl) != 0) {
+      fprintf(stderr, "FAIL: firmware boot\n"); return 5;
+    }
+    if (rtw8821cu_mac_init_full(s->wl_fd, s->info.wl_bulk_out_cnt, s->sta_mac) != 0) {
+      fprintf(stderr, "FAIL: mac_init_full\n"); return 6;
+    }
+    s->rctx.rfe_option = s->rfe_opt;
+    s->rctx.xtal_cap   = s->xtal_cap;
+    s->rctx.cut_ver    = (uint8_t)((s->sys_cfg1 >> 12) & 0x0fu);
+    s->rctx.wlg_at_btg = (s->rfe_opt == 2u || s->rfe_opt == 4u || s->rfe_opt == 6u);
+    rtw8821cu_phy_set_param(s->wl_fd, &s->rctx);
+    update_kernel_wl_state(s);
+    printf("[1/6] RTL8821CU Radio Ready: fw=v%u.%u mcufw=0x%04x phy_writes=%u RF00=0x%05x ep=[in:0x%02x,mgmt:0x%02x,data:0x%02x]\n",
+           s->fw_ver, s->fw_sub, s->mcufw_ctrl, s->rctx.phy_writes, s->rctx.rf00, s->ep_in, s->ep_mgmt, s->ep_data);
+  }
+
+  for (int d = 0; d < 8; ++d) {
+    uint8_t tmp[512]; uint16_t act = 0; uint32_t cc = 0;
+    wl_pipe(s->wl_fd, s->ep_in, 64, tmp, 512, 4, &act, &cc);
+    if (act == 0u) break;
+  }
+
+  strlcpy(s->state_str, "scanning", sizeof(s->state_str));
+  write_sta_status_json(s);
+  rtw_write32(s->wl_fd, 0x0608, 0xf400620fu);
+
+  static const uint8_t kAllCh[22] = { 36,40,44,48,149,153,157,161,165, 1,6,11,2,3,4,5,7,8,9,10,12,13 };
+  ScanTargetCtx sc = { .found = false, .tuned_ch = 0 };
+  for (int pass = 0; pass < 2 && !sc.found && !g_stop; ++pass) {
+    if (s->hint_ch != 0u) {
+      sc.tuned_ch = s->hint_ch;
+      rtw8821cu_set_channel(s->wl_fd, &s->rctx, s->hint_ch);
+      sta_send_probe_req(s, s->hint_ch, s->ssid);
+      uint64_t end = now_us() + 400000ULL;
+      while (now_us() < end && !sc.found && !g_stop) rtw_poll_rx_once(s, 15, cb_scan_target, &sc);
+    }
+    if (sc.found) break;
+    for (size_t i = 0; i < sizeof(kAllCh) && !sc.found && !g_stop; ++i) {
+      uint8_t ch = kAllCh[i];
+      sc.tuned_ch = ch;
+      rtw8821cu_set_channel(s->wl_fd, &s->rctx, ch);
+      sta_send_probe_req(s, ch, s->ssid);
+      uint64_t end = now_us() + 140000ULL;
+      while (now_us() < end && !sc.found && !g_stop) rtw_poll_rx_once(s, 15, cb_scan_target, &sc);
+    }
+  }
+  if (!sc.found) {
+    fprintf(stderr, "FAIL [2/6]: Target AP not found on 2.4/5 GHz\n");
+    return 7;
+  }
+  printf("[2/6] Target AP Discovered: band=%s ch=%u rssi=%d dBm sec=%s grp_cipher=%02x:%02x:%02x:%02x\n",
+         s->is_5g ? "5GHz" : "2.4GHz", (unsigned)s->channel, (int)s->rssi,
+         s->use_wpa2 ? "WPA2-PSK" : "OPEN",
+         s->grp_cipher[0], s->grp_cipher[1], s->grp_cipher[2], s->grp_cipher[3]);
+
+  if (s->use_wpa2 && !s->pmk_ready) {
+    if (s->psk[0] == '\0') { fprintf(stderr, "FAIL: AP requires WPA2-PSK\n"); return 8; }
+    if (!wpa2_derive_pmk(s->psk, s->ssid, s->pmk)) { fprintf(stderr, "FAIL: PBKDF2 PMK derivation\n"); return 8; }
+    s->pmk_ready = true;
+  }
+
+  rtw8821cu_set_channel(s->wl_fd, &s->rctx, s->channel);
+  for (int i = 0; i < 6; ++i) rtw_write8(s->wl_fd, (uint16_t)(0x0618u + i), s->bssid[i]);
+  rtw_write8(s->wl_fd, 0x0101, 0x00u);
+  rtw_write16(s->wl_fd, 0x0680, 0x0000u);
+  rtw_write32(s->wl_fd, 0x0608, 0xf40062cau);
+  sta_send_deauth(s, 3u);
+  usleep(50000);
+
+  strlcpy(s->state_str, "authenticating", sizeof(s->state_str));
+  write_sta_status_json(s);
+  MgmtWaitCtx aw = {0};
+  for (int attempt = 0; attempt < 6 && !aw.done && !g_stop; ++attempt) {
+    sta_send_auth_req(s);
+    uint64_t end = now_us() + 450000ULL;
+    while (now_us() < end && !aw.done && !g_stop) rtw_poll_rx_once(s, 15, cb_wait_auth, &aw);
+  }
+  if (!aw.done || aw.status != 0u) {
+    fprintf(stderr, "FAIL [3/6]: 802.11 Auth failed (done=%u status=%u)\n", (unsigned)aw.done, (unsigned)aw.status);
+    return 9;
+  }
+  printf("[3/6] 802.11 Open System Authentication OK (status=0, rssi=%d dBm)\n", (int)s->rssi);
+
+  strlcpy(s->state_str, "associating", sizeof(s->state_str));
+  write_sta_status_json(s);
+  MgmtWaitCtx asw = {0};
+  for (int attempt = 0; attempt < 6 && !asw.done && !g_stop; ++attempt) {
+    sta_send_assoc_req(s);
+    uint64_t end = now_us() + 500000ULL;
+    while (now_us() < end && !asw.done && !g_stop) rtw_poll_rx_once(s, 15, cb_wait_assoc, &asw);
+  }
+  if (!asw.done || asw.status != 0u) {
+    fprintf(stderr, "FAIL [4/6]: 802.11 Assoc failed (done=%u status=%u)\n", (unsigned)asw.done, (unsigned)asw.status);
+    return 10;
+  }
+  s->aid = asw.aid;
+  rtw_write16(s->wl_fd, 0x06a8, (uint16_t)(0xc000u | (s->aid & 0x3fffu)));
+  printf("[4/6] 802.11 Associated OK (AID=%u, rssi=%d dBm)\n", (unsigned)s->aid, (int)s->rssi);
+
+  if (s->use_wpa2) {
+    strlcpy(s->state_str, "wpa2-handshake", sizeof(s->state_str));
+    write_sta_status_json(s);
+    HandshakeCtx hs;
+    memset(&hs, 0, sizeof(hs));
+    uint64_t end = now_us() + 8000000ULL;
+    while (now_us() < end && !hs.got_m3 && !g_stop) rtw_poll_rx_once(s, 15, cb_wpa2_4way, &hs);
+    if (!hs.got_m3) {
+      fprintf(stderr, "FAIL [4/6]: WPA2-PSK 4-Way Handshake timed out (got_m1=%u)\n", (unsigned)hs.got_m1);
+      sta_send_deauth(s, 2u);
+      return 11;
+    }
+  }
+
+  strlcpy(s->state_str, "dhcp", sizeof(s->state_str));
+  write_sta_status_json(s);
+  uint32_t xid = arc4random();
+  DhcpWaitCtx dw;
+  memset(&dw, 0, sizeof(dw));
+  dw.xid = xid; dw.expect_msg = 2u;
+  for (int attempt = 0; attempt < 5 && !dw.got && !g_stop; ++attempt) {
+    sta_send_dhcp(s, 1u, xid, 0u, 0u);
+    uint64_t end = now_us() + 1800000ULL;
+    while (now_us() < end && !dw.got && !g_stop) rtw_poll_rx_once(s, 15, cb_wait_dhcp, &dw);
+  }
+  if (!dw.got) { fprintf(stderr, "FAIL [5/6]: DHCPDISCOVER timed out\n"); sta_send_deauth(s, 3u); return 12; }
+
+  DhcpParsed offer = dw.res;
+  memset(&dw, 0, sizeof(dw));
+  dw.xid = xid; dw.expect_msg = 5u;
+  for (int attempt = 0; attempt < 5 && !dw.got && !g_stop; ++attempt) {
+    sta_send_dhcp(s, 3u, xid, offer.yiaddr, offer.server_id);
+    uint64_t end = now_us() + 1800000ULL;
+    while (now_us() < end && !dw.got && !g_stop) rtw_poll_rx_once(s, 15, cb_wait_dhcp, &dw);
+  }
+  if (!dw.got) { fprintf(stderr, "FAIL [5/6]: DHCPREQUEST timed out\n"); sta_send_deauth(s, 3u); return 13; }
+
+  bool ip_changed = (s->our_ip != dw.res.yiaddr || s->gw_ip != dw.res.router || s->dns_ip != dw.res.dns);
+  s->our_ip            = dw.res.yiaddr;
+  s->netmask           = dw.res.netmask;
+  s->gw_ip             = dw.res.router;
+  s->dns_ip            = dw.res.dns;
+  s->dhcp_server_ip    = dw.res.server_id;
+  s->lease_sec         = dw.res.lease_sec ? dw.res.lease_sec : 3600u;
+  s->lease_acquired_us = now_us();
+
+  s->have_gw_mac = false;
+  for (int attempt = 0; attempt < 5 && !s->have_gw_mac && !g_stop; ++attempt) {
+    static const uint8_t kZero[6] = {0};
+    sta_send_arp(s, 1u, kZero, s->gw_ip, false);
+    uint64_t end = now_us() + 500000ULL;
+    while (now_us() < end && !s->have_gw_mac && !g_stop) rtw_poll_rx_once(s, 15, cb_data_plane, NULL);
+  }
+
+  char ip_s[20], mask_s[20], gw_s[20], dns_s[20];
+  fmt_ip(s->our_ip, ip_s); fmt_ip(s->netmask, mask_s);
+  fmt_ip(s->gw_ip, gw_s);  fmt_ip(s->dns_ip, dns_s);
+  printf("[5/6] DHCPv4 Lease OK: ip=%s mask=%s gw=%s dns=%s lease=%us gw_arp=%u\n",
+         ip_s, mask_s, gw_s, dns_s, s->lease_sec, s->have_gw_mac ? 1u : 0u);
+
+  if (s->utun_fd >= 0 && (!s->utun_configured || ip_changed)) {
+    configure_wifi_utun_and_dns(s);
+    printf("[6/6] Wi-Fi STA ONLINE on %s (ip=%s -> gw=%s, dns=%s, sc_dns_ok=%d)\n",
+           s->utun_name, ip_s, gw_s, dns_s, s->sc_dns_ok);
+  }
+  s->last_rx_any_us = now_us();
+  s->last_active_us = s->last_rx_any_us;
+  if (s->connected_since_us == 0u) s->connected_since_us = s->last_rx_any_us;
+  strlcpy(s->state_str, "connected", sizeof(s->state_str));
+  write_sta_status_json(s);
+  return 0;
+}
+
+static int load_config_file(const char *path, WifiStaCtx *s) {
+  FILE *f = fopen(path, "r");
+  if (!f) { perror(path); return -1; }
+  char line[256];
+  while (fgets(line, sizeof(line), f)) {
+    size_t n = strlen(line);
+    while (n > 0 && (line[n - 1] == '\n' || line[n - 1] == '\r')) line[--n] = '\0';
+    if (line[0] == '\0' || line[0] == '#') continue;
+    if (strncmp(line, "SSID=", 5) == 0) strlcpy(s->ssid, line + 5, sizeof(s->ssid));
+    else if (strncmp(line, "PSK=", 4) == 0) strlcpy(s->psk, line + 4, sizeof(s->psk));
+    else if (strncmp(line, "CHANNEL=", 8) == 0) s->hint_ch = (uint8_t)strtoul(line + 8, NULL, 10);
+  }
+  fclose(f);
+  return 0;
+}
+
+static int print_live_status(void) {
+  printf("=== Firefly RK3588S RTL8821CU Wi-Fi Driver & STA Runtime Status ===\n");
+  int fd = open("/dev/rkwireless", O_RDWR);
+  if (fd >= 0) {
+    FireflyWlInfo inf;
+    memset(&inf, 0, sizeof(inf));
+    if (ioctl(fd, FIREFLY_WL_IOC_INFO, &inf) == 0) {
+      printf("Driver: /dev/rkwireless ready=%u usb=%04x:%04x@%u ifaces=%u\n",
+             inf.ready, inf.usb_vid, inf.usb_pid, inf.usb_addr, inf.num_interfaces);
+      printf("Radio : fw=v%u.%u mcufw=0x%04x xtal=0x%02x rfe=0x%02x therm=0x%02x\n",
+             inf.wl_fw_ver, inf.wl_fw_subver, inf.wl_mcufw_ctrl,
+             inf.wl_xtal_cap, inf.wl_rfe_option, inf.wl_thermal_meter);
+      printf("OHCI1 : ctrl_xfers=%u pipe_xfers=%u xfer_errors=%u\n",
+             inf.ctrl_xfers, inf.pipe_xfers, inf.xfer_errors);
+    }
+    close(fd);
+  } else {
+    perror("open(/dev/rkwireless)");
+  }
+  FILE *f = fopen(STA_STATUS_PATH, "r");
+  if (f) {
+    char buf[1024];
+    if (fgets(buf, sizeof(buf), f)) printf("STA   : %s", buf);
+    fclose(f);
+  } else {
+    printf("STA   : offline (no %s)\n", STA_STATUS_PATH);
+  }
+  return 0;
 }
 
 static void usage(void) {
   fprintf(stderr,
-          "Usage: firefly-wifi-sta --ssid=<SSID> [--psk=<PASS> | --psk-env=<VAR>] "
+          "Usage: firefly-wifi-sta --status\n"
+          "       firefly-wifi-sta (--ssid=<SSID> [--psk=<PASS>|--psk-env=<VAR>] | --config=<FILE>) "
           "[--channel=<CH>] [--timeout=<SEC>] [--no-utun]\n");
 }
 
@@ -2217,38 +2455,40 @@ int main(int argc, char **argv) {
   signal(SIGPIPE, SIG_IGN);
   setvbuf(stdout, NULL, _IONBF, 0);
 
+  for (int i = 1; i < argc; ++i) {
+    if (strcmp(argv[i], "--status") == 0) return print_live_status();
+  }
+
   WifiStaCtx s;
   memset(&s, 0, sizeof(s));
   s.utun_fd = -1;
+  s.wake_pipe[0] = -1; s.wake_pipe[1] = -1;
   strlcpy(s.state_str, "init", sizeof(s.state_str));
   pthread_mutex_init(&s.tx_mu, NULL);
 
-  uint8_t hint_ch = 0;
   uint32_t max_run_sec = 0;
   bool no_utun = false;
 
   for (int i = 1; i < argc; ++i) {
-    if (strncmp(argv[i], "--ssid=", 7) == 0) {
-      strlcpy(s.ssid, argv[i] + 7, sizeof(s.ssid));
-    } else if (strncmp(argv[i], "--psk=", 6) == 0) {
-      strlcpy(s.psk, argv[i] + 6, sizeof(s.psk));
-    } else if (strncmp(argv[i], "--psk-env=", 10) == 0) {
+    if (strncmp(argv[i], "--ssid=", 7) == 0) strlcpy(s.ssid, argv[i] + 7, sizeof(s.ssid));
+    else if (strncmp(argv[i], "--psk=", 6) == 0) strlcpy(s.psk, argv[i] + 6, sizeof(s.psk));
+    else if (strncmp(argv[i], "--psk-env=", 10) == 0) {
       const char *v = getenv(argv[i] + 10);
       if (v) strlcpy(s.psk, v, sizeof(s.psk));
+    } else if (strncmp(argv[i], "--config=", 9) == 0) {
+      if (load_config_file(argv[i] + 9, &s) != 0) return 2;
     } else if (strncmp(argv[i], "--channel=", 10) == 0) {
-      hint_ch = (uint8_t)strtoul(argv[i] + 10, NULL, 10);
+      s.hint_ch = (uint8_t)strtoul(argv[i] + 10, NULL, 10);
     } else if (strncmp(argv[i], "--timeout=", 10) == 0) {
       max_run_sec = (uint32_t)strtoul(argv[i] + 10, NULL, 10);
     } else if (strcmp(argv[i], "--no-utun") == 0) {
       no_utun = true;
     } else {
-      usage();
-      return 2;
+      usage(); return 2;
     }
   }
   if (s.ssid[0] == '\0') { usage(); return 2; }
 
-  // Attach configd bootstrap once so SCDynamicStore DNS works cleanly under PID 1 / ADB
   if (!no_utun && !getenv("FIREFLY_WIFISTA_BS") && geteuid() == 0) {
     if (attach_configd_bootstrap()) {
       setenv("FIREFLY_WIFISTA_BS", "1", 1);
@@ -2271,217 +2511,92 @@ int main(int argc, char **argv) {
   s.ep_data = (s.info.wl_bulk_out_cnt >= 3) ? s.info.wl_bulk_out_ep[2] :
               (s.info.wl_bulk_out_cnt >= 2) ? s.info.wl_bulk_out_ep[1] : s.info.wl_bulk_out_ep[0];
 
-  // Stage 1: Radio Power-On, EFUSE, Firmware v24.11 & 5-Table PHY Calibration
-  bt_pre_reset_for_coex(s.wl_fd, &s.info);
-  if (rtw8821cu_mac_power_on(s.wl_fd) != 0) { fprintf(stderr, "FAIL: mac_power_on\n"); return 3; }
-  s.sys_cfg1 = rtw_read32(s.wl_fd, 0x00f0);
-  uint8_t phys_ef[512], log_ef[512];
-  if (rtw8821cu_read_efuse(s.wl_fd, phys_ef, log_ef) != 0 || rd_le16(log_ef) != 0x8129u) {
-    fprintf(stderr, "FAIL: efuse read\n"); return 4;
-  }
-  memcpy(s.sta_mac, log_ef + 0x107u, 6);
-  if (((s.sta_mac[0] & s.sta_mac[1] & s.sta_mac[2] & s.sta_mac[3] & s.sta_mac[4] & s.sta_mac[5]) == 0xffu) ||
-      ((s.sta_mac[0] | s.sta_mac[1] | s.sta_mac[2] | s.sta_mac[3] | s.sta_mac[4] | s.sta_mac[5]) == 0x00u)) {
-    memcpy(s.sta_mac, log_ef + 0x11au, 6);
-  }
-  s.xtal_cap = log_ef[0x0b9u];
-  s.rfe_opt  = (uint8_t)(log_ef[0x0cau] & 0x1fu);
-
-  if (rtw8821cu_download_and_boot_fw(s.wl_fd, s.ep_mgmt, &s.fw_ver, &s.fw_sub, &s.mcufw_ctrl) != 0) {
-    fprintf(stderr, "FAIL: firmware boot\n"); return 5;
-  }
-  if (rtw8821cu_mac_init_full(s.wl_fd, s.info.wl_bulk_out_cnt, s.sta_mac) != 0) {
-    fprintf(stderr, "FAIL: mac_init_full\n"); return 6;
-  }
-  s.rctx.rfe_option = s.rfe_opt;
-  s.rctx.xtal_cap   = s.xtal_cap;
-  s.rctx.cut_ver    = (uint8_t)((s.sys_cfg1 >> 12) & 0x0fu);
-  s.rctx.wlg_at_btg = (s.rfe_opt == 2u || s.rfe_opt == 4u || s.rfe_opt == 6u);
-  rtw8821cu_phy_set_param(s.wl_fd, &s.rctx);
-  update_kernel_wl_state(&s);
-  printf("[1/6] RTL8821CU Radio Ready: fw=v%u.%u mcufw=0x%04x phy_writes=%u RF00=0x%05x ep=[in:0x%02x,mgmt:0x%02x,data:0x%02x]\n",
-         s.fw_ver, s.fw_sub, s.mcufw_ctrl, s.rctx.phy_writes, s.rctx.rf00, s.ep_in, s.ep_mgmt, s.ep_data);
-
-  // Drain stale RX FIFO
-  for (int d = 0; d < 8; ++d) {
-    uint8_t tmp[512]; uint16_t act = 0; uint32_t cc = 0;
-    wl_pipe(s.wl_fd, s.ep_in, 64, tmp, 512, 4, &act, &cc);
-    if (act == 0u) break;
+  if (pipe(s.wake_pipe) == 0) {
+    fcntl(s.wake_pipe[0], F_SETFL, O_NONBLOCK);
+    fcntl(s.wake_pipe[1], F_SETFL, O_NONBLOCK);
   }
 
-  // Stage 2: Scan for target SSID
-  strlcpy(s.state_str, "scanning", sizeof(s.state_str));
-  write_sta_status_json(&s);
-
-  static const uint8_t kAllCh[22] = { 36,40,44,48,149,153,157,161,165, 1,6,11,2,3,4,5,7,8,9,10,12,13 };
-  ScanTargetCtx sc = { .found = false, .tuned_ch = 0 };
-  for (int pass = 0; pass < 2 && !sc.found && !g_stop; ++pass) {
-    if (hint_ch != 0u) {
-      sc.tuned_ch = hint_ch;
-      rtw8821cu_set_channel(s.wl_fd, &s.rctx, hint_ch);
-      sta_send_probe_req(&s, hint_ch, s.ssid);
-      uint64_t end = now_us() + 400000ULL;
-      while (now_us() < end && !sc.found && !g_stop) rtw_poll_rx_once(&s, 15, cb_scan_target, &sc);
-    }
-    if (sc.found) break;
-    for (size_t i = 0; i < sizeof(kAllCh) && !sc.found && !g_stop; ++i) {
-      uint8_t ch = kAllCh[i];
-      sc.tuned_ch = ch;
-      rtw8821cu_set_channel(s.wl_fd, &s.rctx, ch);
-      sta_send_probe_req(&s, ch, s.ssid);
-      uint64_t end = now_us() + 140000ULL;
-      while (now_us() < end && !sc.found && !g_stop) rtw_poll_rx_once(&s, 15, cb_scan_target, &sc);
-    }
-  }
-  if (!sc.found) {
-    fprintf(stderr, "FAIL [2/6]: Target AP not found on 2.4/5 GHz\n");
-    rtw8821cu_coex_restore_bt_shared(s.wl_fd, &s.rctx);
-    return 7;
-  }
-  printf("[2/6] Target AP Discovered: band=%s ch=%u rssi=%d dBm sec=%s grp_cipher=%02x:%02x:%02x:%02x\n",
-         s.is_5g ? "5GHz" : "2.4GHz", (unsigned)s.channel, (int)s.rssi,
-         s.use_wpa2 ? "WPA2-PSK" : "OPEN",
-         s.grp_cipher[0], s.grp_cipher[1], s.grp_cipher[2], s.grp_cipher[3]);
-
-  if (s.use_wpa2) {
-    if (s.psk[0] == '\0') { fprintf(stderr, "FAIL: AP requires WPA2-PSK (--psk)\n"); return 8; }
-    if (!wpa2_derive_pmk(s.psk, s.ssid, s.pmk)) { fprintf(stderr, "FAIL: PBKDF2 PMK derivation\n"); return 8; }
-  }
-
-  // Program BSSID + tighten RCR to drop unrelated AP & multicast noise (APM|AB|CBSSID_DATA|CBSSID_BCN)
-  rtw8821cu_set_channel(s.wl_fd, &s.rctx, s.channel);
-  for (int i = 0; i < 6; ++i) rtw_write8(s.wl_fd, (uint16_t)(0x0618u + i), s.bssid[i]);
-  rtw_write8(s.wl_fd, 0x0101, 0x00u);   // ENSEC=0 (pure SW crypto)
-  rtw_write16(s.wl_fd, 0x0680, 0x0000u); // REG_SECCFG=0
-  rtw_write32(s.wl_fd, 0x0608, 0xf40062cau);
-  sta_send_deauth(&s, 3u);
-  usleep(50000);
-
-  // Stage 3: 802.11 Open System Authentication
-  strlcpy(s.state_str, "authenticating", sizeof(s.state_str));
-  write_sta_status_json(&s);
-  MgmtWaitCtx aw = {0};
-  for (int attempt = 0; attempt < 6 && !aw.done && !g_stop; ++attempt) {
-    sta_send_auth_req(&s);
-    uint64_t end = now_us() + 450000ULL;
-    while (now_us() < end && !aw.done && !g_stop) rtw_poll_rx_once(&s, 15, cb_wait_auth, &aw);
-  }
-  if (!aw.done || aw.status != 0u) {
-    fprintf(stderr, "FAIL [3/6]: 802.11 Auth failed (done=%u status=%u)\n", (unsigned)aw.done, (unsigned)aw.status);
-    return 9;
-  }
-  printf("[3/6] 802.11 Open System Authentication OK (status=0, rssi=%d dBm)\n", (int)s.rssi);
-
-  // Stage 4: 802.11 Association + WPA2-PSK 4-Way Handshake
-  strlcpy(s.state_str, "associating", sizeof(s.state_str));
-  write_sta_status_json(&s);
-  MgmtWaitCtx asw = {0};
-  for (int attempt = 0; attempt < 6 && !asw.done && !g_stop; ++attempt) {
-    sta_send_assoc_req(&s);
-    uint64_t end = now_us() + 500000ULL;
-    while (now_us() < end && !asw.done && !g_stop) rtw_poll_rx_once(&s, 15, cb_wait_assoc, &asw);
-  }
-  if (!asw.done || asw.status != 0u) {
-    fprintf(stderr, "FAIL [4/6]: 802.11 Assoc failed (done=%u status=%u)\n", (unsigned)asw.done, (unsigned)asw.status);
-    return 10;
-  }
-  s.aid = asw.aid;
-  rtw_write16(s.wl_fd, 0x06a8, (uint16_t)(0xc000u | (s.aid & 0x3fffu)));
-  printf("[4/6] 802.11 Associated OK (AID=%u, rssi=%d dBm)\n", (unsigned)s.aid, (int)s.rssi);
-
-  if (s.use_wpa2) {
-    strlcpy(s.state_str, "wpa2-handshake", sizeof(s.state_str));
-    write_sta_status_json(&s);
-    HandshakeCtx hs;
-    memset(&hs, 0, sizeof(hs));
-    uint64_t end = now_us() + 8000000ULL;
-    while (now_us() < end && !hs.got_m3 && !g_stop) {
-      rtw_poll_rx_once(&s, 15, cb_wpa2_4way, &hs);
-    }
-    if (!hs.got_m3) {
-      fprintf(stderr, "FAIL [4/6]: WPA2-PSK 4-Way Handshake timed out (got_m1=%u)\n", (unsigned)hs.got_m1);
-      sta_send_deauth(&s, 2u);
-      return 11;
-    }
-  }
-
-  // Stage 5: DHCPv4 + Gateway ARP Resolution
-  strlcpy(s.state_str, "dhcp", sizeof(s.state_str));
-  write_sta_status_json(&s);
-  uint32_t xid = arc4random();
-  DhcpWaitCtx dw;
-  memset(&dw, 0, sizeof(dw));
-  dw.xid = xid; dw.expect_msg = 2u; // DHCPOFFER
-  for (int attempt = 0; attempt < 5 && !dw.got && !g_stop; ++attempt) {
-    sta_send_dhcp(&s, 1u, xid, 0u, 0u);
-    uint64_t end = now_us() + 1800000ULL;
-    while (now_us() < end && !dw.got && !g_stop) rtw_poll_rx_once(&s, 15, cb_wait_dhcp, &dw);
-  }
-  if (!dw.got) { fprintf(stderr, "FAIL [5/6]: DHCPDISCOVER timed out\n"); sta_send_deauth(&s, 3u); return 12; }
-
-  DhcpParsed offer = dw.res;
-  memset(&dw, 0, sizeof(dw));
-  dw.xid = xid; dw.expect_msg = 5u; // DHCPACK
-  for (int attempt = 0; attempt < 5 && !dw.got && !g_stop; ++attempt) {
-    sta_send_dhcp(&s, 3u, xid, offer.yiaddr, offer.server_id);
-    uint64_t end = now_us() + 1800000ULL;
-    while (now_us() < end && !dw.got && !g_stop) rtw_poll_rx_once(&s, 15, cb_wait_dhcp, &dw);
-  }
-  if (!dw.got) { fprintf(stderr, "FAIL [5/6]: DHCPREQUEST timed out\n"); sta_send_deauth(&s, 3u); return 13; }
-
-  s.our_ip         = dw.res.yiaddr;
-  s.netmask        = dw.res.netmask;
-  s.gw_ip          = dw.res.router;
-  s.dns_ip         = dw.res.dns;
-  s.dhcp_server_ip = dw.res.server_id;
-  s.lease_sec      = dw.res.lease_sec;
-
-  // Resolve Gateway MAC via ARP
-  for (int attempt = 0; attempt < 5 && !s.have_gw_mac && !g_stop; ++attempt) {
-    static const uint8_t kZero[6] = {0};
-    sta_send_arp(&s, 1u, kZero, s.gw_ip);
-    uint64_t end = now_us() + 500000ULL;
-    while (now_us() < end && !s.have_gw_mac && !g_stop) rtw_poll_rx_once(&s, 15, cb_data_plane, NULL);
-  }
-
-  char ip_s[20], mask_s[20], gw_s[20], dns_s[20];
-  fmt_ip(s.our_ip, ip_s); fmt_ip(s.netmask, mask_s);
-  fmt_ip(s.gw_ip, gw_s);  fmt_ip(s.dns_ip, dns_s);
-  printf("[5/6] DHCPv4 Lease OK: ip=%s mask=%s gw=%s dns=%s lease=%us gw_arp=%u\n",
-         ip_s, mask_s, gw_s, dns_s, s.lease_sec, s.have_gw_mac ? 1u : 0u);
-
-  // Stage 6: Open Native XNU utun, Configure Route/DNS & Enter Full-Duplex Bridge Loop
   pthread_t utun_thr;
   bool thr_started = false;
   if (!no_utun) {
     s.utun_fd = open_utun_interface(s.utun_name, sizeof(s.utun_name));
-    if (s.utun_fd < 0) { perror("open_utun_interface"); sta_send_deauth(&s, 3u); return 14; }
-    configure_wifi_utun_and_dns(&s);
-    if (pthread_create(&utun_thr, NULL, utun_reader_thread, &s) == 0) thr_started = true;
-    printf("[6/6] Wi-Fi STA ONLINE on %s (ip=%s -> gw=%s, dns=%s, sc_dns_ok=%d)\n",
-           s.utun_name, ip_s, gw_s, dns_s, s.sc_dns_ok);
+    if (s.utun_fd < 0) { perror("open_utun_interface"); close(s.wl_fd); return 14; }
   }
 
-  strlcpy(s.state_str, "connected", sizeof(s.state_str));
-  write_sta_status_json(&s);
+  int rc = sta_bringup_and_connect(&s, true);
+  if (rc != 0) {
+    rtw8821cu_coex_restore_bt_shared(s.wl_fd, &s.rctx);
+    if (s.utun_fd >= 0) close(s.utun_fd);
+    close(s.wl_fd);
+    return rc;
+  }
 
-  uint64_t t_start = now_us();
+  if (!no_utun && pthread_create(&utun_thr, NULL, utun_reader_thread, &s) == 0) {
+    thr_started = true;
+  }
+
+  uint64_t t_start   = now_us();
   uint64_t last_stat = t_start;
   uint64_t last_ka   = t_start;
+
   while (!g_stop) {
-    drain_tx_ring(&s);
+    if (s.need_reconnect) {
+      s.reconnects++;
+      strlcpy(s.state_str, "reconnecting", sizeof(s.state_str));
+      write_sta_status_json(&s);
+      fprintf(stderr, "[sta] Auto-reconnecting (attempt #%llu)...\n", (unsigned long long)s.reconnects);
+      if (sta_bringup_and_connect(&s, true) != 0) {
+        usleep(2000000);
+        continue;
+      }
+      last_ka = now_us();
+      continue;
+    }
 
-    bool tx_pending = false;
-    pthread_mutex_lock(&s.tx_mu);
-    tx_pending = (s.tx_head != s.tx_tail);
-    pthread_mutex_unlock(&s.tx_mu);
+    // 1. Drain any pending outbound IPv4 packets immediately
+    uint32_t tx_n = drain_tx_ring(&s);
 
-    rtw_poll_rx_once(&s, tx_pending ? 8u : 20u, cb_data_plane, NULL);
-
+    // 2. Active burst RX vs Adaptive low-duty-cycle idle poll
     uint64_t now = now_us();
-    if (now - last_ka >= 20000000ULL) {
-      sta_send_null_keepalive(&s);
+    bool active_window = (tx_n > 0u) || ((now - s.last_active_us) < 600000ULL);
+    if (active_window) {
+      // Burst mode: pull up to 16 consecutive USB RX transfers while packets keep arriving, interleaving TX
+      for (int r = 0; r < 16 && !g_stop && !s.need_reconnect; ++r) {
+        uint32_t rx_n = rtw_poll_rx_once(&s, (r == 0) ? 6u : 3u, cb_data_plane, NULL);
+        if (drain_tx_ring(&s) > 0u) s.last_active_us = now_us();
+        if (rx_n == 0u) break;
+      }
+    } else {
+      // Idle mode: wait up to 25ms on wake_pipe (instant 0ms wakeup on any outbound utun packet!),
+      // then do a brief 3ms RX peek to catch incoming ARP/ICMP/GTK rekey frames cleanly.
+      if (s.wake_pipe[0] >= 0) {
+        struct pollfd wp = { .fd = s.wake_pipe[0], .events = POLLIN, .revents = 0 };
+        if (poll(&wp, 1, 25) > 0) {
+          uint8_t drain[32];
+          while (read(s.wake_pipe[0], drain, sizeof(drain)) > 0) {}
+        }
+      } else {
+        usleep(25000);
+      }
+      (void)drain_tx_ring(&s);
+      (void)rtw_poll_rx_once(&s, 3u, cb_data_plane, NULL);
+    }
+
+    now = now_us();
+    // Encrypted unicast ARP liveness probe to gateway every 45s (keeps hostapd STA table warm & detects dead links)
+    if (now - last_ka >= 45000000ULL) {
       last_ka = now;
+      if (s.have_gw_mac && s.gw_ip != 0u) {
+        if (s.last_gw_arp_us > 0u && (now - s.last_gw_arp_us) > 95000000ULL) {
+          s.missed_arp_probes++;
+          if (s.missed_arp_probes >= 2u) {
+            fprintf(stderr, "[sta] Gateway ARP liveness timeout -> auto-reconnect\n");
+            s.need_reconnect = true;
+          }
+        }
+        sta_send_arp(&s, 1u, s.gw_mac, s.gw_ip, true);
+        s.last_active_us = now;
+      }
     }
     if (now - last_stat >= 2000000ULL) {
       write_sta_status_json(&s);
@@ -2495,6 +2610,8 @@ int main(int argc, char **argv) {
   sta_send_deauth(&s, 3u);
   rtw8821cu_coex_restore_bt_shared(s.wl_fd, &s.rctx);
   if (thr_started) pthread_join(utun_thr, NULL);
+  if (s.wake_pipe[0] >= 0) close(s.wake_pipe[0]);
+  if (s.wake_pipe[1] >= 0) close(s.wake_pipe[1]);
   if (s.utun_fd >= 0) close(s.utun_fd);
   close(s.wl_fd);
   return 0;

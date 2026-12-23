@@ -6,7 +6,7 @@
 
 ---
 
-## 1. Consolidated Milestone Summary (Probes 1–275)
+## 1. Consolidated Milestone Summary (Probes 1–276)
 
 | Stage / Probes | Milestone Summary | Key Verified Metrics |
 | --- | --- | --- |
@@ -19,7 +19,8 @@
 | **Probes 227–262** | 全片 DTS 外设与 POSIX/kqueue/d_mmap 深化 | PCIe/SATA、SDMMC、SPDIF、Type-C DP、Camera VI、BoardIO、SysFabric、NoC QoS、19/19 IOMMU、28/28 PMU + 78 组 CRU；25/25 `/dev/rk*` 双向 16 KiB `d_mmap` + `kqueue` + 120 系统框架 |
 | **Probes 263–269** | 满 32 位 (`0xffffffff`) `/dev/rk*` 收官 | 32/32 `/dev/rk*`、34 域 `sysctl`、51 款原生应用、148 系统框架、`0x314d0000` 独立汇总页、82/82 冷启动回归 `FAILS=0` |
 | **Probes 270–274** | 64 位 Dual-Arena (`0x1fffffffffULL`) 与 `cdevsw` 次设备复用 | 突破 32 槽上限（Arena 0 `0x31400000` + Arena 1 `0x31500000+`）、零新 major 复用（`0x3e/0x3d/0x3c:1`）、**37/37** `/dev/rk*`、**39/39** `sysctl`、**56 款**应用、**168** 框架、**92/92** `FAILS=0`（已推 `origin/main` `626455c`） |
-| **Probe 275 + Wi-Fi STA** | 第 38 路 `Rk3588GicTmrWdt64` (`/dev/rkgictmr64`, `0x3b:1`) + 第 57 款 `FireflyGicTmr64Studio.app` (172 框架) + 94/94 回归 + **真实 5 GHz WPA2-PSK Wi-Fi STA 联网 (`firefly-wifi-sta`)** | **38/38** `/dev/rk*`、**40/40** `sysctl`、**57 款**应用、**172** 框架、**94/94** `FAILS=0`；`RTL8821CU` 真实 5 GHz WPA2-PSK 4-Way 握手 + 软件 AES-CCMP-128 + DHCPv4 + ARP + 原生 `utun` + `SCDynamicStore` DNS 打通（零 SLIRP 实测公网 ICMP 0% 丢包、原生 DNS、HTTPS `HTTP/2 200`） |
+| **Probe 275** | 第 38 路 `Rk3588GicTmrWdt64` (`/dev/rkgictmr64`, `0x3b:1`) + 第 57 款 `FireflyGicTmr64Studio.app` (172 框架) + 94/94 回归 | **38/38** `/dev/rk*`、**40/40** `sysctl`、**57 款**应用、**172** 框架、**94/94** `FAILS=0` |
+| **Probe 276 (Wi-Fi STA & OHCI1 加固)** | 内核 `v276`（`129,892,352 B` 零膨胀 + 248 槽 PAC 对齐）：修复 `Rk3588Wireless.cpp` OHCI 1.0a §5.2.7.1.2 `ED.sKip` -> `BLE=0` -> `SF` 帧边界停止顺序与 `FireflyHid` 控制队列礼让；`firefly-wifi-sta` 加固单调时钟、自适应空闲/突发调度、`--config`/`--status` 与自动重连 | 根除 15s/12min OHCI1 锁死，实测 **30 分钟连续 5 GHz WPA2-PSK 长稳在线**（`0%` 丢包、`min 3.86 ms` 网关 / `3.88 ms` 公网、`tx_errs=0`、`rx_mic_errs=0`、零 SLIRP 实测公网 HTTPS `HTTP/2 200`）；`16/16` `./firefly.sh doctor` 全绿 |
 
 > 完整逐轮技术参数、CDHash、SHA-256 与日志路径见 `.agent/history-probes.md`、`inventory/INDEX.md` 与 `inventory/SHA256SUMS`。
 
@@ -28,9 +29,9 @@
 ## 2. Immediate Action Items (下一阶段实用能力优先)
 
 1. **U 盘 `IOBlockStorageDevice` 接入（Finder / DiskArbitration 自动挂载）**：
-   - 将现有 `Rk3588UsbHost`（`/dev/usb_disk0`）向上桥接至 macOS `IOBlockStorageDevice` / `IOMedia`，支持外接 U 盘在 Finder 自动挂载读写。
-2. **Wi-Fi STA 进阶体验（基础联网已打通）**：
-   - `firefly-wifi-sta` 已打通真实 5 GHz/2.4 GHz WPA2-PSK 关联、DHCPv4、ARP、`utun` 数据面与 `SCDynamicStore` 全局 DNS；后续可补充自动重连、TKIP 组播解密（兼容混合加密路由器）及 `FireflyWireless.app` 图形连接入口。
+   - 将现有 `Rk3588UsbHost`（`/dev/usb_disk0`）向上桥接至 macOS `IOBlockStorageDevice` / `IOMedia`，支持外接 U 盘在 Finder 自动挂载读写（待连接实体 U 盘后实机验证）。
+2. **Wi-Fi STA 吞吐与桌面集成进阶（核心联网与 30 分钟长稳已验证）**：
+   - `firefly-wifi-sta` 已具备 `--config` (`0600`)、`--status`、自动重连与 30 分钟连续 5 GHz WPA2-PSK 零丢包能力；后续可探索 OHCI1 多 TD 链式 RX 或 EHCI1 高速切换以进一步突破单包吞吐，并接入 `FireflyWireless.app` 图形连接入口。
 3. **存储与构建收敛评估**：
    - 按 `.agent/consolidation-plan.md` 评估 `inputs/macos-15.8.3/` 中 `ota/` 与 `SharedSupport.dmg`（各 15 GiB）是否仅保留一份或冷备至外部存储。
 

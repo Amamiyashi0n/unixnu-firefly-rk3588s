@@ -79,11 +79,14 @@ constexpr uint32_t kOffSetupBuf     = 0x00200u;
 constexpr uint32_t kOffDataBuf      = 0x04000u; // 16 KiB-aligned -> 8 KiB contiguous 2-page OHCI TD window!
 
 // OHCI 1.0a registers (FireflyHid uses ONLY 0x20/0x24 + CLF bit 1; Rk3588Wireless uses ONLY 0x28/0x2c + BLF bit 2)
-constexpr uint32_t kHcRevision      = 0x00u;
-constexpr uint32_t kHcControl       = 0x04u;
-constexpr uint32_t kHcCommandStatus = 0x08u;
-constexpr uint32_t kHcBulkHeadED    = 0x28u;
-constexpr uint32_t kHcBulkCurrED    = 0x2cu;
+constexpr uint32_t kHcRevision        = 0x00u;
+constexpr uint32_t kHcControl         = 0x04u;
+constexpr uint32_t kHcCommandStatus   = 0x08u;
+constexpr uint32_t kHcInterruptStatus = 0x0cu;
+constexpr uint32_t kHcControlHeadED   = 0x20u;
+constexpr uint32_t kHcControlCurrED   = 0x24u;
+constexpr uint32_t kHcBulkHeadED      = 0x28u;
+constexpr uint32_t kHcBulkCurrED      = 0x2cu;
 
 constexpr uint8_t  kDefaultDevAddr  = 4u;
 constexpr uint8_t  kDefaultEp0Mps   = 64u;
@@ -182,10 +185,22 @@ bool ensureMappedLocked() {
   return true;
 }
 
-// Race-free HcBulkHeadED runner coexisting with FireflyHid's HcControlHeadED poller:
-//   - Only transitions HcControl 0x90 -> 0xb0 (preserving CLE=1, never touching CLE=0 during FireflyHid's 1.1ms pause)
-//   - Stops HcBulkHeadED cleanly (0xb0 -> 0x90 + 1.1ms frame drain) before returning
-bool stopBulkListLocked() {
+// Spec-compliant OHCI 1.0a (§5.2.7.1.2) HcBulkHeadED runner coexisting with FireflyHid:
+//   - Yields while FireflyHid's HcControlHeadED/CurrED is active (~1 ms every 250 ms)
+//   - Stops Bulk list in strict OHCI order: set ED.sKip -> clear BLE -> wait next SOF (SF) -> zero Head/CurrED
+void waitOhciSofLocked() {
+  wr32(gOhci1, kHcInterruptStatus, (1u << 2)); // W1C StartOfFrame
+  for (int s = 0; s < 50; ++s) {
+    if ((rd32(gOhci1, kHcInterruptStatus) & (1u << 2)) != 0u) break;
+    IODelay(25);
+  }
+}
+
+void stopBulkListLocked(OhciEd *ed, bool wasDone) {
+  if (ed) {
+    ed->info |= (1u << 14); // sKip bit: prevent HC from fetching any further TDs on this ED
+    dmaCleanInv(ed, sizeof(OhciEd));
+  }
   for (int w = 0; w < 40; ++w) {
     uint32_t ctrl = rd32(gOhci1, kHcControl);
     if (ctrl == 0x80u) {
@@ -197,10 +212,11 @@ bool stopBulkListLocked() {
     }
     break;
   }
+  // MUST wait for Start-of-Frame AFTER clearing BLE before modifying HcBulkHeadED/HcBulkCurrED!
+  waitOhciSofLocked();
+  if (!wasDone) IODelay(50);
   wr32(gOhci1, kHcBulkHeadED, 0u);
   wr32(gOhci1, kHcBulkCurrED, 0u);
-  IODelay(1100);
-  return true;
 }
 
 bool runBulkHeadEdLocked(OhciEd *ed, uint32_t edPhys, uint32_t timeoutMs) {
@@ -214,36 +230,55 @@ bool runBulkHeadEdLocked(OhciEd *ed, uint32_t edPhys, uint32_t timeoutMs) {
   }
   if ((rd32(gOhci1, kHcControl) & 0xc0u) != 0x80u) return false;
 
-  wr32(gOhci1, kHcBulkCurrED, 0u);
-  wr32(gOhci1, kHcBulkHeadED, edPhys);
-
-  const uint32_t totalTicks50us = timeoutMs * 20u;
-  bool done = false;
-  for (uint32_t t = 0; t < totalTicks50us; ++t) {
+  // Yield briefly while FireflyHid's OHCI1 Hub/HID Control list is executing (~0.5-1 ms / 250 ms)
+  for (int w = 0; w < 150; ++w) {
     uint32_t ctrl = rd32(gOhci1, kHcControl);
-    if (ctrl == 0x90u) {
-      wr32(gOhci1, kHcControl, 0xb0u); // Operational | BLE | CLE
-    }
-    if ((ctrl & 0xe0u) == 0xa0u) {     // Operational + BLE active
-      wr32(gOhci1, kHcCommandStatus, (1u << 2)); // BulkListFilled (W1S)
-    }
-    if (t < 40u || (t % 20u) != 19u) {
-      IODelay(50);
-    } else {
-      IOSleep(1);
-    }
-    dmaCleanInv(ed, sizeof(OhciEd));
-    const uint32_t hp = ed->headP;
-    if ((hp & ~0xfu) == ed->tailP) {
-      done = true;
+    if ((ctrl & 0xd0u) == 0x90u &&
+        rd32(gOhci1, kHcControlHeadED) == 0u &&
+        rd32(gOhci1, kHcControlCurrED) == 0u) {
       break;
     }
-    if ((hp & 1u) != 0u) {
-      break; // Halted (STALL / toggle / bus error)
+    IODelay(100);
+  }
+
+  wr32(gOhci1, kHcBulkCurrED, 0u);
+  wr32(gOhci1, kHcBulkHeadED, edPhys);
+  if (rd32(gOhci1, kHcControl) == 0x90u) {
+    wr32(gOhci1, kHcControl, 0xb0u); // Operational | BLE | CLE
+  }
+  if ((rd32(gOhci1, kHcControl) & 0xe0u) == 0xa0u) {
+    wr32(gOhci1, kHcCommandStatus, (1u << 2)); // BulkListFilled (W1S)
+  }
+
+  bool done = false;
+  const uint32_t fastTicks = (timeoutMs < 2u ? timeoutMs : 2u) * 20u;
+  for (uint32_t t = 0; t < fastTicks; ++t) {
+    IODelay(50);
+    dmaCleanInv(ed, sizeof(OhciEd));
+    const uint32_t hp = ed->headP;
+    if ((hp & ~0xfu) == ed->tailP) { done = true; break; }
+    if ((hp & 1u) != 0u) break;
+    if (rd32(gOhci1, kHcControl) == 0x90u) {
+      wr32(gOhci1, kHcControl, 0xb0u);
+      wr32(gOhci1, kHcCommandStatus, (1u << 2));
+    }
+  }
+  if (!done && (ed->headP & 1u) == 0u && timeoutMs > 2u) {
+    const uint32_t sleepMs = timeoutMs - 2u;
+    for (uint32_t m = 0; m < sleepMs; ++m) {
+      IOSleep(1);
+      dmaCleanInv(ed, sizeof(OhciEd));
+      const uint32_t hp = ed->headP;
+      if ((hp & ~0xfu) == ed->tailP) { done = true; break; }
+      if ((hp & 1u) != 0u) break;
+      if (rd32(gOhci1, kHcControl) == 0x90u) {
+        wr32(gOhci1, kHcControl, 0xb0u);
+        wr32(gOhci1, kHcCommandStatus, (1u << 2));
+      }
     }
   }
 
-  stopBulkListLocked();
+  stopBulkListLocked(ed, done);
   dmaCleanInv(ed, sizeof(OhciEd));
   if ((ed->headP & ~0xfu) == ed->tailP) {
     done = true;
