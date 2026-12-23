@@ -19,7 +19,7 @@
 | **Probes 227–262** | 全片 DTS 外设与 POSIX/kqueue/d_mmap 深化 | PCIe/SATA、SDMMC、SPDIF、Type-C DP、Camera VI、BoardIO、SysFabric、NoC QoS、19/19 IOMMU、28/28 PMU + 78 组 CRU；25/25 `/dev/rk*` 双向 16 KiB `d_mmap` + `kqueue` + 120 系统框架 |
 | **Probes 263–269** | 满 32 位 (`0xffffffff`) `/dev/rk*` 收官 | 32/32 `/dev/rk*`、34 域 `sysctl`、51 款原生应用、148 系统框架、`0x314d0000` 独立汇总页、82/82 冷启动回归 `FAILS=0` |
 | **Probes 270–274** | 64 位 Dual-Arena (`0x1fffffffffULL`) 与 `cdevsw` 次设备复用 | 突破 32 槽上限（Arena 0 `0x31400000` + Arena 1 `0x31500000+`）、零新 major 复用（`0x3e/0x3d/0x3c:1`）、**37/37** `/dev/rk*`、**39/39** `sysctl`、**56 款**应用、**168** 框架、**92/92** `FAILS=0`（已推 `origin/main` `626455c`） |
-| **Probe 275 (Done)** | 第 38 路 `Rk3588GicTmrWdt64` (`/dev/rkgictmr64`, `0x3b:1`) + 第 57 款 `FireflyGicTmr64Studio.app` (172 框架) + 94/94 回归与全仓重构收敛 | **38/38** `/dev/rk*` (`0x3fffffffffULL`, `0x31514000`)、**40/40** `sysctl`、**57 款**应用、**172** 框架 (`OVERLAP=0`)、**94/94** `FAILS=0` (`usb_err=0`, `throttle_steps=0`, `SoC=43.46 C`)；第 207 次免手动重启刷盘与冷启闭环；新版 1920×1080 截图与四层脱敏日志已归档 |
+| **Probe 275 + Wi-Fi STA** | 第 38 路 `Rk3588GicTmrWdt64` (`/dev/rkgictmr64`, `0x3b:1`) + 第 57 款 `FireflyGicTmr64Studio.app` (172 框架) + 94/94 回归 + **真实 5 GHz WPA2-PSK Wi-Fi STA 联网 (`firefly-wifi-sta`)** | **38/38** `/dev/rk*`、**40/40** `sysctl`、**57 款**应用、**172** 框架、**94/94** `FAILS=0`；`RTL8821CU` 真实 5 GHz WPA2-PSK 4-Way 握手 + 软件 AES-CCMP-128 + DHCPv4 + ARP + 原生 `utun` + `SCDynamicStore` DNS 打通（零 SLIRP 实测公网 ICMP 0% 丢包、原生 DNS、HTTPS `HTTP/2 200`） |
 
 > 完整逐轮技术参数、CDHash、SHA-256 与日志路径见 `.agent/history-probes.md`、`inventory/INDEX.md` 与 `inventory/SHA256SUMS`。
 
@@ -29,8 +29,8 @@
 
 1. **U 盘 `IOBlockStorageDevice` 接入（Finder / DiskArbitration 自动挂载）**：
    - 将现有 `Rk3588UsbHost`（`/dev/usb_disk0`）向上桥接至 macOS `IOBlockStorageDevice` / `IOMedia`，支持外接 U 盘在 Finder 自动挂载读写。
-2. **真实可用 Wi-Fi STA 联网打通**：
-   - 基于现有 `RTL8821CU`（`0bda:c820`）双频扫描与 WPA2-PSK/CCMP-128 引擎，完善原生 STA 关联与 DHCP 数据面，降低对宿主机 SLIRP 网关的依赖。
+2. **Wi-Fi STA 进阶体验（基础联网已打通）**：
+   - `firefly-wifi-sta` 已打通真实 5 GHz/2.4 GHz WPA2-PSK 关联、DHCPv4、ARP、`utun` 数据面与 `SCDynamicStore` 全局 DNS；后续可补充自动重连、TKIP 组播解密（兼容混合加密路由器）及 `FireflyWireless.app` 图形连接入口。
 3. **存储与构建收敛评估**：
    - 按 `.agent/consolidation-plan.md` 评估 `inputs/macos-15.8.3/` 中 `ota/` 与 `SharedSupport.dmg`（各 15 GiB）是否仅保留一份或冷备至外部存储。
 

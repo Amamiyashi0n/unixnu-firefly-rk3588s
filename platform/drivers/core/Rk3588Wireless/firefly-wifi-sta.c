@@ -1,0 +1,2501 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// firefly-wifi-sta.c: Native macOS Sequoia 15.8.3 (arm64e PAC) Real-World IEEE 802.11
+//   Infrastructure STA Daemon for Onboard Realtek RTL8821CU (0bda:c820) on RK3588S.
+//   Features: Dual-Band 2.4/5 GHz Radio Bring-Up, Directed Scan, Open Auth + Assoc,
+//   IEEE 802.11i WPA2-PSK 4-Way Handshake + GTK Group Rekey, Software AES-128-CCM,
+//   RFC 2131 DHCPv4 Client, ARP Responder/Resolver, Native XNU utun L3 Data Plane,
+//   and SCDynamicStore Global IPv4/DNS Integration.
+//   Credentials are supplied strictly at runtime via CLI/env (never hardcoded).
+
+#include <CommonCrypto/CommonCryptor.h>
+#include <CommonCrypto/CommonDigest.h>
+#include <CommonCrypto/CommonHMAC.h>
+#include <CommonCrypto/CommonKeyDerivation.h>
+#include <CoreFoundation/CoreFoundation.h>
+#include <arpa/inet.h>
+#include <dlfcn.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <mach/mach.h>
+#include <mach/task_special_ports.h>
+#include <net/if.h>
+#include <net/if_utun.h>
+#include <netinet/in.h>
+#include <poll.h>
+#include <pthread.h>
+#include <signal.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <sys/kern_control.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/sys_domain.h>
+#include <sys/sysctl.h>
+#include <sys/time.h>
+#include <time.h>
+#include <unistd.h>
+
+#include "Rk3588Wireless.h"
+#include "Rk3588WirelessFw.inc"
+#include "Rk3588WirelessPhy.inc"
+
+#define STA_STATUS_PATH "/private/var/run/firefly-wifi-sta.json"
+#define STA_MTU         1460
+#define TX_RING_SLOTS   64
+#define TX_MAX_FRAME    1600
+#define ARP_CACHE_SIZE  32
+
+static volatile sig_atomic_t g_stop = 0;
+static void on_signal(int sig) { (void)sig; g_stop = 1; }
+
+static uint64_t now_us(void) {
+  struct timeval tv;
+  gettimeofday(&tv, NULL);
+  return (uint64_t)tv.tv_sec * 1000000ULL + (uint64_t)tv.tv_usec;
+}
+
+static uint16_t rd_le16(const uint8_t *p) { return (uint16_t)p[0] | ((uint16_t)p[1] << 8); }
+static uint32_t rd_le32(const uint8_t *p) {
+  return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+static uint16_t rd_be16(const uint8_t *p) { return ((uint16_t)p[0] << 8) | (uint16_t)p[1]; }
+static uint32_t rd_be32(const uint8_t *p) {
+  return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | (uint32_t)p[3];
+}
+static void wr_le16(uint8_t *p, uint16_t v) { p[0] = (uint8_t)(v & 0xffu); p[1] = (uint8_t)(v >> 8); }
+static void wr_le32(uint8_t *p, uint32_t v) {
+  p[0] = (uint8_t)(v & 0xffu); p[1] = (uint8_t)((v >> 8) & 0xffu);
+  p[2] = (uint8_t)((v >> 16) & 0xffu); p[3] = (uint8_t)((v >> 24) & 0xffu);
+}
+static void wr_be16(uint8_t *p, uint16_t v) { p[0] = (uint8_t)(v >> 8); p[1] = (uint8_t)(v & 0xffu); }
+static void wr_be32(uint8_t *p, uint32_t v) {
+  p[0] = (uint8_t)((v >> 24) & 0xffu); p[1] = (uint8_t)((v >> 16) & 0xffu);
+  p[2] = (uint8_t)((v >> 8) & 0xffu); p[3] = (uint8_t)(v & 0xffu);
+}
+
+static void fmt_ip(uint32_t ip_be, char out[20]) {
+  uint8_t b[4];
+  wr_be32(b, ip_be);
+  snprintf(out, 20, "%u.%u.%u.%u", b[0], b[1], b[2], b[3]);
+}
+
+// ============================================================================
+// Part 1: /dev/rkwireless USB OHCI1 Control/Pipe & RTL8821CU Radio Bring-Up
+// ============================================================================
+static int wl_ctrl(int fd, uint8_t addr, const uint8_t setup[8], void *data,
+                   uint16_t len, uint32_t timeout_ms, uint16_t *actual_out) {
+  FireflyWlCtrlReq req;
+  for (int attempt = 0; attempt < 3; ++attempt) {
+    memset(&req, 0, sizeof(req) - sizeof(req.data));
+    req.addr = addr;
+    req.mps  = (addr == 2) ? 8 : 64;
+    memcpy(req.setup, setup, 8);
+    req.len = len;
+    req.timeout_ms = timeout_ms;
+    if (len > 0 && !(setup[0] & 0x80u) && data) memcpy(req.data, data, len);
+    int rc = ioctl(fd, FIREFLY_WL_IOC_CTRL, &req);
+    if (rc == 0) {
+      if (len > 0 && (setup[0] & 0x80u) && data && req.actual_len > 0)
+        memcpy(data, req.data, req.actual_len);
+      if (actual_out) *actual_out = req.actual_len;
+      return 0;
+    }
+    usleep(5000);
+  }
+  return -1;
+}
+
+static int wl_pipe(int fd, uint8_t ep, uint16_t mps, void *data, uint16_t len,
+                   uint32_t timeout_ms, uint16_t *actual_out, uint32_t *cc_out) {
+  FireflyWlPipeReq req;
+  memset(&req, 0, sizeof(req) - sizeof(req.data));
+  req.addr = 0;
+  req.ep = ep;
+  req.mps = mps;
+  req.len = len;
+  req.timeout_ms = timeout_ms;
+  if (len > 0 && !(ep & 0x80u) && data) memcpy(req.data, data, len);
+  int rc = ioctl(fd, FIREFLY_WL_IOC_PIPE, &req);
+  if (cc_out) *cc_out = req.ohci_cc;
+  if (actual_out) *actual_out = req.actual_len;
+  if (req.actual_len > 0 && (ep & 0x80u) && data) memcpy(data, req.data, req.actual_len);
+  return rc;
+}
+
+static int rtw_read(int fd, uint16_t reg, void *out, uint16_t len) {
+  const uint8_t setup[8] = {
+    0xc0u, 0x05u, (uint8_t)(reg & 0xffu), (uint8_t)(reg >> 8),
+    0x00u, 0x00u, (uint8_t)(len & 0xffu), (uint8_t)(len >> 8)
+  };
+  uint16_t act = 0;
+  return (wl_ctrl(fd, 0, setup, out, len, 500, &act) == 0 && act == len) ? 0 : -1;
+}
+static int rtw_write(int fd, uint16_t reg, const void *in, uint16_t len) {
+  const uint8_t setup[8] = {
+    0x40u, 0x05u, (uint8_t)(reg & 0xffu), (uint8_t)(reg >> 8),
+    0x00u, 0x00u, (uint8_t)(len & 0xffu), (uint8_t)(len >> 8)
+  };
+  return wl_ctrl(fd, 0, setup, (void *)in, len, 500, NULL);
+}
+static uint8_t rtw_read8(int fd, uint16_t reg) { uint8_t v = 0; rtw_read(fd, reg, &v, 1); return v; }
+static uint16_t rtw_read16(int fd, uint16_t reg) { uint8_t b[2] = {0, 0}; rtw_read(fd, reg, b, 2); return rd_le16(b); }
+static uint32_t rtw_read32(int fd, uint16_t reg) { uint8_t b[4] = {0, 0, 0, 0}; rtw_read(fd, reg, b, 4); return rd_le32(b); }
+static void rtw_write8(int fd, uint16_t reg, uint8_t v) { rtw_write(fd, reg, &v, 1); }
+static void rtw_write16(int fd, uint16_t reg, uint16_t v) { uint8_t b[2]; wr_le16(b, v); rtw_write(fd, reg, b, 2); }
+static void rtw_write32(int fd, uint16_t reg, uint32_t v) { uint8_t b[4]; wr_le32(b, v); rtw_write(fd, reg, b, 4); }
+static void rtw_mask8(int fd, uint16_t reg, uint8_t mask, uint8_t val) {
+  uint8_t cur = rtw_read8(fd, reg);
+  rtw_write8(fd, reg, (uint8_t)((cur & ~mask) | (val & mask)));
+}
+static int rtw_poll8(int fd, uint16_t reg, uint8_t mask, uint8_t target, int tries) {
+  target &= mask;
+  for (int i = 0; i < tries; ++i) {
+    if ((rtw_read8(fd, reg) & mask) == target) return 0;
+    usleep(200);
+  }
+  return -1;
+}
+
+static uint32_t rtw_read_rf(int fd, uint8_t addr, uint32_t mask) {
+  mask &= 0xfffffu;
+  if (mask == 0) return 0;
+  uint32_t v = rtw_read32(fd, (uint16_t)(0x2800u + ((uint16_t)addr << 2)));
+  return (v & mask) >> (uint32_t)__builtin_ctz(mask);
+}
+static void rtw_write_rf(int fd, uint8_t addr, uint32_t mask, uint32_t data) {
+  mask &= 0xfffffu;
+  if (mask == 0) return;
+  uint32_t val20 = data;
+  if (mask != 0xfffffu) {
+    uint32_t orig = rtw_read_rf(fd, addr, 0xfffffu);
+    uint32_t sh = (uint32_t)__builtin_ctz(mask);
+    val20 = (orig & ~mask) | ((data << sh) & mask);
+  }
+  rtw_write32(fd, 0x0c90u, ((uint32_t)addr << 20) | (val20 & 0xfffffu));
+  usleep(15);
+}
+
+static int rtw_ltecoex_read(int fd, uint16_t reg, uint32_t *out) {
+  for (int i = 0; i < 500; ++i) {
+    if (rtw_read32(fd, 0x1700) & 0x20000000u) {
+      rtw_write32(fd, 0x1700, 0x800f0000u | reg);
+      *out = rtw_read32(fd, 0x1708);
+      return 0;
+    }
+    usleep(100);
+  }
+  return -1;
+}
+static int rtw_ltecoex_write(int fd, uint16_t reg, uint32_t val) {
+  for (int i = 0; i < 500; ++i) {
+    if (rtw_read32(fd, 0x1700) & 0x20000000u) {
+      rtw_write32(fd, 0x1704, val);
+      rtw_write32(fd, 0x1700, 0xc00f0000u | reg);
+      return 0;
+    }
+    usleep(100);
+  }
+  return -1;
+}
+static int rtw_ltecoex_mask(int fd, uint16_t reg, uint32_t mask, uint32_t val) {
+  uint32_t cur = 0;
+  if (rtw_ltecoex_read(fd, reg, &cur) != 0) return -1;
+  uint32_t sh = mask ? (uint32_t)__builtin_ctz(mask) : 0u;
+  cur = (cur & ~mask) | ((val << sh) & mask);
+  return rtw_ltecoex_write(fd, reg, cur);
+}
+
+static void rtw8821cu_power_off(int fd) {
+  rtw_mask8(fd, 0x0093, 0x08, 0x00);
+  rtw_write8(fd, 0x001f, 0x00);
+  rtw_mask8(fd, 0x0049, 0x02, 0x00);
+  rtw_mask8(fd, 0x0006, 0x01, 0x01);
+  rtw_mask8(fd, 0x0002, 0x02, 0x00);
+  rtw_mask8(fd, 0x10c3, 0x01, 0x00);
+  rtw_mask8(fd, 0x0005, 0x02, 0x02);
+  rtw_poll8(fd, 0x0005, 0x02, 0x00, 500);
+  rtw_mask8(fd, 0x0020, 0x08, 0x00);
+  rtw_mask8(fd, 0x0000, 0x20, 0x20);
+  rtw_mask8(fd, 0x0007, 0xff, 0x20);
+  rtw_mask8(fd, 0x0067, 0x20, 0x00);
+  rtw_mask8(fd, 0x004a, 0x01, 0x00);
+  rtw_mask8(fd, 0x0081, 0xc0, 0x00);
+  rtw_mask8(fd, 0x0005, 0x18, 0x08);
+  rtw_mask8(fd, 0x0090, 0x02, 0x00);
+}
+
+static int rtw8821cu_mac_power_on(int fd) {
+  rtw_write8(fd, 0x001c, 0x00);
+  rtw_write32(fd, 0x0064, rtw_read32(fd, 0x0064) | 0x00000300u);
+  rtw_write32(fd, 0x004c, rtw_read32(fd, 0x004c) & ~0x06000000u);
+  rtw_write32(fd, 0x0040, rtw_read32(fd, 0x0040) | 0x00000004u);
+  rtw_write8(fd, 0x0002, (uint8_t)(rtw_read8(fd, 0x0002) & ~0x03u));
+  rtw_write8(fd, 0x001f, (uint8_t)(rtw_read8(fd, 0x001f) & ~0x07u));
+  rtw_write32(fd, 0x00ec, rtw_read32(fd, 0x00ec) & 0xf8ffffffu);
+
+  if ((rtw_read16(fd, 0x0080) & 0xc078u) == 0xc078u) {
+    uint8_t rpwm = rtw_read8(fd, 0xfe58);
+    rtw_write8(fd, 0xfe58, (uint8_t)((rpwm ^ 0x80u) & 0x80u));
+  }
+  bool cur_pwr = true;
+  if (rtw_read8(fd, 0x0100) == 0xeau || (rtw_read8(fd, 0x00f5) & 0x01u)) cur_pwr = false;
+  if (cur_pwr) { rtw8821cu_power_off(fd); usleep(5000); }
+
+  rtw_mask8(fd, 0x004a, 0x01, 0x00);
+  rtw_mask8(fd, 0x0005, 0x98, 0x00);
+  rtw_mask8(fd, 0x0020, 0x01, 0x01);
+  usleep(50);
+  rtw_mask8(fd, 0x0000, 0x20, 0x00);
+  rtw_mask8(fd, 0x0005, 0x1c, 0x00);
+  if (rtw_poll8(fd, 0x0006, 0x02, 0x02, 1000) != 0) return -1;
+  rtw_mask8(fd, 0x0006, 0x01, 0x01);
+  rtw_mask8(fd, 0x0005, 0x80, 0x00);
+  rtw_mask8(fd, 0x0005, 0x18, 0x00);
+  rtw_mask8(fd, 0x10c3, 0x01, 0x01);
+  rtw_mask8(fd, 0x0005, 0x01, 0x01);
+  if (rtw_poll8(fd, 0x0005, 0x01, 0x00, 1000) != 0) return -2;
+  rtw_mask8(fd, 0x0020, 0x08, 0x08);
+  rtw_mask8(fd, 0x007c, 0x02, 0x00);
+
+  rtw_write32(fd, 0x1080, rtw_read32(fd, 0x1080) | 0x00010100u);
+  rtw_write8(fd, 0x0003, (uint8_t)(rtw_read8(fd, 0x0003) | 0xd8u));
+  rtw_write8(fd, 0x1103, (uint8_t)((rtw_read8(fd, 0x1103) & 0xf0u) | 0x0cu));
+  uint32_t fw_ctrl = rtw_read32(fd, 0x0080);
+  if (fw_ctrl & (1u << 20)) {
+    rtw_write32(fd, 0x0080, fw_ctrl & ~(1u << 20));
+    rtw_write32(fd, 0x0040, rtw_read32(fd, 0x0040) & ~(1u << 19));
+  }
+  return 0;
+}
+
+static int rtw8821cu_read_efuse(int fd, uint8_t phys_map[512], uint8_t log_map[512]) {
+  rtw_write8(fd, 0x007c, 0xc3u);
+  rtw_write32(fd, 0x0034, rtw_read32(fd, 0x0034) & ~0x00000300u);
+  uint32_t ctl_base = rtw_read32(fd, 0x0030) & 0x7ffc0000u;
+  for (uint32_t addr = 0; addr < 512u; ++addr) {
+    rtw_write32(fd, 0x0030, ctl_base | ((addr & 0x3ffu) << 8));
+    uint32_t v = 0;
+    int ok = 0;
+    for (int t = 0; t < 500; ++t) {
+      v = rtw_read32(fd, 0x0030);
+      if (v & 0x80000000u) { ok = 1; break; }
+      usleep(20);
+    }
+    if (!ok) { rtw_write8(fd, 0x007c, 0x83u); return -1; }
+    phys_map[addr] = (uint8_t)(v & 0xffu);
+  }
+  rtw_write8(fd, 0x007c, 0x83u);
+
+  memset(log_map, 0xff, 512);
+  uint32_t i = 0;
+  const uint32_t avail = 512u - 0x60u;
+  while (i < avail && phys_map[i] != 0xffu) {
+    uint8_t hdr = phys_map[i++];
+    uint32_t offset = 0;
+    uint8_t wren = 0;
+    if ((hdr & 0x1fu) == 0x0fu) {
+      if (i >= avail) break;
+      uint8_t hdr2 = phys_map[i++];
+      if (hdr2 == 0xffu) continue;
+      offset = ((uint32_t)(hdr & 0xe0u) >> 5) | ((uint32_t)(hdr2 & 0xf0u) >> 1);
+      wren = (uint8_t)(hdr2 & 0x0fu);
+    } else {
+      offset = (uint32_t)(hdr >> 4) & 0x0fu;
+      wren = (uint8_t)(hdr & 0x0fu);
+    }
+    for (uint32_t w = 0; w < 4u; ++w) {
+      if ((wren & (1u << w)) == 0u) {
+        if (i + 1u >= avail) break;
+        uint32_t dst = offset * 8u + w * 2u;
+        if (dst + 1u < 512u) { log_map[dst] = phys_map[i]; log_map[dst + 1] = phys_map[i + 1]; }
+        i += 2u;
+      }
+    }
+  }
+  return 0;
+}
+
+static void rtw_fill_txdesc_csum(uint8_t desc[48]) {
+  desc[28] = 0; desc[29] = 0;
+  uint16_t csum = 0;
+  for (int i = 0; i < 16; ++i) csum ^= rd_le16(desc + 2 * i);
+  desc[28] = (uint8_t)(csum & 0xffu);
+  desc[29] = (uint8_t)(csum >> 8);
+}
+
+static int rtw_send_fw_pkt(int fd, uint8_t bulk_out_ep, const uint8_t *data, uint32_t size) {
+  uint32_t send_sz = size;
+  if (((send_sz + 48u) & 63u) == 0u) send_sz += 1u;
+  uint8_t pkt[48 + 4100];
+  memset(pkt, 0, 48 + send_sz);
+  wr_le32(pkt + 0, (uint32_t)send_sz | (48u << 16) | (1u << 26));
+  wr_le32(pkt + 4, (0x10u << 8));
+  rtw_fill_txdesc_csum(pkt);
+  memcpy(pkt + 48, data, size);
+
+  uint8_t bcn_ctrl_orig = rtw_read8(fd, 0x0550);
+  rtw_write16(fd, 0x0204, 0x8000u);
+  uint8_t cr1 = rtw_read8(fd, 0x0101);
+  rtw_write8(fd, 0x0101, (uint8_t)(cr1 | 0x01u));
+  rtw_write8(fd, 0x0550, (uint8_t)((bcn_ctrl_orig & 0xe7u) | 0x10u));
+
+  uint16_t act = 0; uint32_t cc = 0;
+  int rc = wl_pipe(fd, bulk_out_ep, 64, pkt, (uint16_t)(48u + send_sz), 1000, &act, &cc);
+
+  int bcn_ok = 0;
+  for (int i = 0; i < 200; ++i) {
+    if (rtw_read16(fd, 0x0204) & 0x8000u) { bcn_ok = 1; break; }
+    usleep(200);
+  }
+  rtw_write16(fd, 0x0204, 0x8000u);
+  rtw_write8(fd, 0x0550, bcn_ctrl_orig);
+  rtw_write8(fd, 0x0101, cr1);
+  return (rc == 0 && act == (uint16_t)(48u + send_sz) && bcn_ok) ? 0 : -1;
+}
+
+static int rtw_download_fw_section(int fd, uint8_t bulk_out_ep, const uint8_t *data,
+                                   uint32_t dst, uint32_t size) {
+  rtw_write32(fd, 0x1208, rtw_read32(fd, 0x1208) | (1u << 25));
+  uint32_t off = 0; uint8_t first = 1;
+  while (off < size) {
+    uint32_t chunk = (size - off >= 0x1000u) ? 0x1000u : (size - off);
+    if (rtw_send_fw_pkt(fd, bulk_out_ep, data + off, chunk) != 0) return -1;
+    for (int w = 0; w < 200; ++w) {
+      if ((rtw_read32(fd, 0x1208) & 0x80000000u) == 0u) break;
+      usleep(100);
+    }
+    uint32_t ctrl = 0xa0000000u | (chunk & 0x3ffffu) | (first ? 0u : 0x01000000u);
+    rtw_write32(fd, 0x1200, 0x18780030u);
+    rtw_write32(fd, 0x1204, dst + off);
+    rtw_write32(fd, 0x1208, ctrl);
+    int dma_ok = 0;
+    for (int w = 0; w < 500; ++w) {
+      if ((rtw_read32(fd, 0x1208) & 0x80000000u) == 0u) { dma_ok = 1; break; }
+      usleep(100);
+    }
+    if (!dma_ok) return -2;
+    first = 0;
+    off += chunk;
+  }
+  uint8_t fw_ctrl = rtw_read8(fd, 0x0080);
+  if (rtw_read32(fd, 0x1208) & (1u << 27)) return -3;
+  fw_ctrl |= (dst < 0x00200000u) ? 0x18u : 0x60u;
+  rtw_write8(fd, 0x0080, fw_ctrl);
+  return 0;
+}
+
+static int rtw8821cu_download_and_boot_fw(int fd, uint8_t bulk_out_ep,
+                                          uint16_t *out_ver, uint16_t *out_subver,
+                                          uint16_t *out_mcufw) {
+  const uint8_t *fw = kRtw8821cWifiFw;
+  const uint32_t fw_size = (uint32_t)sizeof(kRtw8821cWifiFw);
+  if (fw_size < 64 || rd_le16(fw) != 0x8821u) return -1;
+  *out_ver    = rd_le16(fw + 4);
+  *out_subver = fw[6];
+  uint32_t dmem_addr = rd_le32(fw + 0x20) & 0x7fffffffu;
+  uint32_t dmem_size = rd_le32(fw + 0x24) + 8u;
+  uint32_t imem_size = rd_le32(fw + 0x30) + 8u;
+  uint32_t raw_emem  = (fw[0x18] & 0x10u) ? rd_le32(fw + 0x34) : 0u;
+  uint32_t emem_size = (raw_emem != 0u) ? (raw_emem + 8u) : 0u;
+  uint32_t emem_addr = rd_le32(fw + 0x38) & 0x7fffffffu;
+  uint32_t imem_addr = rd_le32(fw + 0x3c) & 0x7fffffffu;
+  if (64u + dmem_size + imem_size + emem_size != fw_size) return -2;
+
+  uint32_t lte_bckp = 0;
+  if (rtw_ltecoex_read(fd, 0x38, &lte_bckp) != 0) return -3;
+
+  rtw_write8(fd, 0x0003, (uint8_t)(rtw_read8(fd, 0x0003) & ~0x04u));
+  rtw_write8(fd, 0x001d, (uint8_t)(rtw_read8(fd, 0x001d) & ~0x01u));
+
+  uint8_t  bk_010d = rtw_read8(fd, 0x010d);
+  uint8_t  bk_0100 = rtw_read8(fd, 0x0100);
+  uint16_t bk_0230 = rtw_read16(fd, 0x0230);
+  uint32_t bk_022c = rtw_read32(fd, 0x022c) | 0x80000000u;
+  uint8_t  bk_0550 = rtw_read8(fd, 0x0550);
+
+  rtw_write8(fd, 0x010d, 0xc0u);
+  rtw_write8(fd, 0x0100, 0x05u);
+  rtw_write32(fd, 0x1330, 0x80000000u);
+  rtw_write16(fd, 0x0230, 0x0200u);
+  rtw_write32(fd, 0x022c, bk_022c);
+  rtw_write8(fd, 0x0550, (uint8_t)((bk_0550 & 0xe7u) | 0x10u));
+
+  rtw_write8(fd, 0x1082, (uint8_t)(rtw_read8(fd, 0x1082) & ~0x01u));
+  rtw_write8(fd, 0x0009, (uint8_t)(rtw_read8(fd, 0x0009) & ~0x40u));
+  rtw_write8(fd, 0x1082, (uint8_t)(rtw_read8(fd, 0x1082) | 0x01u));
+  rtw_write8(fd, 0x0009, (uint8_t)(rtw_read8(fd, 0x0009) | 0x40u));
+
+  uint16_t mcu = (uint16_t)((rtw_read16(fd, 0x0080) & 0x3800u) | 0x0001u);
+  rtw_write16(fd, 0x0080, mcu);
+
+  int rc = rtw_download_fw_section(fd, bulk_out_ep, fw + 64u, dmem_addr, dmem_size);
+  if (rc == 0) rc = rtw_download_fw_section(fd, bulk_out_ep, fw + 64u + dmem_size, imem_addr, imem_size);
+  if (rc == 0 && emem_size > 0) rc = rtw_download_fw_section(fd, bulk_out_ep, fw + 64u + dmem_size + imem_size, emem_addr, emem_size);
+
+  rtw_write8(fd, 0x010d, bk_010d);
+  rtw_write8(fd, 0x0100, bk_0100);
+  rtw_write32(fd, 0x1330, 0x80000000u);
+  rtw_write16(fd, 0x0230, bk_0230);
+  rtw_write32(fd, 0x022c, bk_022c);
+  rtw_write8(fd, 0x0550, bk_0550);
+
+  if (rc != 0) {
+    rtw_write8(fd, 0x0080, (uint8_t)(rtw_read8(fd, 0x0080) & ~0x01u));
+    return rc - 10;
+  }
+
+  rtw_write32(fd, 0x0210, 0x00000004u);
+  uint16_t fw_ctrl = rtw_read16(fd, 0x0080);
+  if ((fw_ctrl & 0x0050u) != 0x0050u) return -20;
+  fw_ctrl = (uint16_t)((fw_ctrl | 0x4000u) & ~0x0001u);
+  rtw_write16(fd, 0x0080, fw_ctrl);
+
+  rtw_write8(fd, 0x001d, (uint8_t)(rtw_read8(fd, 0x001d) | 0x01u));
+  rtw_write8(fd, 0x0003, (uint8_t)(rtw_read8(fd, 0x0003) | 0x04u));
+  (void)rtw_ltecoex_write(fd, 0x38, lte_bckp);
+
+  for (int i = 0; i < 1000; ++i) {
+    uint16_t st = rtw_read16(fd, 0x0080);
+    *out_mcufw = st;
+    if ((st & 0xcfffu) == 0xc078u) return 0;
+    usleep(2000);
+  }
+  return -21;
+}
+
+static int rtw8821cu_mac_init_full(int fd, uint8_t out_pipes, const uint8_t mac[6]) {
+  uint16_t rqpn = (out_pipes >= 3) ? 0xf5a0u : 0xf550u;
+  rtw_write16(fd, 0x010c, rqpn);
+  rtw_write8(fd, 0x0100, 0x00u);
+  rtw_write8(fd, 0x0100, 0xffu);
+  rtw_write8(fd, 0x0101, 0x00u); // SW encryption/decryption (ENSEC=0)
+  rtw_write8(fd, 0x0102, (uint8_t)((rtw_read8(fd, 0x0102) & 0xfcu) | 0x02u)); // INFRA
+  rtw_write32(fd, 0x1330, 0x80000000u);
+  rtw_write8(fd, 0x010c, (uint8_t)(rtw_read8(fd, 0x010c) | 0x01u));
+
+  uint16_t lpq  = (out_pipes >= 3) ? 0x0010u : 0x0000u;
+  uint16_t npq  = 0x0010u;
+  uint16_t hpq  = 0x0010u;
+  uint16_t pubq = (uint16_t)(0x01ccu - (hpq + npq + lpq + 1u));
+  rtw_write16(fd, 0x0230, 0x0000u);
+  rtw_write16(fd, 0x0234, lpq);
+  rtw_write16(fd, 0x0238, npq);
+  rtw_write16(fd, 0x023c, hpq);
+  rtw_write16(fd, 0x0240, pubq);
+  rtw_write32(fd, 0x022c, rtw_read32(fd, 0x022c) | 0x80000000u);
+
+  rtw_write16(fd, 0x0204, 0x01ccu);
+  rtw_write8(fd, 0x0422, (uint8_t)(rtw_read8(fd, 0x0422) | 0x10u));
+  rtw_write16(fd, 0x0424, 0x01ccu);
+  rtw_write16(fd, 0x0206, 0x01ccu);
+  rtw_write16(fd, 0x0456, 0x01ccu);
+  rtw_write32(fd, 0x011c, 0x00003effu);
+
+  rtw_write8(fd, 0x0208, (uint8_t)(rtw_read8(fd, 0x0208) | 0x01u));
+  if (rtw_poll8(fd, 0x0208, 0x01u, 0x00u, 1500) != 0) return -1;
+  rtw_write8(fd, 0x0103, 0x00u);
+
+  rtw_write32(fd, 0x0244, (rtw_read32(fd, 0x0244) & 0xfffc0000u) | 0x0000fa00u);
+  rtw_write32(fd, 0x024c, (rtw_read32(fd, 0x024c) & 0xfffc0000u) | 0x0000fa00u);
+  rtw_write32(fd, 0x0248, (rtw_read32(fd, 0x0248) & 0xfffc0000u) | 0x0000fe00u);
+  uint8_t h2c = (uint8_t)(((rtw_read8(fd, 0x0254) & 0xfcu) + 1u) | 0x04u);
+  rtw_write8(fd, 0x0254, h2c);
+  rtw_write8(fd, 0x020d, (uint8_t)(rtw_read8(fd, 0x020d) | 0x80u));
+
+  rtw_write8(fd, 0x0455, 0x70u);
+  rtw_write8(fd, 0x045e, (uint8_t)(rtw_read8(fd, 0x045e) | 0x04u));
+  rtw_write8(fd, 0x04e5, 0xe4u);
+  rtw_write8(fd, 0x04e6, 0x09u);
+  rtw_write32(fd, 0x04c8, 0x202008ffu);
+  rtw_write16(fd, 0x04ce, 0x0801u);
+  rtw_write8(fd, 0x1448, 0x06u);
+  rtw_write8(fd, 0x144a, 0x06u);
+  rtw_write8(fd, 0x144c, 0x06u);
+  rtw_write8(fd, 0x144e, 0x06u);
+  rtw_write8(fd, 0x0480, (uint8_t)(rtw_read8(fd, 0x0480) | 0x20u));
+  rtw_write8(fd, 0x05b4, (uint8_t)(rtw_read8(fd, 0x05b4) & 0x8fu));
+  rtw_write16(fd, 0x0522, 0x0000u);
+  rtw_write16(fd, 0x0506, 0x03bcu);
+  rtw_write32(fd, 0x0544, 0x001b0005u);
+  rtw_write16(fd, 0x055e, 0x3030u);
+  rtw_write8(fd, 0x0550, (uint8_t)(rtw_read8(fd, 0x0550) | 0x08u));
+  rtw_write32(fd, 0x0540, 0x00006404u);
+  rtw_write8(fd, 0x0558, 0x04u);
+  rtw_write8(fd, 0x0559, 0x02u);
+  rtw_write8(fd, 0x0521, (uint8_t)(rtw_read8(fd, 0x0521) & 0xefu));
+  rtw_write16(fd, 0x06a0, 0xffffu);
+  rtw_write16(fd, 0x06a2, 0x0fffu);
+  rtw_write16(fd, 0x06a4, 0xffffu);
+  rtw_write8(fd, 0x060f, 0x04u);
+  rtw_write32(fd, 0x07d8, 0xb0810041u);
+  rtw_write32(fd, 0x07d4, (rtw_read32(fd, 0x07d4) & 0xfffffc00u) | 0x98u);
+  rtw_write32(fd, 0x0608, 0xf400620fu);
+  rtw_write8(fd, 0x060c, 0x18u);
+  rtw_write8(fd, 0x0606, 0x30u);
+  rtw_write8(fd, 0x0605, 0x30u);
+  rtw_write8(fd, 0x0639, 0x40u);
+  rtw_write8(fd, 0x066c, (uint8_t)(rtw_read8(fd, 0x066c) | 0x02u));
+  rtw_write8(fd, 0x0718, (uint8_t)(rtw_read8(fd, 0x0718) | 0x40u));
+  rtw_write32(fd, 0x07d8, 0xb0810041u);
+  rtw_write8(fd, 0x07d4, 0x98u);
+
+  rtw_write8(fd, 0x060f, 0x04u);
+  rtw_write8(fd, 0x0115, (uint8_t)(rtw_read8(fd, 0x0115) | 0x0fu));
+  rtw_write32(fd, 0x07d4, rtw_read32(fd, 0x07d4) & 0xfffffcffu);
+  rtw_write8(fd, 0x0290, 0x2eu);
+  rtw_write16(fd, 0x020c, (uint16_t)(rtw_read16(fd, 0x020c) | 0x0200u));
+  rtw_write8(fd, 0x010c, (uint8_t)(rtw_read8(fd, 0x010c) | 0x04u));
+  rtw_write8(fd, 0x0283, (uint8_t)(rtw_read8(fd, 0x0283) & 0x7fu));
+  rtw_write16(fd, 0x0280, 0x0100u);
+
+  for (int i = 0; i < 6; ++i) {
+    rtw_write8(fd, (uint16_t)(0x0610u + i), mac[i]);
+    rtw_write8(fd, (uint16_t)(0x0618u + i), 0xffu);
+  }
+  return 0;
+}
+
+typedef enum { PHY_TBL_MAC = 0, PHY_TBL_AGC = 1, PHY_TBL_BB = 2, PHY_TBL_RF = 3 } PhyTblKind;
+
+static bool eval_phy_cond(uint32_t saved_cond, uint32_t drv_cond) {
+  uint32_t c_cut = (saved_cond >> 24) & 0x0fu;
+  if (c_cut != 0 && c_cut != ((drv_cond >> 24) & 0x0fu)) return false;
+  uint32_t c_pkg = (saved_cond >> 12) & 0x0fu;
+  if (c_pkg != 0 && c_pkg != ((drv_cond >> 12) & 0x0fu)) return false;
+  uint32_t c_intf = (saved_cond >> 8) & 0x0fu;
+  if (c_intf != 0 && c_intf != ((drv_cond >> 8) & 0x0fu)) return false;
+  if ((saved_cond & 0x0fu) != 0 && (saved_cond & 0xffu) != (drv_cond & 0xffu)) return false;
+  return true;
+}
+
+static uint32_t rtw_load_phy_table(int fd, const uint32_t *tbl, uint32_t nwords,
+                                   uint32_t drv_cond, PhyTblKind kind) {
+  uint32_t written = 0;
+  bool exec = true, matched = false;
+  uint32_t saved_cond = 0;
+  for (uint32_t i = 0; i + 1u < nwords; i += 2u) {
+    uint32_t w0 = tbl[i], w1 = tbl[i + 1u];
+    if (w0 & 0x80000000u) {
+      uint32_t op = (w0 >> 28) & 0x03u;
+      if (op < 2u) saved_cond = w0;
+      else if (op == 3u) { exec = true; matched = false; }
+      else exec = !matched;
+      continue;
+    }
+    if (w0 >= 0x40000000u) {
+      if (matched) exec = false;
+      else if (eval_phy_cond(saved_cond, drv_cond)) { exec = true; matched = true; }
+      else { exec = false; matched = false; }
+      continue;
+    }
+    if (!exec) continue;
+    if (kind == PHY_TBL_MAC) rtw_write8(fd, (uint16_t)w0, (uint8_t)w1);
+    else if (kind == PHY_TBL_AGC) rtw_write32(fd, (uint16_t)w0, w1);
+    else if (kind == PHY_TBL_BB) {
+      if      (w0 == 0xfeu) usleep(50000);
+      else if (w0 == 0xfdu) usleep(5000);
+      else if (w0 == 0xfcu) usleep(1000);
+      else if (w0 == 0xfbu) usleep(50);
+      else if (w0 == 0xfau) usleep(5);
+      else if (w0 == 0xf9u) usleep(1);
+      else rtw_write32(fd, (uint16_t)w0, w1);
+    } else if (kind == PHY_TBL_RF) {
+      if (w0 == 0xfeu || w0 == 0xffeu) usleep(50000);
+      else { rtw_write_rf(fd, (uint8_t)w0, 0xfffffu, w1); usleep(1); }
+    }
+    ++written;
+  }
+  return written;
+}
+
+typedef struct {
+  uint8_t  rfe_option;
+  uint8_t  xtal_cap;
+  uint8_t  cut_ver;
+  bool     wlg_at_btg;
+  uint32_t def_a24, def_a28, def_aac;
+  uint32_t lte38_orig;
+  uint32_t phy_writes;
+  uint32_t rf00, rf18;
+} Rtw8821cRadioCtx;
+
+static void rtw8821cu_phy_set_param(int fd, Rtw8821cRadioCtx *ctx) {
+  uint8_t f2 = rtw_read8(fd, 0x0002);
+  rtw_write8(fd, 0x0002, (uint8_t)(f2 | 0x40u));
+  rtw_write8(fd, 0x0002, (uint8_t)(f2 | 0x43u));
+  rtw_write8(fd, 0x0002, (uint8_t)((f2 | 0x43u) & 0xfcu));
+  rtw_write8(fd, 0x0002, (uint8_t)(f2 | 0x43u));
+  rtw_write8(fd, 0x001f, 0x07u); usleep(15);
+  rtw_write8(fd, 0x00ef, 0x07u); usleep(15);
+  rtw_write32(fd, 0x0808, rtw_read32(fd, 0x0808) & 0xcfffffffu);
+
+  uint32_t drv_cond = ((uint32_t)(1u << ctx->cut_ver) << 24) | 0x00001200u | (ctx->rfe_option & 0x0fu);
+  uint32_t cnt = 0;
+  cnt += rtw_load_phy_table(fd, kRtw8821cMacTblData, 276u, drv_cond, PHY_TBL_MAC);
+  cnt += rtw_load_phy_table(fd, kRtw8821cAgcTblData, 2400u, drv_cond, PHY_TBL_AGC);
+  rtw_write32(fd, 0x1e24, rtw_read32(fd, 0x1e24) | 0x00020000u);
+  rtw_write32(fd, 0x1cd0, rtw_read32(fd, 0x1cd0) | 0x10000000u);
+  rtw_write32(fd, 0x1cd0, rtw_read32(fd, 0x1cd0) | 0x20000000u);
+  rtw_write32(fd, 0x1cd0, rtw_read32(fd, 0x1cd0) | 0x40000000u);
+  rtw_write32(fd, 0x1cd0, rtw_read32(fd, 0x1cd0) & 0x7fffffffu);
+  cnt += rtw_load_phy_table(fd, kRtw8821cAgcBtgType2TblData, 780u, drv_cond, PHY_TBL_AGC);
+  cnt += rtw_load_phy_table(fd, kRtw8821cBbTblData, 3360u, drv_cond, PHY_TBL_BB);
+  cnt += rtw_load_phy_table(fd, kRtw8821cRfATblData, 5424u, drv_cond, PHY_TBL_RF);
+
+  uint32_t xc = (uint32_t)(ctx->xtal_cap & 0x3fu);
+  rtw_write32(fd, 0x0024, (rtw_read32(fd, 0x0024) & 0x81ffffffu) | (xc << 25));
+  rtw_write32(fd, 0x0028, (rtw_read32(fd, 0x0028) & 0xffffff81u) | (xc << 1));
+  rtw_write32(fd, 0x0a2c, rtw_read32(fd, 0x0a2c) & 0xffbbffffu);
+  rtw_write32(fd, 0x0808, rtw_read32(fd, 0x0808) | 0x30000000u);
+
+  ctx->def_a24 = rtw_read32(fd, 0x0a24);
+  ctx->def_a28 = rtw_read32(fd, 0x0a28) & 0x0000ffffu;
+  ctx->def_aac = rtw_read32(fd, 0x0aac);
+  rtw_write32(fd, 0x1c94, 0xafffafffu);
+
+  // Pure SW crypto pass-through (REG_SECCFG=0, ENSEC=0), generous retry limits, full RX filters
+  rtw_write8(fd, 0x0101, 0x00u);
+  rtw_write16(fd, 0x0680, 0x0000u);
+  rtw_write16(fd, 0x042a, 0x3030u);
+  rtw_write16(fd, 0x0522, 0x0000u);
+  rtw_write16(fd, 0x06a0, 0xffffu);
+  rtw_write16(fd, 0x06a2, 0x0fffu);
+  rtw_write16(fd, 0x06a4, 0xffffu);
+  rtw_write32(fd, 0x0608, 0xf400620fu);
+
+  ctx->phy_writes = cnt;
+  ctx->rf00 = rtw_read_rf(fd, 0x00, 0xfffffu);
+  ctx->rf18 = rtw_read_rf(fd, 0x18, 0xfffffu);
+}
+
+static void rtw8821cu_coex_grant_wifi(int fd, Rtw8821cRadioCtx *ctx, bool is_5g) {
+  rtw_write8(fd, 0x0550, (uint8_t)(rtw_read8(fd, 0x0550) | 0x08u));
+  rtw_write8(fd, 0x0790, (uint8_t)((rtw_read8(fd, 0x0790) & 0xc0u) | 0x05u));
+  rtw_write8(fd, 0x0778, 0x01u);
+  rtw_write32(fd, 0x0040, rtw_read32(fd, 0x0040) | 0x00000220u);
+  rtw_write8(fd, 0x04c6, (uint8_t)((rtw_read8(fd, 0x04c6) | 0x10u) & 0xdfu));
+  rtw_write16(fd, 0x0762, (uint16_t)(rtw_read16(fd, 0x0762) | 0x1000u));
+  rtw_write8(fd, 0x06cf, (uint8_t)(rtw_read8(fd, 0x06cf) | 0x08u));
+
+  uint32_t v38 = 0;
+  if (rtw_ltecoex_read(fd, 0x38, &v38) == 0) {
+    if (ctx->lte38_orig == 0) ctx->lte38_orig = v38;
+    v38 = (v38 & 0xffff00ffu) | 0x00003000u;
+    (void)rtw_ltecoex_write(fd, 0x38, v38);
+  }
+  (void)rtw_ltecoex_mask(fd, 0x54, 0x0000ffffu, 0x0000u);
+
+  if (is_5g) rtw_write8(fd, 0x0073, (uint8_t)(rtw_read8(fd, 0x0073) | 0x04u));
+  else       rtw_write8(fd, 0x0073, (uint8_t)(rtw_read8(fd, 0x0073) & ~0x04u));
+  rtw_write32(fd, 0x004c, (rtw_read32(fd, 0x004c) & ~0x00800000u) | 0x01000000u);
+  rtw_write8(fd, 0x0067, (uint8_t)(rtw_read8(fd, 0x0067) | 0x30u));
+  rtw_write8(fd, 0x0cb4, 0x77u);
+  rtw_write32(fd, 0x0cb4, (rtw_read32(fd, 0x0cb4) & 0x0fffffffu) | (is_5g ? 0x20000000u : 0x10000000u));
+}
+
+static void rtw8821cu_coex_restore_bt_shared(int fd, const Rtw8821cRadioCtx *ctx) {
+  uint32_t v38 = ctx->lte38_orig ? ctx->lte38_orig : 0x00004700u;
+  v38 = (v38 & 0xffff00ffu) | 0x00004700u;
+  (void)rtw_ltecoex_write(fd, 0x38, v38);
+  rtw_write8(fd, 0x0073, (uint8_t)(rtw_read8(fd, 0x0073) & ~0x04u));
+  rtw_write8(fd, 0x0cb4, 0x77u);
+  rtw_write32(fd, 0x0cb4, (rtw_read32(fd, 0x0cb4) & 0x0fffffffu) | 0x10000000u);
+}
+
+static void rtw8821cu_set_channel(int fd, Rtw8821cRadioCtx *ctx, uint8_t ch) {
+  const bool is_5g = (ch > 14u);
+  rtw8821cu_coex_grant_wifi(fd, ctx, is_5g);
+
+  rtw_write8(fd, 0x0483, (uint8_t)(rtw_read8(fd, 0x0483) & 0xf0u));
+  rtw_write32(fd, 0x0668, rtw_read32(fd, 0x0668) & 0xfffffe7fu);
+  rtw_write32(fd, 0x0024, rtw_read32(fd, 0x0024) & 0xffcfffffu);
+  rtw_write8(fd, 0x055c, 0x50u);
+  rtw_write8(fd, 0x0638, 0x50u);
+
+  if (!is_5g) {
+    rtw_write8(fd, 0x0454, (uint8_t)(rtw_read8(fd, 0x0454) & 0x7fu));
+    rtw_write32(fd, 0x0808, rtw_read32(fd, 0x0808) | 0x10000000u);
+    rtw_write32(fd, 0x0a80, rtw_read32(fd, 0x0a80) & ~0x00040000u);
+    rtw_write32(fd, 0x0814, (rtw_read32(fd, 0x0814) & 0xffff03ffu) | 0x00003c00u);
+    rtw_write32(fd, 0x0c1c, rtw_read32(fd, 0x0c1c) & 0xfffff0ffu);
+    rtw_write32(fd, 0x0860, (rtw_read32(fd, 0x0860) & 0xe001ffffu) | 0x12d40000u);
+    if (ch == 13u) {
+      rtw_write32(fd, 0x0a20, (rtw_read32(fd, 0x0a20) & 0x0000ffffu) | 0xf8fe0000u);
+      rtw_write32(fd, 0x0a24, 0x64b80c1cu);
+      rtw_write32(fd, 0x0a28, (rtw_read32(fd, 0x0a28) & 0xffff0000u) | 0x00008810u);
+      rtw_write32(fd, 0x0aac, 0x01235667u);
+    } else {
+      rtw_write32(fd, 0x0a20, (rtw_read32(fd, 0x0a20) & 0x0000ffffu) | 0xe82c0000u);
+      rtw_write32(fd, 0x0a24, ctx->def_a24);
+      rtw_write32(fd, 0x0a28, (rtw_read32(fd, 0x0a28) & 0xffff0000u) | ctx->def_a28);
+      rtw_write32(fd, 0x0aac, ctx->def_aac);
+    }
+  } else {
+    rtw_write32(fd, 0x0a80, rtw_read32(fd, 0x0a80) | 0x00040000u);
+    rtw_write8(fd, 0x0454, (uint8_t)(rtw_read8(fd, 0x0454) | 0x80u));
+    rtw_write32(fd, 0x0808, rtw_read32(fd, 0x0808) & ~0x10000000u);
+    rtw_write32(fd, 0x0814, (rtw_read32(fd, 0x0814) & 0xffff03ffu) | 0x00003c00u);
+    uint32_t c1c_band = (ch < 65u) ? 0x00000100u : ((ch >= 149u) ? 0x00000300u : 0x00000200u);
+    rtw_write32(fd, 0x0c1c, (rtw_read32(fd, 0x0c1c) & 0xfffff0ffu) | c1c_band);
+    uint32_t v860 = (ch <= 48u) ? 0x09280000u : (ch <= 64u) ? 0x08a60000u :
+                    (ch <= 116u) ? 0x08a40000u : 0x08240000u;
+    rtw_write32(fd, 0x0860, (rtw_read32(fd, 0x0860) & 0xe001ffffu) | v860);
+  }
+
+  rtw_write32(fd, 0x08ac, (rtw_read32(fd, 0x08ac) & 0xefcefc00u) | 0x10010000u);
+  rtw_write32(fd, 0x08c4, rtw_read32(fd, 0x08c4) | 0x40000000u);
+
+  uint32_t rf18 = rtw_read_rf(fd, 0x18, 0xfffffu);
+  uint32_t rf18_band = 0;
+  rtw_write32(fd, 0x1080, rtw_read32(fd, 0x1080) | 0x00010000u);
+  rtw_write32(fd, 0x0000, rtw_read32(fd, 0x0000) | 0x04000000u);
+
+  if (!is_5g) {
+    if (ctx->wlg_at_btg) {
+      rtw_write32(fd, 0x0a84, (rtw_read32(fd, 0x0a84) & 0xff00ffffu) | 0x000e0000u);
+      rtw_write32(fd, 0x0a80, (rtw_read32(fd, 0x0a80) & 0xffff0000u) | 0x0000fc84u);
+      rtw_write32(fd, 0x0cb8, (rtw_read32(fd, 0x0cb8) & 0xff0affffu) | 0x00010000u);
+      rtw_write_rf(fd, 0xdf, 0x00040u, 1u);
+    } else {
+      rtw_write32(fd, 0x0a84, (rtw_read32(fd, 0x0a84) & 0xff00ffffu) | 0x00120000u);
+      rtw_write32(fd, 0x0a80, (rtw_read32(fd, 0x0a80) & 0xffff0000u) | 0x00007532u);
+      rtw_write32(fd, 0x0cb8, (rtw_read32(fd, 0x0cb8) & 0xff0affffu) | 0x00700000u);
+      rtw_write_rf(fd, 0xdf, 0x00040u, 0u);
+    }
+    rtw_write_rf(fd, 0x64, 0x0000fu, 0x0fu);
+    rf18_band = 0u;
+  } else {
+    rtw_write32(fd, 0x0cb8, (rtw_read32(fd, 0x0cb8) & 0xff0affffu) | 0x00d00000u);
+    rtw_write_rf(fd, 0xdf, 0x00040u, 0u);
+    rf18_band = 0x10100u;
+    if (ch >= 141u) rf18_band += 0x40000u;
+    else if (ch >= 100u) rf18_band += 0x20000u;
+  }
+
+  uint32_t new_rf18 = (rf18 & 0xfff8f000u) | (uint32_t)ch | rf18_band | 0x00c00u;
+  rtw_write_rf(fd, 0x18, 0xfffffu, new_rf18);
+  rtw_write_rf(fd, 0xb8, 0x80000u, 0u);
+  rtw_write_rf(fd, 0xb8, 0x80000u, 1u);
+
+  rtw_write32(fd, 0x0948, (rtw_read32(fd, 0x0948) & 0xcfffffffu) | 0x20000000u);
+  rtw_write32(fd, 0x094c, (rtw_read32(fd, 0x094c) & 0xcfffffffu) | 0x20000000u);
+  rtw_write32(fd, 0x0c20, rtw_read32(fd, 0x0c20) | 0x80000000u);
+  rtw_write32(fd, 0x08f0, rtw_read32(fd, 0x08f0) & 0x7fffffffu);
+  usleep(2000);
+  ctx->rf18 = rtw_read_rf(fd, 0x18, 0xfffffu);
+}
+
+static int8_t rtw8821c_query_rssi(const uint8_t *phy, bool wlg_at_btg) {
+  static const int8_t lna_btg[16] = { 10,6,2,-2,-6,-10,-14,-17,-20,-24,-28,-31,-34,-37,-40,-44 };
+  static const int8_t lna_wlg[8]  = { 22,8,-6,-22,-31,-40,-46,-52 };
+  uint8_t page = phy[0] & 0x0fu;
+  int pwr = -95;
+  if (page == 1u) {
+    pwr = (int)(int8_t)(phy[1] + 0x92u);
+  } else if (page == 0u) {
+    uint32_t v = rd_le32(phy + 12);
+    uint8_t lna = (uint8_t)(((v >> 20) & 0x08u) | ((v >> 13) & 0x07u));
+    int vga2 = (int)((v >> 7) & 0x3eu);
+    pwr = (wlg_at_btg ? (int)lna_btg[lna & 0x0fu] : (int)lna_wlg[lna & 0x07u]) - vga2;
+  }
+  if (pwr < -115) pwr = -115;
+  if (pwr > -5)   pwr = -5;
+  return (int8_t)pwr;
+}
+
+static void bt_pre_reset_for_coex(int fd, const FireflyWlInfo *info) {
+  for (int i = 0; i < 6; ++i) {
+    uint8_t tmp[64]; uint16_t act = 0; uint32_t cc = 0;
+    wl_pipe(fd, info->bt_evt_ep, info->bt_evt_mps ? info->bt_evt_mps : 16u, tmp, 16, 8, &act, &cc);
+    if (act == 0u) break;
+  }
+  uint8_t cmd[3] = { 0x03u, 0x0cu, 0x00u };
+  const uint8_t setup[8] = { 0x20u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x03u, 0x00u };
+  (void)wl_ctrl(fd, 0, setup, cmd, 3, 400, NULL);
+  usleep(20000);
+  for (int i = 0; i < 4; ++i) {
+    uint8_t tmp[64]; uint16_t act = 0; uint32_t cc = 0;
+    wl_pipe(fd, info->bt_evt_ep, info->bt_evt_mps ? info->bt_evt_mps : 16u, tmp, 16, 10, &act, &cc);
+    if (act == 0u) break;
+  }
+}
+
+// ============================================================================
+// Part 2: IEEE 802.11i WPA2-PSK Crypto (PBKDF2, PRF-384, RFC 3394, AES-128-CCM)
+// ============================================================================
+static bool wpa2_derive_pmk(const char *psk, const char *ssid, uint8_t out_pmk[32]) {
+  return CCKeyDerivationPBKDF(kCCPBKDF2, psk, strlen(psk),
+                              (const uint8_t *)ssid, strlen(ssid),
+                              kCCPRFHmacAlgSHA1, 4096u, out_pmk, 32u) == kCCSuccess;
+}
+
+static void wpa2_prf384(const uint8_t pmk[32], const uint8_t aa[6], const uint8_t spa[6],
+                        const uint8_t anonce[32], const uint8_t snonce[32], uint8_t out_ptk[48]) {
+  const char *label = "Pairwise key expansion";
+  uint8_t data[76];
+  if (memcmp(aa, spa, 6) < 0) { memcpy(data, aa, 6); memcpy(data + 6, spa, 6); }
+  else                         { memcpy(data, spa, 6); memcpy(data + 6, aa, 6); }
+  if (memcmp(anonce, snonce, 32) < 0) { memcpy(data + 12, anonce, 32); memcpy(data + 44, snonce, 32); }
+  else                                { memcpy(data + 12, snonce, 32); memcpy(data + 44, anonce, 32); }
+
+  uint8_t msg[128];
+  size_t l_len = strlen(label);
+  memcpy(msg, label, l_len);
+  msg[l_len] = 0x00u;
+  memcpy(msg + l_len + 1u, data, 76u);
+
+  uint8_t full[60];
+  for (uint8_t i = 0; i < 3u; ++i) {
+    msg[l_len + 1u + 76u] = i;
+    CCHmac(kCCHmacAlgSHA1, pmk, 32u, msg, l_len + 78u, full + i * 20u);
+  }
+  memcpy(out_ptk, full, 48u);
+}
+
+// General-length RFC 3394 AES-128 Key Unwrap (supports any n >= 2 64-bit blocks, up to 512 B)
+static bool rfc3394_aes_unwrap(const uint8_t kek[16], const uint8_t *wrapped, size_t wrapped_len,
+                               uint8_t *out_plain, size_t *out_plain_len) {
+  if (wrapped_len < 24u || (wrapped_len & 7u) != 0u || wrapped_len > 520u) return false;
+  size_t n = (wrapped_len - 8u) / 8u;
+  uint8_t a[8];
+  uint8_t r[64][8];
+  memcpy(a, wrapped, 8);
+  for (size_t i = 0; i < n; ++i) memcpy(r[i], wrapped + 8u + i * 8u, 8);
+
+  CCCryptorRef dec = NULL;
+  if (CCCryptorCreate(kCCDecrypt, kCCAlgorithmAES, kCCOptionECBMode, kek, 16u, NULL, &dec) != kCCSuccess)
+    return false;
+
+  for (int j = 5; j >= 0; --j) {
+    for (int i = (int)n - 1; i >= 0; --i) {
+      uint64_t t = (uint64_t)n * (uint64_t)j + (uint64_t)(i + 1);
+      uint8_t b_in[16], b_out[16];
+      memcpy(b_in, a, 8);
+      for (int k = 0; k < 8; ++k) b_in[7 - k] ^= (uint8_t)((t >> (8 * k)) & 0xffu);
+      memcpy(b_in + 8, r[i], 8);
+      size_t moved = 0;
+      (void)CCCryptorUpdate(dec, b_in, 16u, b_out, 16u, &moved);
+      memcpy(a, b_out, 8);
+      memcpy(r[i], b_out + 8, 8);
+    }
+  }
+  CCCryptorRelease(dec);
+
+  static const uint8_t kIv[8] = { 0xa6,0xa6,0xa6,0xa6,0xa6,0xa6,0xa6,0xa6 };
+  if (memcmp(a, kIv, 8) != 0) return false;
+  for (size_t i = 0; i < n; ++i) memcpy(out_plain + i * 8u, r[i], 8);
+  *out_plain_len = n * 8u;
+  return true;
+}
+
+static bool aes128_ccm_encrypt(const uint8_t key[16], const uint8_t nonce[13],
+                               const uint8_t *aad, size_t aad_len,
+                               const uint8_t *plain, size_t plain_len,
+                               uint8_t *out_cipher_mic) {
+  CCCryptorRef ecb = NULL;
+  if (CCCryptorCreate(kCCEncrypt, kCCAlgorithmAES, kCCOptionECBMode, key, 16u, NULL, &ecb) != kCCSuccess)
+    return false;
+  size_t mv = 0;
+  uint8_t x[16] = {0}, b0[16];
+  b0[0] = (uint8_t)((aad_len > 0 ? 0x40u : 0x00u) | (3u << 3) | 1u);
+  memcpy(b0 + 1, nonce, 13);
+  b0[14] = (uint8_t)((plain_len >> 8) & 0xffu);
+  b0[15] = (uint8_t)(plain_len & 0xffu);
+  (void)CCCryptorUpdate(ecb, b0, 16u, x, 16u, &mv);
+
+  if (aad_len > 0) {
+    uint8_t blk[16] = {0};
+    blk[0] = (uint8_t)((aad_len >> 8) & 0xffu);
+    blk[1] = (uint8_t)(aad_len & 0xffu);
+    size_t first = aad_len < 14u ? aad_len : 14u;
+    memcpy(blk + 2, aad, first);
+    for (int i = 0; i < 16; ++i) blk[i] ^= x[i];
+    (void)CCCryptorUpdate(ecb, blk, 16u, x, 16u, &mv);
+    size_t off = first;
+    while (off < aad_len) {
+      memset(blk, 0, 16);
+      size_t chunk = (aad_len - off) < 16u ? (aad_len - off) : 16u;
+      memcpy(blk, aad + off, chunk);
+      for (int i = 0; i < 16; ++i) blk[i] ^= x[i];
+      (void)CCCryptorUpdate(ecb, blk, 16u, x, 16u, &mv);
+      off += chunk;
+    }
+  }
+  for (size_t off = 0; off < plain_len; off += 16u) {
+    uint8_t blk[16] = {0};
+    size_t chunk = (plain_len - off) < 16u ? (plain_len - off) : 16u;
+    memcpy(blk, plain + off, chunk);
+    for (int i = 0; i < 16; ++i) blk[i] ^= x[i];
+    (void)CCCryptorUpdate(ecb, blk, 16u, x, 16u, &mv);
+  }
+  uint8_t tag[8];
+  memcpy(tag, x, 8);
+
+  uint8_t a_ctr[16], s0[16], si[16];
+  a_ctr[0] = 0x01u;
+  memcpy(a_ctr + 1, nonce, 13);
+  a_ctr[14] = 0; a_ctr[15] = 0;
+  (void)CCCryptorUpdate(ecb, a_ctr, 16u, s0, 16u, &mv);
+
+  for (size_t off = 0; off < plain_len; off += 16u) {
+    uint16_t ctr = (uint16_t)((off / 16u) + 1u);
+    a_ctr[14] = (uint8_t)((ctr >> 8) & 0xffu);
+    a_ctr[15] = (uint8_t)(ctr & 0xffu);
+    (void)CCCryptorUpdate(ecb, a_ctr, 16u, si, 16u, &mv);
+    size_t chunk = (plain_len - off) < 16u ? (plain_len - off) : 16u;
+    for (size_t k = 0; k < chunk; ++k) out_cipher_mic[off + k] = plain[off + k] ^ si[k];
+  }
+  for (int i = 0; i < 8; ++i) out_cipher_mic[plain_len + i] = tag[i] ^ s0[i];
+  CCCryptorRelease(ecb);
+  return true;
+}
+
+static bool aes128_ccm_decrypt(const uint8_t key[16], const uint8_t nonce[13],
+                               const uint8_t *aad, size_t aad_len,
+                               const uint8_t *cipher_mic, size_t cipher_mic_len,
+                               uint8_t *out_plain) {
+  if (cipher_mic_len < 8u) return false;
+  size_t plain_len = cipher_mic_len - 8u;
+  CCCryptorRef ecb = NULL;
+  if (CCCryptorCreate(kCCEncrypt, kCCAlgorithmAES, kCCOptionECBMode, key, 16u, NULL, &ecb) != kCCSuccess)
+    return false;
+  size_t mv = 0;
+  uint8_t a_ctr[16], s0[16], si[16];
+  a_ctr[0] = 0x01u;
+  memcpy(a_ctr + 1, nonce, 13);
+  a_ctr[14] = 0; a_ctr[15] = 0;
+  (void)CCCryptorUpdate(ecb, a_ctr, 16u, s0, 16u, &mv);
+
+  for (size_t off = 0; off < plain_len; off += 16u) {
+    uint16_t ctr = (uint16_t)((off / 16u) + 1u);
+    a_ctr[14] = (uint8_t)((ctr >> 8) & 0xffu);
+    a_ctr[15] = (uint8_t)(ctr & 0xffu);
+    (void)CCCryptorUpdate(ecb, a_ctr, 16u, si, 16u, &mv);
+    size_t chunk = (plain_len - off) < 16u ? (plain_len - off) : 16u;
+    for (size_t k = 0; k < chunk; ++k) out_plain[off + k] = cipher_mic[off + k] ^ si[k];
+  }
+
+  uint8_t x[16] = {0}, b0[16];
+  b0[0] = (uint8_t)((aad_len > 0 ? 0x40u : 0x00u) | (3u << 3) | 1u);
+  memcpy(b0 + 1, nonce, 13);
+  b0[14] = (uint8_t)((plain_len >> 8) & 0xffu);
+  b0[15] = (uint8_t)(plain_len & 0xffu);
+  (void)CCCryptorUpdate(ecb, b0, 16u, x, 16u, &mv);
+
+  if (aad_len > 0) {
+    uint8_t blk[16] = {0};
+    blk[0] = (uint8_t)((aad_len >> 8) & 0xffu);
+    blk[1] = (uint8_t)(aad_len & 0xffu);
+    size_t first = aad_len < 14u ? aad_len : 14u;
+    memcpy(blk + 2, aad, first);
+    for (int i = 0; i < 16; ++i) blk[i] ^= x[i];
+    (void)CCCryptorUpdate(ecb, blk, 16u, x, 16u, &mv);
+    size_t off = first;
+    while (off < aad_len) {
+      memset(blk, 0, 16);
+      size_t chunk = (aad_len - off) < 16u ? (aad_len - off) : 16u;
+      memcpy(blk, aad + off, chunk);
+      for (int i = 0; i < 16; ++i) blk[i] ^= x[i];
+      (void)CCCryptorUpdate(ecb, blk, 16u, x, 16u, &mv);
+      off += chunk;
+    }
+  }
+  for (size_t off = 0; off < plain_len; off += 16u) {
+    uint8_t blk[16] = {0};
+    size_t chunk = (plain_len - off) < 16u ? (plain_len - off) : 16u;
+    memcpy(blk, out_plain + off, chunk);
+    for (int i = 0; i < 16; ++i) blk[i] ^= x[i];
+    (void)CCCryptorUpdate(ecb, blk, 16u, x, 16u, &mv);
+  }
+  CCCryptorRelease(ecb);
+
+  uint8_t diff = 0;
+  for (int i = 0; i < 8; ++i) diff |= (uint8_t)((x[i] ^ s0[i]) ^ cipher_mic[plain_len + i]);
+  return (diff == 0u);
+}
+
+// ============================================================================
+// Part 3: STA State, TX Ring, ARP Cache & macOS XNU utun + SCDynamicStore
+// ============================================================================
+typedef struct {
+  uint32_t ip_be;
+  uint8_t  mac[6];
+  uint64_t updated_us;
+} ArpEntry;
+
+typedef struct {
+  uint16_t len;
+  uint8_t  data[TX_MAX_FRAME];
+} TxSlot;
+
+typedef struct {
+  int              wl_fd;
+  FireflyWlInfo    info;
+  Rtw8821cRadioCtx rctx;
+  uint8_t          ep_mgmt;
+  uint8_t          ep_data;
+  uint8_t          ep_in;
+
+  char             ssid[36];
+  char             psk[68];
+  uint8_t          sta_mac[6];
+  uint8_t          bssid[6];
+  uint8_t          channel;
+  bool             is_5g;
+  bool             use_wpa2;
+  uint8_t          grp_cipher[4];
+  uint8_t          sta_rsn_ie[22];
+  int8_t           rssi;
+  uint16_t         aid;
+  uint16_t         tx_seq;
+
+  // WPA2-PSK Keys
+  uint8_t          pmk[32];
+  uint8_t          kck[16];
+  uint8_t          kek[16];
+  uint8_t          tk[16];
+  uint8_t          gtk[4][16];
+  bool             gtk_valid[4];
+  uint8_t          gtk_active_id;
+  bool             ptk_installed;
+  uint64_t         tx_pn;
+  uint16_t         last_rx_seq_u;
+  uint16_t         last_rx_seq_m;
+  bool             have_rx_seq_u;
+  bool             have_rx_seq_m;
+
+  // DHCP & L3 IPv4
+  uint32_t         our_ip;
+  uint32_t         netmask;
+  uint32_t         gw_ip;
+  uint32_t         dns_ip;
+  uint32_t         dhcp_server_ip;
+  uint32_t         lease_sec;
+  uint8_t          gw_mac[6];
+  bool             have_gw_mac;
+  ArpEntry         arp[ARP_CACHE_SIZE];
+
+  // macOS utun
+  int              utun_fd;
+  char             utun_name[IFNAMSIZ];
+  int              sc_dns_ok;
+
+  // Outbound IPv4 TX ring (utun reader -> Wi-Fi loop)
+  pthread_mutex_t  tx_mu;
+  TxSlot           tx_ring[TX_RING_SLOTS];
+  uint32_t         tx_head;
+  uint32_t         tx_tail;
+
+  // Telemetry counters
+  uint64_t         tx_frames;
+  uint64_t         tx_bytes;
+  uint64_t         tx_errs;
+  uint64_t         rx_frames;
+  uint64_t         rx_bytes;
+  uint64_t         rx_mic_errs;
+  uint64_t         rx_crc_errs;
+  uint64_t         tx_ip_pkts;
+  uint64_t         rx_ip_pkts;
+  uint64_t         arp_replies;
+  uint64_t         rekeys;
+  uint16_t         fw_ver;
+  uint16_t         fw_sub;
+  uint16_t         mcufw_ctrl;
+  uint32_t         sys_cfg1;
+  uint8_t          rfe_opt;
+  uint8_t          xtal_cap;
+  char             state_str[32];
+} WifiStaCtx;
+
+static int rtw_tx_mpdu(WifiStaCtx *s, const uint8_t *mpdu, uint32_t len,
+                       bool is_mgmt, bool is_bcast, bool basic_rate) {
+  if (len == 0u || len > 2048u) return -1;
+  uint8_t pkt[48 + 2100];
+  memset(pkt, 0, 48);
+  memcpy(pkt + 48, mpdu, len);
+
+  uint16_t seq = (rd_le16(mpdu + 22) >> 4) & 0x0fffu;
+  uint32_t dw0 = len | (48u << 16) | (is_bcast ? (1u << 24) : 0u) | (1u << 26);
+  uint32_t qsel = is_mgmt ? 0x12u : 0x00u;
+  uint32_t rate_id = s->is_5g ? 4u : 6u;
+  uint32_t dw1 = (qsel << 8) | (rate_id << 16) | (1u << 29);
+  uint32_t dw3 = (1u << 8) | (1u << 10) | (1u << 15); // disdatafb | disrtsfb | use_rate
+  uint32_t hw_rate = basic_rate ? (s->is_5g ? 0x04u : 0x00u) : 0x08u; // 6M/1M basic, 24M OFDM data
+  uint32_t dw4 = hw_rate | 0x0001ff00u;
+  uint32_t dw9 = ((uint32_t)seq << 12);
+
+  wr_le32(pkt + 0x00, dw0);
+  wr_le32(pkt + 0x04, dw1);
+  wr_le32(pkt + 0x0c, dw3);
+  wr_le32(pkt + 0x10, dw4);
+  wr_le32(pkt + 0x24, dw9);
+  rtw_fill_txdesc_csum(pkt);
+
+  // Avoid exact 64B Full-Speed USB MPS multiple by appending 4 zero pad bytes after MPDU (dw0 keeps exact len!)
+  uint32_t usb_len = 48u + len;
+  if ((usb_len & 63u) == 0u) {
+    memset(pkt + usb_len, 0, 4);
+    usb_len += 4u;
+  }
+
+  uint8_t ep = is_mgmt ? s->ep_mgmt : s->ep_data;
+  uint16_t act = 0; uint32_t cc = 0;
+  int rc = wl_pipe(s->wl_fd, ep, 64, pkt, (uint16_t)usb_len, 250, &act, &cc);
+  if (rc == 0 && act == (uint16_t)usb_len) {
+    s->tx_frames++;
+    s->tx_bytes += len;
+    return 0;
+  }
+  s->tx_errs++;
+  return -1;
+}
+
+static int sta_send_data_frame(WifiStaCtx *s, const uint8_t dst_mac[6], uint16_t eth_type,
+                               const uint8_t *payload, size_t pay_len, bool encrypt) {
+  if (pay_len > 1520u) return -1;
+  uint8_t plain[8 + 1536];
+  plain[0] = 0xaa; plain[1] = 0xaa; plain[2] = 0x03;
+  plain[3] = 0x00; plain[4] = 0x00; plain[5] = 0x00;
+  wr_be16(plain + 6, eth_type);
+  memcpy(plain + 8, payload, pay_len);
+  size_t plain_len = 8u + pay_len;
+
+  uint8_t mpdu[24 + 8 + 8 + 1536 + 8];
+  uint16_t fc = encrypt ? 0x4108u : 0x0108u; // Data | ToDS | [Protected]
+  wr_le16(mpdu + 0, fc);
+  wr_le16(mpdu + 2, 0x0000u);
+  memcpy(mpdu + 4,  s->bssid, 6);   // A1 = BSSID (ToDS=1)
+  memcpy(mpdu + 10, s->sta_mac, 6); // A2 = SA
+  memcpy(mpdu + 16, dst_mac, 6);    // A3 = DA
+  uint16_t seq = (s->tx_seq++) & 0x0fffu;
+  wr_le16(mpdu + 22, (uint16_t)(seq << 4));
+
+  uint32_t mpdu_len = 24u;
+  if (encrypt) {
+    uint64_t pn = ++s->tx_pn;
+    uint8_t ccmp[8];
+    ccmp[0] = (uint8_t)(pn & 0xffu);
+    ccmp[1] = (uint8_t)((pn >> 8) & 0xffu);
+    ccmp[2] = 0x00u;
+    ccmp[3] = 0x20u; // ExtIV=1, KeyID=0
+    ccmp[4] = (uint8_t)((pn >> 16) & 0xffu);
+    ccmp[5] = (uint8_t)((pn >> 24) & 0xffu);
+    ccmp[6] = (uint8_t)((pn >> 32) & 0xffu);
+    ccmp[7] = (uint8_t)((pn >> 40) & 0xffu);
+    memcpy(mpdu + 24, ccmp, 8);
+
+    uint8_t aad[22];
+    aad[0] = mpdu[0] & 0x8fu;
+    aad[1] = mpdu[1] & 0xc7u;
+    memcpy(aad + 2, mpdu + 4, 18); // A1, A2, A3
+    aad[20] = mpdu[22] & 0x0fu;
+    aad[21] = 0x00u;
+
+    uint8_t nonce[13];
+    nonce[0] = 0x00u;
+    memcpy(nonce + 1, s->sta_mac, 6);
+    nonce[7]  = (uint8_t)((pn >> 40) & 0xffu);
+    nonce[8]  = (uint8_t)((pn >> 32) & 0xffu);
+    nonce[9]  = (uint8_t)((pn >> 24) & 0xffu);
+    nonce[10] = (uint8_t)((pn >> 16) & 0xffu);
+    nonce[11] = (uint8_t)((pn >> 8) & 0xffu);
+    nonce[12] = (uint8_t)(pn & 0xffu);
+
+    if (!aes128_ccm_encrypt(s->tk, nonce, aad, 22u, plain, plain_len, mpdu + 32)) return -2;
+    mpdu_len = 24u + 8u + (uint32_t)plain_len + 8u;
+  } else {
+    memcpy(mpdu + 24, plain, plain_len);
+    mpdu_len = 24u + (uint32_t)plain_len;
+  }
+
+  // Note: ToDS=1 frames always have unicast A1=BSSID on the air (BMC=0 so AP ACKs them!)
+  return rtw_tx_mpdu(s, mpdu, mpdu_len, false, false, (eth_type == 0x888eu));
+}
+
+static void sta_send_null_keepalive(WifiStaCtx *s) {
+  uint8_t mpdu[24];
+  memset(mpdu, 0, sizeof(mpdu));
+  wr_le16(mpdu + 0, 0x0148u); // Null Data | ToDS | PwrMgt=0
+  memcpy(mpdu + 4,  s->bssid, 6);
+  memcpy(mpdu + 10, s->sta_mac, 6);
+  memcpy(mpdu + 16, s->bssid, 6);
+  wr_le16(mpdu + 22, (uint16_t)(((s->tx_seq++) & 0x0fffu) << 4));
+  (void)rtw_tx_mpdu(s, mpdu, 24u, false, false, true);
+}
+
+static void sta_send_deauth(WifiStaCtx *s, uint16_t reason) {
+  uint8_t mpdu[26];
+  memset(mpdu, 0, sizeof(mpdu));
+  wr_le16(mpdu + 0, 0x00c0u); // Deauth
+  memcpy(mpdu + 4,  s->bssid, 6);
+  memcpy(mpdu + 10, s->sta_mac, 6);
+  memcpy(mpdu + 16, s->bssid, 6);
+  wr_le16(mpdu + 22, (uint16_t)(((s->tx_seq++) & 0x0fffu) << 4));
+  wr_le16(mpdu + 24, reason);
+  (void)rtw_tx_mpdu(s, mpdu, 26u, true, false, true);
+}
+
+static void sta_send_probe_req(WifiStaCtx *s, uint8_t ch, const char *opt_ssid) {
+  uint8_t mpdu[128];
+  uint32_t n = 0;
+  wr_le16(mpdu + 0, 0x0040u); wr_le16(mpdu + 2, 0); n = 4;
+  memset(mpdu + n, 0xff, 6); n += 6;
+  memcpy(mpdu + n, s->sta_mac, 6); n += 6;
+  memset(mpdu + n, 0xff, 6); n += 6;
+  wr_le16(mpdu + n, (uint16_t)(((s->tx_seq++) & 0x0fffu) << 4)); n += 2;
+
+  size_t slen = opt_ssid ? strlen(opt_ssid) : 0;
+  if (slen > 32u) slen = 32u;
+  mpdu[n++] = 0x00u; mpdu[n++] = (uint8_t)slen;
+  if (slen > 0) { memcpy(mpdu + n, opt_ssid, slen); n += (uint32_t)slen; }
+
+  if (ch <= 14u) {
+    static const uint8_t r2g[8] = { 0x02,0x04,0x0b,0x16,0x0c,0x12,0x18,0x24 };
+    mpdu[n++] = 1u; mpdu[n++] = 8u; memcpy(mpdu + n, r2g, 8); n += 8;
+    mpdu[n++] = 3u; mpdu[n++] = 1u; mpdu[n++] = ch;
+    static const uint8_t er2g[4] = { 0x30,0x48,0x60,0x6c };
+    mpdu[n++] = 50u; mpdu[n++] = 4u; memcpy(mpdu + n, er2g, 4); n += 4;
+  } else {
+    static const uint8_t r5g[8] = { 0x0c,0x12,0x18,0x24,0x30,0x48,0x60,0x6c };
+    mpdu[n++] = 1u; mpdu[n++] = 8u; memcpy(mpdu + n, r5g, 8); n += 8;
+  }
+  bool orig_5g = s->is_5g;
+  s->is_5g = (ch > 14u);
+  (void)rtw_tx_mpdu(s, mpdu, n, true, true, true);
+  s->is_5g = orig_5g;
+}
+
+static void sta_send_auth_req(WifiStaCtx *s) {
+  uint8_t mpdu[30];
+  memset(mpdu, 0, sizeof(mpdu));
+  wr_le16(mpdu + 0, 0x00b0u); // Auth
+  memcpy(mpdu + 4,  s->bssid, 6);
+  memcpy(mpdu + 10, s->sta_mac, 6);
+  memcpy(mpdu + 16, s->bssid, 6);
+  wr_le16(mpdu + 22, (uint16_t)(((s->tx_seq++) & 0x0fffu) << 4));
+  wr_le16(mpdu + 24, 0x0000u); // Open System
+  wr_le16(mpdu + 26, 0x0001u); // Seq 1
+  wr_le16(mpdu + 28, 0x0000u); // Status 0
+  (void)rtw_tx_mpdu(s, mpdu, 30u, true, false, true);
+}
+
+static void sta_send_assoc_req(WifiStaCtx *s) {
+  uint8_t mpdu[192];
+  uint32_t n = 0;
+  wr_le16(mpdu + 0, 0x0000u); wr_le16(mpdu + 2, 0); n = 4;
+  memcpy(mpdu + n, s->bssid, 6); n += 6;
+  memcpy(mpdu + n, s->sta_mac, 6); n += 6;
+  memcpy(mpdu + n, s->bssid, 6); n += 6;
+  wr_le16(mpdu + n, (uint16_t)(((s->tx_seq++) & 0x0fffu) << 4)); n += 2;
+
+  uint16_t capab = 0x0001u | 0x0400u; // ESS | ShortSlot
+  if (s->use_wpa2) capab |= 0x0010u;  // Privacy
+  if (!s->is_5g)   capab |= 0x0020u;  // ShortPreamble
+  wr_le16(mpdu + n, capab); n += 2;
+  wr_le16(mpdu + n, 10u);   n += 2;   // Listen Interval = 10
+
+  size_t slen = strlen(s->ssid);
+  mpdu[n++] = 0x00u; mpdu[n++] = (uint8_t)slen;
+  memcpy(mpdu + n, s->ssid, slen); n += (uint32_t)slen;
+
+  if (!s->is_5g) {
+    static const uint8_t r2g[8] = { 0x82,0x84,0x8b,0x96,0x0c,0x12,0x18,0x24 };
+    mpdu[n++] = 1u; mpdu[n++] = 8u; memcpy(mpdu + n, r2g, 8); n += 8;
+    static const uint8_t er2g[4] = { 0x30,0x48,0x60,0x6c };
+    mpdu[n++] = 50u; mpdu[n++] = 4u; memcpy(mpdu + n, er2g, 4); n += 4;
+  } else {
+    static const uint8_t r5g[8] = { 0x8c,0x12,0x98,0x24,0xb0,0x48,0x60,0x6c };
+    mpdu[n++] = 1u; mpdu[n++] = 8u; memcpy(mpdu + n, r5g, 8); n += 8;
+  }
+
+  if (s->use_wpa2) {
+    memcpy(mpdu + n, s->sta_rsn_ie, sizeof(s->sta_rsn_ie));
+    n += (uint32_t)sizeof(s->sta_rsn_ie);
+  }
+  (void)rtw_tx_mpdu(s, mpdu, n, true, false, true);
+}
+
+// ============================================================================
+// Part 4: IPv4 / UDP / ARP / DHCPv4 Protocol Engine
+// ============================================================================
+static uint16_t inet_csum(const uint8_t *buf, size_t len) {
+  uint32_t sum = 0;
+  size_t i = 0;
+  for (; i + 1u < len; i += 2u) sum += rd_be16(buf + i);
+  if (i < len) sum += ((uint32_t)buf[i] << 8);
+  while (sum >> 16) sum = (sum & 0xffffu) + (sum >> 16);
+  return (uint16_t)(~sum & 0xffffu);
+}
+
+static void arp_update(WifiStaCtx *s, uint32_t ip_be, const uint8_t mac[6]) {
+  if (ip_be == 0u || (mac[0] & 1u)) return;
+  if (s->gw_ip && ip_be == s->gw_ip) {
+    memcpy(s->gw_mac, mac, 6);
+    s->have_gw_mac = true;
+  }
+  uint64_t now = now_us();
+  int free_idx = -1, oldest = 0;
+  for (int i = 0; i < ARP_CACHE_SIZE; ++i) {
+    if (s->arp[i].ip_be == ip_be) {
+      memcpy(s->arp[i].mac, mac, 6);
+      s->arp[i].updated_us = now;
+      return;
+    }
+    if (s->arp[i].ip_be == 0u && free_idx < 0) free_idx = i;
+    if (s->arp[i].updated_us < s->arp[oldest].updated_us) oldest = i;
+  }
+  int idx = (free_idx >= 0) ? free_idx : oldest;
+  s->arp[idx].ip_be = ip_be;
+  memcpy(s->arp[idx].mac, mac, 6);
+  s->arp[idx].updated_us = now;
+}
+
+static bool arp_lookup(WifiStaCtx *s, uint32_t ip_be, uint8_t out_mac[6]) {
+  if (s->gw_ip && ip_be == s->gw_ip && s->have_gw_mac) {
+    memcpy(out_mac, s->gw_mac, 6);
+    return true;
+  }
+  for (int i = 0; i < ARP_CACHE_SIZE; ++i) {
+    if (s->arp[i].ip_be == ip_be) {
+      memcpy(out_mac, s->arp[i].mac, 6);
+      return true;
+    }
+  }
+  return false;
+}
+
+static void sta_send_arp(WifiStaCtx *s, uint16_t op, const uint8_t tha[6], uint32_t tpa_be) {
+  uint8_t arp[28];
+  wr_be16(arp + 0, 1u);       // HTYPE Ethernet
+  wr_be16(arp + 2, 0x0800u);  // PTYPE IPv4
+  arp[4] = 6u; arp[5] = 4u;
+  wr_be16(arp + 6, op);
+  memcpy(arp + 8, s->sta_mac, 6);
+  wr_be32(arp + 14, s->our_ip);
+  memcpy(arp + 18, tha, 6);
+  wr_be32(arp + 24, tpa_be);
+  static const uint8_t kBcast[6] = { 0xff,0xff,0xff,0xff,0xff,0xff };
+  (void)sta_send_data_frame(s, (op == 1u) ? kBcast : tha, 0x0806u, arp, sizeof(arp), s->ptk_installed);
+}
+
+static void sta_handle_arp(WifiStaCtx *s, const uint8_t *arp, size_t len) {
+  if (len < 28u) return;
+  if (rd_be16(arp + 0) != 1u || rd_be16(arp + 2) != 0x0800u || arp[4] != 6u || arp[5] != 4u) return;
+  uint16_t op = rd_be16(arp + 6);
+  const uint8_t *sha = arp + 8;
+  uint32_t spa = rd_be32(arp + 14);
+  uint32_t tpa = rd_be32(arp + 24);
+  arp_update(s, spa, sha);
+  if (op == 1u && s->our_ip != 0u && tpa == s->our_ip) {
+    sta_send_arp(s, 2u, sha, spa);
+    s->arp_replies++;
+  }
+}
+
+static void sta_send_dhcp(WifiStaCtx *s, uint8_t msg_type, uint32_t xid,
+                          uint32_t req_ip_be, uint32_t srv_ip_be) {
+  uint8_t ip_pkt[20 + 8 + 320];
+  memset(ip_pkt, 0, sizeof(ip_pkt));
+  uint8_t *udp = ip_pkt + 20;
+  uint8_t *bo  = udp + 8;
+
+  bo[0] = 1u; bo[1] = 1u; bo[2] = 6u; bo[3] = 0u;
+  wr_be32(bo + 4, xid);
+  wr_be16(bo + 10, 0x0000u); // Unicast flag (works seamlessly with PTK CCMP-128!)
+  memcpy(bo + 28, s->sta_mac, 6);
+  bo[236] = 99; bo[237] = 130; bo[238] = 83; bo[239] = 99; // DHCP Magic Cookie
+
+  size_t o = 240;
+  bo[o++] = 53; bo[o++] = 1; bo[o++] = msg_type;
+  bo[o++] = 61; bo[o++] = 7; bo[o++] = 1; memcpy(bo + o, s->sta_mac, 6); o += 6;
+  if (msg_type == 3u && req_ip_be != 0u) {
+    bo[o++] = 50; bo[o++] = 4; wr_be32(bo + o, req_ip_be); o += 4;
+  }
+  if (msg_type == 3u && srv_ip_be != 0u) {
+    bo[o++] = 54; bo[o++] = 4; wr_be32(bo + o, srv_ip_be); o += 4;
+  }
+  bo[o++] = 55; bo[o++] = 4; bo[o++] = 1; bo[o++] = 3; bo[o++] = 6; bo[o++] = 51;
+  bo[o++] = 12; bo[o++] = 15; memcpy(bo + o, "firefly-sequoia", 15); o += 15;
+  bo[o++] = 255;
+  while (o < 300u) bo[o++] = 0u;
+
+  uint16_t udp_len = (uint16_t)(8u + o);
+  uint16_t ip_len  = (uint16_t)(20u + udp_len);
+
+  ip_pkt[0] = 0x45u; ip_pkt[1] = 0x00u;
+  wr_be16(ip_pkt + 2, ip_len);
+  wr_be16(ip_pkt + 4, (uint16_t)(xid & 0xffffu));
+  wr_be16(ip_pkt + 6, 0x0000u);
+  ip_pkt[8] = 64u; ip_pkt[9] = 17u; // UDP
+  wr_be32(ip_pkt + 12, 0x00000000u);
+  wr_be32(ip_pkt + 16, 0xffffffffu);
+  wr_be16(ip_pkt + 10, inet_csum(ip_pkt, 20u));
+
+  wr_be16(udp + 0, 68u);
+  wr_be16(udp + 2, 67u);
+  wr_be16(udp + 4, udp_len);
+  wr_be16(udp + 6, 0u); // UDP checksum optional for IPv4
+
+  static const uint8_t kBcast[6] = { 0xff,0xff,0xff,0xff,0xff,0xff };
+  (void)sta_send_data_frame(s, kBcast, 0x0800u, ip_pkt, ip_len, s->ptk_installed);
+}
+
+typedef struct {
+  uint8_t  msg_type;
+  uint32_t yiaddr;
+  uint32_t netmask;
+  uint32_t router;
+  uint32_t dns;
+  uint32_t server_id;
+  uint32_t lease_sec;
+} DhcpParsed;
+
+static bool parse_dhcp_ip_pkt(const uint8_t *ip, size_t len, uint32_t expect_xid,
+                              const uint8_t sta_mac[6], DhcpParsed *out) {
+  if (len < 20u + 8u + 240u) return false;
+  if ((ip[0] >> 4) != 4u || ip[9] != 17u) return false;
+  size_t ihl = (size_t)(ip[0] & 0x0fu) * 4u;
+  if (ihl < 20u || len < ihl + 8u + 240u) return false;
+  const uint8_t *udp = ip + ihl;
+  if (rd_be16(udp + 0) != 67u || rd_be16(udp + 2) != 68u) return false;
+  const uint8_t *bo = udp + 8;
+  size_t blen = len - ihl - 8u;
+  if (bo[0] != 2u || rd_be32(bo + 4) != expect_xid) return false;
+  if (memcmp(bo + 28, sta_mac, 6) != 0) return false;
+  if (bo[236] != 99 || bo[237] != 130 || bo[238] != 83 || bo[239] != 99) return false;
+
+  memset(out, 0, sizeof(*out));
+  out->yiaddr = rd_be32(bo + 16);
+  out->server_id = rd_be32(bo + 20);
+  size_t o = 240u;
+  while (o < blen) {
+    uint8_t opt = bo[o++];
+    if (opt == 0u) continue;
+    if (opt == 255u) break;
+    if (o >= blen) break;
+    uint8_t olen = bo[o++];
+    if (o + olen > blen) break;
+    if (opt == 53u && olen >= 1u) out->msg_type = bo[o];
+    else if (opt == 1u && olen >= 4u) out->netmask = rd_be32(bo + o);
+    else if (opt == 3u && olen >= 4u) out->router = rd_be32(bo + o);
+    else if (opt == 6u && olen >= 4u) out->dns = rd_be32(bo + o);
+    else if (opt == 51u && olen >= 4u) out->lease_sec = rd_be32(bo + o);
+    else if (opt == 54u && olen >= 4u) out->server_id = rd_be32(bo + o);
+    o += olen;
+  }
+  if (out->server_id == 0u) out->server_id = rd_be32(ip + 12);
+  if (out->netmask == 0u) out->netmask = 0xffffff00u;
+  if (out->router == 0u) out->router = out->server_id;
+  if (out->dns == 0u) out->dns = out->router;
+  return (out->msg_type != 0u && out->yiaddr != 0u);
+}
+
+// ============================================================================
+// Part 5: Native macOS utun + Route + SCDynamicStore Global IPv4/DNS Setup
+// ============================================================================
+typedef const void *SCDynamicStoreRef_t;
+typedef SCDynamicStoreRef_t (*fn_SCDynamicStoreCreate)(CFAllocatorRef, CFStringRef, void *, void *);
+typedef Boolean (*fn_SCDynamicStoreSetValue)(SCDynamicStoreRef_t, CFStringRef, CFPropertyListRef);
+
+static int attach_configd_bootstrap(void) {
+  for (int tries = 0; tries < 10; ++tries) {
+    int mib[4] = { CTL_KERN, KERN_PROC, KERN_PROC_ALL, 0 };
+    size_t len = 0;
+    pid_t donor = 0;
+    if (sysctl(mib, 3, NULL, &len, NULL, 0) == 0 && len > 0) {
+      struct kinfo_proc *procs = (struct kinfo_proc *)malloc(len);
+      if (procs) {
+        if (sysctl(mib, 3, procs, &len, NULL, 0) == 0) {
+          size_t cnt = len / sizeof(struct kinfo_proc);
+          for (size_t i = 0; i < cnt; ++i) {
+            if (strcmp(procs[i].kp_proc.p_comm, "configd") == 0) { donor = procs[i].kp_proc.p_pid; break; }
+          }
+        }
+        free(procs);
+      }
+    }
+    if (donor > 0) {
+      mach_port_t dtask = MACH_PORT_NULL, dbs = MACH_PORT_NULL;
+      if (task_for_pid(mach_task_self(), donor, &dtask) == KERN_SUCCESS) {
+        int ok = 0;
+        if (task_get_special_port(dtask, TASK_BOOTSTRAP_PORT, &dbs) == KERN_SUCCESS && dbs != MACH_PORT_NULL) {
+          task_set_special_port(mach_task_self(), TASK_BOOTSTRAP_PORT, dbs);
+          unsetenv("XPC_NULL_BOOTSTRAP");
+          unsetenv("XPC_SERVICES_UNAVAILABLE");
+          ok = 1;
+        }
+        mach_port_deallocate(mach_task_self(), dtask);
+        if (ok) return 1;
+      }
+    }
+    usleep(200000);
+  }
+  return 0;
+}
+
+static int open_utun_interface(char *ifname_out, size_t cap) {
+  int fd = socket(PF_SYSTEM, SOCK_DGRAM, SYSPROTO_CONTROL);
+  if (fd < 0) return -1;
+  struct ctl_info ci;
+  memset(&ci, 0, sizeof(ci));
+  strlcpy(ci.ctl_name, UTUN_CONTROL_NAME, sizeof(ci.ctl_name));
+  if (ioctl(fd, CTLIOCGINFO, &ci) < 0) { close(fd); return -1; }
+  struct sockaddr_ctl sc;
+  memset(&sc, 0, sizeof(sc));
+  sc.sc_len = sizeof(sc);
+  sc.sc_family = AF_SYSTEM;
+  sc.ss_sysaddr = AF_SYS_CONTROL;
+  sc.sc_id = ci.ctl_id;
+  sc.sc_unit = 0;
+  if (connect(fd, (struct sockaddr *)&sc, sizeof(sc)) < 0) { close(fd); return -1; }
+  socklen_t len = (socklen_t)cap;
+  if (getsockopt(fd, SYSPROTO_CONTROL, UTUN_OPT_IFNAME, ifname_out, &len) < 0) { close(fd); return -1; }
+  return fd;
+}
+
+static void configure_wifi_utun_and_dns(WifiStaCtx *s) {
+  char ip_s[20], mask_s[20], gw_s[20], dns_s[20], net_s[20];
+  fmt_ip(s->our_ip, ip_s);
+  fmt_ip(s->netmask, mask_s);
+  fmt_ip(s->gw_ip, gw_s);
+  fmt_ip(s->dns_ip, dns_s);
+  fmt_ip(s->our_ip & s->netmask, net_s);
+
+  int prefix = __builtin_popcount(s->netmask);
+  char cmd[512];
+  snprintf(cmd, sizeof(cmd),
+           "/sbin/ifconfig %s inet %s %s netmask %s mtu %d up >/dev/null 2>&1",
+           s->utun_name, ip_s, gw_s, mask_s, STA_MTU);
+  (void)system(cmd);
+
+  snprintf(cmd, sizeof(cmd),
+           "/sbin/route -n delete -net %s/%d >/dev/null 2>&1 || true; "
+           "/sbin/route -n add -net %s/%d -interface %s >/dev/null 2>&1 || true",
+           net_s, prefix, net_s, prefix, s->utun_name);
+  (void)system(cmd);
+
+  snprintf(cmd, sizeof(cmd),
+           "/sbin/route -n delete -net default >/dev/null 2>&1 || true; "
+           "/sbin/route -n add -net default -interface %s >/dev/null 2>&1 || "
+           "/sbin/route -n add -net default %s >/dev/null 2>&1 || true",
+           s->utun_name, gw_s);
+  (void)system(cmd);
+
+  FILE *rf = fopen("/private/var/run/resolv.conf.tmp", "w");
+  if (rf) {
+    fprintf(rf, "nameserver %s\nnameserver 1.1.1.1\noptions timeout:2 attempts:2\n", dns_s);
+    fclose(rf);
+    chmod("/private/var/run/resolv.conf.tmp", 0644);
+    rename("/private/var/run/resolv.conf.tmp", "/private/var/run/resolv.conf");
+  }
+
+  s->sc_dns_ok = 0;
+  void *h = dlopen("/System/Library/Frameworks/SystemConfiguration.framework/SystemConfiguration", RTLD_LAZY);
+  if (h) {
+    fn_SCDynamicStoreCreate fn_create = (fn_SCDynamicStoreCreate)dlsym(h, "SCDynamicStoreCreate");
+    fn_SCDynamicStoreSetValue fn_set  = (fn_SCDynamicStoreSetValue)dlsym(h, "SCDynamicStoreSetValue");
+    if (fn_create && fn_set) {
+      SCDynamicStoreRef_t sc = fn_create(NULL, CFSTR("org.unixnu.firefly.wifi"), NULL, NULL);
+      if (sc) {
+        CFStringRef gw_cf  = CFStringCreateWithCString(NULL, gw_s, kCFStringEncodingUTF8);
+        CFStringRef lip_cf = CFStringCreateWithCString(NULL, ip_s, kCFStringEncodingUTF8);
+        CFStringRef dns_cf = CFStringCreateWithCString(NULL, dns_s, kCFStringEncodingUTF8);
+        CFStringRef dns2_cf = CFSTR("1.1.1.1");
+        CFStringRef if_cf  = CFStringCreateWithCString(NULL, s->utun_name, kCFStringEncodingUTF8);
+        CFStringRef empty_dom = CFSTR("");
+
+        const void *dns_addrs[2] = { dns_cf, dns2_cf };
+        const void *match_doms[1] = { empty_dom };
+        CFArrayRef dns_arr = CFArrayCreate(NULL, dns_addrs, 2, &kCFTypeArrayCallBacks);
+        CFArrayRef dom_arr = CFArrayCreate(NULL, match_doms, 1, &kCFTypeArrayCallBacks);
+        const void *dns_keys[2] = { CFSTR("ServerAddresses"), CFSTR("SupplementalMatchDomains") };
+        const void *dns_vals[2] = { dns_arr, dom_arr };
+        CFDictionaryRef dns_dict = CFDictionaryCreate(NULL, dns_keys, dns_vals, 2,
+                                                      &kCFTypeDictionaryKeyCallBacks,
+                                                      &kCFTypeDictionaryValueCallBacks);
+
+        const void *ip_addrs[1] = { lip_cf };
+        const void *dst_addrs[1] = { gw_cf };
+        CFArrayRef ip_arr  = CFArrayCreate(NULL, ip_addrs, 1, &kCFTypeArrayCallBacks);
+        CFArrayRef dst_arr = CFArrayCreate(NULL, dst_addrs, 1, &kCFTypeArrayCallBacks);
+        const void *ip_keys[6] = {
+          CFSTR("Addresses"), CFSTR("DestAddresses"), CFSTR("InterfaceName"),
+          CFSTR("Router"), CFSTR("PrimaryInterface"), CFSTR("PrimaryService")
+        };
+        const void *ip_vals[6] = {
+          ip_arr, dst_arr, if_cf, gw_cf, if_cf, CFSTR("org.unixnu.firefly.wifi")
+        };
+        CFDictionaryRef ip_dict = CFDictionaryCreate(NULL, ip_keys, ip_vals, 6,
+                                                     &kCFTypeDictionaryKeyCallBacks,
+                                                     &kCFTypeDictionaryValueCallBacks);
+
+        Boolean b1 = fn_set(sc, CFSTR("State:/Network/Service/org.unixnu.firefly.wifi/IPv4"), ip_dict);
+        Boolean b2 = fn_set(sc, CFSTR("State:/Network/Service/org.unixnu.firefly.wifi/DNS"), dns_dict);
+        Boolean b3 = fn_set(sc, CFSTR("Setup:/Network/Service/org.unixnu.firefly.wifi/DNS"), dns_dict);
+        Boolean b4 = fn_set(sc, CFSTR("State:/Network/Global/IPv4"), ip_dict);
+        Boolean b5 = fn_set(sc, CFSTR("State:/Network/Global/DNS"), dns_dict);
+        /* Override stale offline SLIRP utun service DNS/IPv4 so mDNSResponder resolver #1 uses live Wi-Fi */
+        (void)fn_set(sc, CFSTR("State:/Network/Service/org.unixnu.firefly.utun/IPv4"), ip_dict);
+        (void)fn_set(sc, CFSTR("State:/Network/Service/org.unixnu.firefly.utun/DNS"), dns_dict);
+        (void)fn_set(sc, CFSTR("Setup:/Network/Service/org.unixnu.firefly.utun/DNS"), dns_dict);
+        s->sc_dns_ok = (b1 && b2 && b3 && b4 && b5) ? 1 : 0;
+
+        CFRelease(ip_dict); CFRelease(dst_arr); CFRelease(ip_arr);
+        CFRelease(dns_dict); CFRelease(dom_arr); CFRelease(dns_arr);
+        CFRelease(if_cf); CFRelease(dns_cf); CFRelease(lip_cf); CFRelease(gw_cf);
+      }
+    }
+  }
+  (void)system("/usr/bin/killall -HUP mDNSResponder >/dev/null 2>&1 || true");
+}
+
+static void write_sta_status_json(const WifiStaCtx *s) {
+  char ip_s[20], mask_s[20], gw_s[20], dns_s[20];
+  fmt_ip(s->our_ip, ip_s);
+  fmt_ip(s->netmask, mask_s);
+  fmt_ip(s->gw_ip, gw_s);
+  fmt_ip(s->dns_ip, dns_s);
+
+  FireflyWlInfo cur_info;
+  memset(&cur_info, 0, sizeof(cur_info));
+  (void)ioctl(s->wl_fd, FIREFLY_WL_IOC_INFO, &cur_info);
+
+  FILE *f = fopen(STA_STATUS_PATH ".tmp", "w");
+  if (!f) return;
+  fprintf(f,
+          "{\"state\":\"%s\",\"ifname\":\"%s\",\"channel\":%u,\"band\":\"%s\","
+          "\"rssi_dbm\":%d,\"aid\":%u,\"wpa2\":%u,\"ptk_installed\":%u,\"gtk_id\":%u,"
+          "\"ip\":\"%s\",\"netmask\":\"%s\",\"gateway\":\"%s\",\"dns\":\"%s\","
+          "\"sc_dns_ok\":%d,\"pid\":%d,"
+          "\"tx_frames\":%llu,\"tx_bytes\":%llu,\"tx_errs\":%llu,"
+          "\"rx_frames\":%llu,\"rx_bytes\":%llu,\"rx_mic_errs\":%llu,\"rx_crc_errs\":%llu,"
+          "\"tx_ip_pkts\":%llu,\"rx_ip_pkts\":%llu,\"arp_replies\":%llu,\"rekeys\":%llu,"
+          "\"usb_ctrl\":%u,\"usb_pipe\":%u,\"usb_err\":%u}\n",
+          s->state_str, s->utun_name[0] ? s->utun_name : "none", s->channel,
+          s->is_5g ? "5GHz" : "2.4GHz", (int)s->rssi, (unsigned)s->aid,
+          s->use_wpa2 ? 1u : 0u, s->ptk_installed ? 1u : 0u, (unsigned)s->gtk_active_id,
+          ip_s, mask_s, gw_s, dns_s, s->sc_dns_ok, (int)getpid(),
+          (unsigned long long)s->tx_frames, (unsigned long long)s->tx_bytes,
+          (unsigned long long)s->tx_errs, (unsigned long long)s->rx_frames,
+          (unsigned long long)s->rx_bytes, (unsigned long long)s->rx_mic_errs,
+          (unsigned long long)s->rx_crc_errs, (unsigned long long)s->tx_ip_pkts,
+          (unsigned long long)s->rx_ip_pkts, (unsigned long long)s->arp_replies,
+          (unsigned long long)s->rekeys, cur_info.ctrl_xfers, cur_info.pipe_xfers,
+          cur_info.xfer_errors);
+  fclose(f);
+  chmod(STA_STATUS_PATH ".tmp", 0644);
+  rename(STA_STATUS_PATH ".tmp", STA_STATUS_PATH);
+}
+
+static void update_kernel_wl_state(const WifiStaCtx *s) {
+  FireflyWlInfo cur;
+  memset(&cur, 0, sizeof(cur));
+  if (ioctl(s->wl_fd, FIREFLY_WL_IOC_INFO, &cur) != 0) return;
+  FireflyWlStateUpdate upd;
+  memset(&upd, 0, sizeof(upd));
+  upd.bt_ready = cur.bt_ready;
+  upd.bt_rom_ver = cur.bt_rom_ver;
+  upd.bt_hci_rev = cur.bt_hci_rev;
+  upd.bt_lmp_subver = cur.bt_lmp_subver;
+  memcpy(upd.bt_bdaddr, cur.bt_bdaddr, 6);
+  upd.bt_ble_adv_cnt = cur.bt_ble_adv_cnt;
+  upd.bt_best_rssi_dbm = cur.bt_best_rssi_dbm;
+  upd.wl_ready = 1u;
+  upd.wl_xtal_cap = s->xtal_cap;
+  upd.wl_thermal_meter = cur.wl_thermal_meter ? cur.wl_thermal_meter : 0x1du;
+  upd.wl_rfe_option = s->rfe_opt;
+  memcpy(upd.wl_mac_addr, s->sta_mac, 6);
+  upd.wl_mcufw_ctrl = s->mcufw_ctrl;
+  upd.wl_sys_cfg1 = s->sys_cfg1;
+  upd.wl_fw_ver = s->fw_ver;
+  upd.wl_fw_subver = s->fw_sub;
+  (void)ioctl(s->wl_fd, FIREFLY_WL_IOC_SET_STATE, &upd);
+}
+
+// ============================================================================
+// Part 6: RX Frame Dispatcher (Scan, Auth/Assoc, 4-Way/GTK EAPOL, Data/ARP/IP)
+// ============================================================================
+typedef void (*rx_mpdu_cb)(WifiStaCtx *s, const uint8_t *mpdu, uint32_t mpdu_len, int8_t rssi, void *arg);
+
+static void rtw_poll_rx_once(WifiStaCtx *s, uint32_t timeout_ms, rx_mpdu_cb cb, void *arg) {
+  uint8_t rxbuf[FIREFLY_WL_MAX_PIPE_BYTES];
+  uint16_t act = 0; uint32_t cc = 0;
+  (void)wl_pipe(s->wl_fd, s->ep_in, 64, rxbuf, 4096, timeout_ms, &act, &cc);
+  if (act < 24u) return;
+
+  uint32_t off = 0;
+  while (off + 24u <= act) {
+    uint32_t dw0 = rd_le32(rxbuf + off);
+    uint32_t dw2 = rd_le32(rxbuf + off + 8u);
+    uint16_t pkt_len = (uint16_t)(dw0 & 0x3fffu);
+    uint8_t  crc_err = (uint8_t)((dw0 >> 14) & 1u);
+    uint8_t  icv_err = (uint8_t)((dw0 >> 15) & 1u);
+    uint32_t drv_sz  = ((dw0 >> 16) & 0x0fu) * 8u;
+    uint32_t shift   = (dw0 >> 24) & 0x03u;
+    uint8_t  phy_st  = (uint8_t)((dw0 >> 26) & 1u);
+    uint8_t  c2h     = (uint8_t)((dw2 >> 28) & 1u);
+
+    uint32_t hdr_off = 24u + shift + drv_sz;
+    uint32_t total   = hdr_off + pkt_len;
+    if (pkt_len == 0u || off + total > act) break;
+
+    if (!c2h) {
+      if (crc_err || icv_err) {
+        s->rx_crc_errs++;
+      } else if (pkt_len >= 28u) {
+        int8_t rssi = -127;
+        if (phy_st && drv_sz >= 16u) {
+          rssi = rtw8821c_query_rssi(rxbuf + off + 24u + shift, s->rctx.wlg_at_btg);
+        }
+        s->rx_frames++;
+        s->rx_bytes += (pkt_len - 4u);
+        cb(s, rxbuf + off + hdr_off, pkt_len - 4u, rssi, arg);
+      }
+    }
+    off = (off + total + 7u) & ~7u;
+  }
+}
+
+typedef struct {
+  bool    found;
+  uint8_t tuned_ch;
+} ScanTargetCtx;
+
+static void cb_scan_target(WifiStaCtx *s, const uint8_t *mpdu, uint32_t len, int8_t rssi, void *arg) {
+  ScanTargetCtx *sc = (ScanTargetCtx *)arg;
+  if (sc->found || len < 36u) return;
+  uint16_t fc = rd_le16(mpdu);
+  uint16_t fsub = fc & 0x00fcu;
+  if (fsub != 0x0080u && fsub != 0x0050u) return; // Beacon or ProbeResp
+
+  char found_ssid[36] = {0};
+  uint8_t ie_ch = 0;
+  bool has_rsn = false;
+  uint8_t grp[4] = { 0x00, 0x0f, 0xac, 0x04 };
+
+  uint32_t pos = 36u;
+  while (pos + 2u <= len) {
+    uint8_t id = mpdu[pos], ilen = mpdu[pos + 1u];
+    if (pos + 2u + ilen > len) break;
+    const uint8_t *v = mpdu + pos + 2u;
+    if (id == 0u && ilen <= 32u) {
+      memcpy(found_ssid, v, ilen);
+      found_ssid[ilen] = '\0';
+    } else if (id == 3u && ilen >= 1u) {
+      ie_ch = v[0];
+    } else if (id == 61u && ilen >= 1u && ie_ch == 0u) {
+      ie_ch = v[0];
+    } else if (id == 48u && ilen >= 6u) {
+      has_rsn = true;
+      memcpy(grp, v + 2, 4);
+    }
+    pos += 2u + ilen;
+  }
+  if (strcmp(found_ssid, s->ssid) != 0) return;
+
+  memcpy(s->bssid, mpdu + 16, 6);
+  s->channel = ie_ch ? ie_ch : sc->tuned_ch;
+  s->is_5g = (s->channel > 14u);
+  s->rssi = rssi;
+  s->use_wpa2 = has_rsn;
+  memcpy(s->grp_cipher, grp, 4);
+
+  // Build exact 22-byte STA RSN IE (used identically in AssocReq & EAPOL M2)
+  uint8_t ie[22] = {
+    0x30, 20, 0x01, 0x00,
+    grp[0], grp[1], grp[2], grp[3],
+    0x01, 0x00, 0x00, 0x0f, 0xac, 0x04,
+    0x01, 0x00, 0x00, 0x0f, 0xac, 0x02,
+    0x00, 0x00
+  };
+  memcpy(s->sta_rsn_ie, ie, 22);
+  sc->found = true;
+}
+
+typedef struct { bool done; uint16_t status; uint16_t aid; } MgmtWaitCtx;
+
+static void cb_wait_auth(WifiStaCtx *s, const uint8_t *mpdu, uint32_t len, int8_t rssi, void *arg) {
+  MgmtWaitCtx *w = (MgmtWaitCtx *)arg;
+  if (w->done || len < 30u) return;
+  uint16_t fc = rd_le16(mpdu);
+  if ((fc & 0x00fcu) != 0x00b0u) return;
+  if (memcmp(mpdu + 4, s->sta_mac, 6) != 0 || memcmp(mpdu + 16, s->bssid, 6) != 0) return;
+  if (rd_le16(mpdu + 24) == 0u && rd_le16(mpdu + 26) == 2u) {
+    w->status = rd_le16(mpdu + 28);
+    w->done = true;
+    s->rssi = rssi;
+  }
+}
+
+static void cb_wait_assoc(WifiStaCtx *s, const uint8_t *mpdu, uint32_t len, int8_t rssi, void *arg) {
+  MgmtWaitCtx *w = (MgmtWaitCtx *)arg;
+  if (w->done || len < 30u) return;
+  uint16_t fc = rd_le16(mpdu);
+  if ((fc & 0x00fcu) != 0x0010u) return;
+  if (memcmp(mpdu + 4, s->sta_mac, 6) != 0 || memcmp(mpdu + 16, s->bssid, 6) != 0) return;
+  w->status = rd_le16(mpdu + 26);
+  w->aid    = rd_le16(mpdu + 28) & 0x3fffu;
+  w->done = true;
+  s->rssi = rssi;
+}
+
+// Parse & decrypt an incoming 802.11 Data frame -> LLC/SNAP eth_type + payload
+static bool decode_rx_data_frame(WifiStaCtx *s, const uint8_t *mpdu, uint32_t len,
+                                 uint16_t *out_eth_type, uint8_t *out_buf, size_t *out_len) {
+  if (len < 32u) return false;
+  uint16_t fc = rd_le16(mpdu);
+  uint16_t ftype = fc & 0x000cu;
+  uint16_t fsub  = (fc >> 4) & 0x0fu;
+  if (ftype != 0x0008u) return false;               // Must be Data
+  if ((fc & 0x0300u) != 0x0200u) return false;      // Must be FromDS=1, ToDS=0
+  if (fsub != 0u && fsub != 8u) return false;       // Data or QoS Data only (skip Null)
+  if (memcmp(mpdu + 10, s->bssid, 6) != 0) return false;
+
+  bool is_mcast = (mpdu[4] & 0x01u) != 0u;
+  if (!is_mcast && memcmp(mpdu + 4, s->sta_mac, 6) != 0) return false;
+  if (is_mcast && memcmp(mpdu + 16, s->sta_mac, 6) == 0) return false; // Ignore own echoed bcast
+
+  // Duplicate retry filter
+  uint16_t seq_ctrl = rd_le16(mpdu + 22);
+  bool is_retry = (fc & 0x0800u) != 0u;
+  if (is_mcast) {
+    if (is_retry && s->have_rx_seq_m && seq_ctrl == s->last_rx_seq_m) return false;
+    s->last_rx_seq_m = seq_ctrl; s->have_rx_seq_m = true;
+  } else {
+    if (is_retry && s->have_rx_seq_u && seq_ctrl == s->last_rx_seq_u) return false;
+    s->last_rx_seq_u = seq_ctrl; s->have_rx_seq_u = true;
+  }
+
+  bool is_qos = (fsub == 8u);
+  uint32_t hdr_len = is_qos ? 26u : 24u;
+  if (fc & 0x8000u) hdr_len += 4u; // +HTC order
+  if (len <= hdr_len + 8u) return false;
+
+  const uint8_t *llc = NULL;
+  size_t llc_len = 0;
+  uint8_t dec_buf[1700];
+
+  if (fc & 0x4000u) { // Protected (CCMP-128)
+    if (len < hdr_len + 8u + 8u + 8u) return false;
+    const uint8_t *ccmp = mpdu + hdr_len;
+    if (!(ccmp[3] & 0x20u)) return false; // ExtIV must be set for CCMP
+    uint8_t key_id = (uint8_t)((ccmp[3] >> 6) & 0x03u);
+    const uint8_t *key = NULL;
+    if (is_mcast) {
+      if (s->grp_cipher[3] != 0x04u) return false; /* Skip non-CCMP (e.g. TKIP) group multicast frames */
+      if (!s->gtk_valid[key_id]) return false;
+      key = s->gtk[key_id];
+    } else {
+      if (!s->ptk_installed) return false;
+      key = s->tk;
+    }
+
+    uint8_t aad[24];
+    size_t aad_len = is_qos ? 24u : 22u;
+    aad[0] = mpdu[0] & 0x8fu;
+    aad[1] = mpdu[1] & 0xc7u;
+    memcpy(aad + 2, mpdu + 4, 18); // A1, A2, A3
+    aad[20] = mpdu[22] & 0x0fu;
+    aad[21] = 0x00u;
+    if (is_qos) {
+      aad[22] = mpdu[24] & 0x0fu;
+      aad[23] = 0x00u;
+    }
+
+    uint8_t nonce[13];
+    nonce[0] = is_qos ? (mpdu[24] & 0x0fu) : 0x00u;
+    memcpy(nonce + 1, mpdu + 10, 6); // A2 = BSSID
+    nonce[7]  = ccmp[7]; nonce[8]  = ccmp[6]; nonce[9]  = ccmp[5];
+    nonce[10] = ccmp[4]; nonce[11] = ccmp[1]; nonce[12] = ccmp[0];
+
+    size_t cipher_mic_len = len - hdr_len - 8u;
+    if (cipher_mic_len > sizeof(dec_buf) || cipher_mic_len < 16u) return false;
+    if (!aes128_ccm_decrypt(key, nonce, aad, aad_len, mpdu + hdr_len + 8u, cipher_mic_len, dec_buf)) {
+      s->rx_mic_errs++;
+      return false;
+    }
+    llc = dec_buf;
+    llc_len = cipher_mic_len - 8u;
+  } else {
+    llc = mpdu + hdr_len;
+    llc_len = len - hdr_len;
+  }
+
+  if (llc_len < 8u) return false;
+  if (llc[0] != 0xaa || llc[1] != 0xaa || llc[2] != 0x03 ||
+      llc[3] != 0x00 || llc[4] != 0x00 || llc[5] != 0x00) return false;
+
+  *out_eth_type = rd_be16(llc + 6);
+  size_t plen = llc_len - 8u;
+  if (plen > 1600u) return false;
+  memcpy(out_buf, llc + 8, plen);
+  *out_len = plen;
+  return true;
+}
+
+static bool extract_gtk_from_kdes(const uint8_t *kdes, size_t len, uint8_t *out_kid, uint8_t out_gtk[16]) {
+  size_t o = 0;
+  while (o + 2u <= len) {
+    uint8_t tag = kdes[o];
+    if (tag == 0xdd && o + 2u <= len) {
+      uint8_t klen = kdes[o + 1u];
+      if (o + 2u + klen > len) break;
+      const uint8_t *v = kdes + o + 2u;
+      if (klen >= 22u && v[0] == 0x00 && v[1] == 0x0f && v[2] == 0xac && v[3] == 0x01) {
+        *out_kid = v[4] & 0x03u;
+        memcpy(out_gtk, v + 6, 16);
+        return true;
+      }
+      o += 2u + klen;
+    } else if (tag == 0xdd) {
+      break;
+    } else if (tag == 0x00) {
+      break;
+    } else {
+      uint8_t ilen = kdes[o + 1u];
+      if (o + 2u + ilen > len) break;
+      o += 2u + ilen;
+    }
+  }
+  return false;
+}
+
+static bool verify_eapol_mic(const uint8_t kck[16], const uint8_t *eapol, size_t eapol_len) {
+  if (eapol_len < 99u || eapol_len > 1024u) return false;
+  uint8_t copy[1024];
+  memcpy(copy, eapol, eapol_len);
+  memset(copy + 81, 0, 16);
+  uint8_t hmac[20];
+  CCHmac(kCCHmacAlgSHA1, kck, 16u, copy, eapol_len, hmac);
+  return memcmp(hmac, eapol + 81, 16) == 0;
+}
+
+typedef struct {
+  bool got_m1;
+  bool got_m3;
+  uint8_t snonce[32];
+} HandshakeCtx;
+
+static void cb_wpa2_4way(WifiStaCtx *s, const uint8_t *mpdu, uint32_t len, int8_t rssi, void *arg) {
+  HandshakeCtx *hs = (HandshakeCtx *)arg;
+  uint16_t eth = 0; uint8_t pay[1600]; size_t plen = 0;
+  if (!decode_rx_data_frame(s, mpdu, len, &eth, pay, &plen)) return;
+  if (eth != 0x888eu || plen < 99u) return;
+  if (pay[1] != 0x03u || pay[4] != 0x02u) return; // EAPOL-Key, RSN
+  uint16_t body_len = rd_be16(pay + 2);
+  size_t eapol_len = 4u + body_len;
+  if (eapol_len > plen) return;
+
+  uint16_t ki = rd_be16(pay + 5);
+  const uint8_t *replay = pay + 9;
+  const uint8_t *anonce = pay + 17;
+  uint16_t kd_len = rd_be16(pay + 97);
+  s->rssi = rssi;
+
+  // Message 1/4: Pairwise(0x0008)=1, Ack(0x0080)=1, MIC(0x0100)=0
+  if ((ki & 0x0188u) == 0x0088u) {
+    if (!hs->got_m1) {
+      arc4random_buf(hs->snonce, 32);
+      uint8_t ptk[48];
+      wpa2_prf384(s->pmk, s->bssid, s->sta_mac, anonce, hs->snonce, ptk);
+      memcpy(s->kck, ptk, 16);
+      memcpy(s->kek, ptk + 16, 16);
+      memcpy(s->tk,  ptk + 32, 16);
+      hs->got_m1 = true;
+    }
+    uint8_t m2[99 + 22];
+    memset(m2, 0, sizeof(m2));
+    m2[0] = 0x01u; m2[1] = 0x03u;
+    wr_be16(m2 + 2, (uint16_t)(95u + 22u));
+    m2[4] = 0x02u;
+    wr_be16(m2 + 5, (uint16_t)(0x0108u | (ki & 0x0007u))); // MIC | Pairwise | same ver
+    wr_be16(m2 + 7, 0x0000u);
+    memcpy(m2 + 9, replay, 8);
+    memcpy(m2 + 17, hs->snonce, 32);
+    wr_be16(m2 + 97, 22u);
+    memcpy(m2 + 99, s->sta_rsn_ie, 22);
+    uint8_t hmac[20];
+    CCHmac(kCCHmacAlgSHA1, s->kck, 16u, m2, sizeof(m2), hmac);
+    memcpy(m2 + 81, hmac, 16);
+    (void)sta_send_data_frame(s, s->bssid, 0x888eu, m2, sizeof(m2), false);
+    printf("  [4-way] RX M1/4 -> TX M2/4 (ver=%u)\n", (unsigned)(ki & 7u));
+    return;
+  }
+
+  // Message 3/4: Pairwise(0x0008)=1, Ack(0x0080)=1, MIC(0x0100)=1, Secure(0x0200)=1
+  if (hs->got_m1 && (ki & 0x0388u) == 0x0388u) {
+    if (!verify_eapol_mic(s->kck, pay, eapol_len)) {
+      fprintf(stderr, "  [4-way] WARN: M3/4 MIC mismatch (wrong passphrase?)\n");
+      return;
+    }
+    if ((ki & 0x1000u) && kd_len >= 24u && 99u + kd_len <= eapol_len) {
+      uint8_t unwrapped[520]; size_t ulen = 0;
+      if (rfc3394_aes_unwrap(s->kek, pay + 99, kd_len, unwrapped, &ulen)) {
+        uint8_t kid = 0, gtk[16];
+        if (extract_gtk_from_kdes(unwrapped, ulen, &kid, gtk)) {
+          memcpy(s->gtk[kid], gtk, 16);
+          s->gtk_valid[kid] = true;
+          s->gtk_active_id = kid;
+        }
+      }
+    }
+    // Send M4/4 unencrypted BEFORE installing PTK
+    uint8_t m4[99];
+    memset(m4, 0, sizeof(m4));
+    m4[0] = 0x01u; m4[1] = 0x03u;
+    wr_be16(m4 + 2, 95u);
+    m4[4] = 0x02u;
+    wr_be16(m4 + 5, (uint16_t)(0x0308u | (ki & 0x0007u))); // Secure | MIC | Pairwise | ver
+    memcpy(m4 + 9, replay, 8);
+    uint8_t hmac[20];
+    CCHmac(kCCHmacAlgSHA1, s->kck, 16u, m4, sizeof(m4), hmac);
+    memcpy(m4 + 81, hmac, 16);
+    (void)sta_send_data_frame(s, s->bssid, 0x888eu, m4, sizeof(m4), false);
+
+    s->ptk_installed = true;
+    s->tx_pn = 0;
+    hs->got_m3 = true;
+    printf("  [4-way] RX M3/4 (MIC OK, GTK id=%u valid=%u) -> TX M4/4, PTK/GTK installed!\n",
+           (unsigned)s->gtk_active_id, s->gtk_valid[s->gtk_active_id] ? 1u : 0u);
+  }
+}
+
+typedef struct {
+  uint32_t   xid;
+  uint8_t    expect_msg;
+  bool       got;
+  DhcpParsed res;
+} DhcpWaitCtx;
+
+static void cb_wait_dhcp(WifiStaCtx *s, const uint8_t *mpdu, uint32_t len, int8_t rssi, void *arg) {
+  DhcpWaitCtx *dw = (DhcpWaitCtx *)arg;
+  uint16_t eth = 0; uint8_t pay[1600]; size_t plen = 0;
+  if (!decode_rx_data_frame(s, mpdu, len, &eth, pay, &plen)) return;
+  if (rssi > -115) s->rssi = rssi;
+  if (eth == 0x0806u) {
+    sta_handle_arp(s, pay, plen);
+  } else if (eth == 0x0800u && !dw->got) {
+    DhcpParsed parsed;
+    if (parse_dhcp_ip_pkt(pay, plen, dw->xid, s->sta_mac, &parsed) && parsed.msg_type == dw->expect_msg) {
+      dw->res = parsed;
+      dw->got = true;
+    }
+  }
+}
+
+static void handle_group_rekey(WifiStaCtx *s, const uint8_t *pay, size_t plen) {
+  if (plen < 99u || pay[1] != 0x03u || pay[4] != 0x02u) return;
+  uint16_t body_len = rd_be16(pay + 2);
+  size_t eapol_len = 4u + body_len;
+  if (eapol_len > plen) return;
+  uint16_t ki = rd_be16(pay + 5);
+  // Group Key Msg 1/2: Pairwise=0, Ack=1, MIC=1, Secure=1, EncryptedKeyData=1
+  if ((ki & 0x1388u) != 0x1380u) return;
+  if (!verify_eapol_mic(s->kck, pay, eapol_len)) return;
+  uint16_t kd_len = rd_be16(pay + 97);
+  if (kd_len >= 24u && 99u + kd_len <= eapol_len) {
+    uint8_t unwrapped[520]; size_t ulen = 0;
+    if (rfc3394_aes_unwrap(s->kek, pay + 99, kd_len, unwrapped, &ulen)) {
+      uint8_t kid = 0, gtk[16];
+      if (extract_gtk_from_kdes(unwrapped, ulen, &kid, gtk)) {
+        memcpy(s->gtk[kid], gtk, 16);
+        s->gtk_valid[kid] = true;
+        s->gtk_active_id = kid;
+        s->rekeys++;
+      }
+    }
+  }
+  uint8_t g2[99];
+  memset(g2, 0, sizeof(g2));
+  g2[0] = 0x01u; g2[1] = 0x03u;
+  wr_be16(g2 + 2, 95u);
+  g2[4] = 0x02u;
+  wr_be16(g2 + 5, (uint16_t)(0x0300u | (ki & 0x0007u))); // Secure | MIC | Group | ver
+  memcpy(g2 + 9, pay + 9, 8);
+  uint8_t hmac[20];
+  CCHmac(kCCHmacAlgSHA1, s->kck, 16u, g2, sizeof(g2), hmac);
+  memcpy(g2 + 81, hmac, 16);
+  (void)sta_send_data_frame(s, s->bssid, 0x888eu, g2, sizeof(g2), true);
+}
+
+static void cb_data_plane(WifiStaCtx *s, const uint8_t *mpdu, uint32_t len, int8_t rssi, void *arg) {
+  (void)arg;
+  uint16_t eth = 0; uint8_t pay[1600]; size_t plen = 0;
+  if (!decode_rx_data_frame(s, mpdu, len, &eth, pay, &plen)) return;
+  if (rssi > -115) s->rssi = rssi;
+  if (eth == 0x0806u) {
+    sta_handle_arp(s, pay, plen);
+  } else if (eth == 0x888eu) {
+    handle_group_rekey(s, pay, plen);
+  } else if (eth == 0x0800u && plen >= 20u && (pay[0] >> 4) == 4u) {
+    uint32_t dst_ip = rd_be32(pay + 16);
+    if (s->utun_fd >= 0 && (dst_ip == s->our_ip || dst_ip == 0xffffffffu || (dst_ip & 0xf0000000u) == 0xe0000000u)) {
+      uint8_t utun_pkt[4 + 1600];
+      wr_be32(utun_pkt, (uint32_t)AF_INET);
+      memcpy(utun_pkt + 4, pay, plen);
+      if (write(s->utun_fd, utun_pkt, 4u + plen) > 0) s->rx_ip_pkts++;
+    }
+  }
+}
+
+static void *utun_reader_thread(void *arg) {
+  WifiStaCtx *s = (WifiStaCtx *)arg;
+  uint8_t buf[4 + TX_MAX_FRAME];
+  while (!g_stop) {
+    struct pollfd pfd = { .fd = s->utun_fd, .events = POLLIN, .revents = 0 };
+    int rc = poll(&pfd, 1, 200);
+    if (rc <= 0 || !(pfd.revents & POLLIN)) continue;
+    ssize_t n = read(s->utun_fd, buf, sizeof(buf));
+    if (n <= 4) continue;
+    uint32_t af = rd_be32(buf);
+    if (af != (uint32_t)AF_INET) continue;
+    size_t ip_len = (size_t)(n - 4);
+    if (ip_len < 20u || ip_len > TX_MAX_FRAME) continue;
+
+    pthread_mutex_lock(&s->tx_mu);
+    uint32_t next = (s->tx_head + 1u) % TX_RING_SLOTS;
+    if (next != s->tx_tail) {
+      s->tx_ring[s->tx_head].len = (uint16_t)ip_len;
+      memcpy(s->tx_ring[s->tx_head].data, buf + 4, ip_len);
+      s->tx_head = next;
+    }
+    pthread_mutex_unlock(&s->tx_mu);
+  }
+  return NULL;
+}
+
+static void drain_tx_ring(WifiStaCtx *s) {
+  for (int burst = 0; burst < 8; ++burst) {
+    uint8_t ip[TX_MAX_FRAME];
+    uint16_t len = 0;
+    pthread_mutex_lock(&s->tx_mu);
+    if (s->tx_tail != s->tx_head) {
+      len = s->tx_ring[s->tx_tail].len;
+      memcpy(ip, s->tx_ring[s->tx_tail].data, len);
+      s->tx_tail = (s->tx_tail + 1u) % TX_RING_SLOTS;
+    }
+    pthread_mutex_unlock(&s->tx_mu);
+    if (len == 0u) break;
+
+    uint32_t dst_ip = rd_be32(ip + 16);
+    uint8_t dst_mac[6];
+    if (dst_ip == 0xffffffffu || (dst_ip & ~s->netmask) == ~s->netmask) {
+      memset(dst_mac, 0xff, 6);
+    } else if ((dst_ip & 0xf0000000u) == 0xe0000000u) {
+      dst_mac[0] = 0x01; dst_mac[1] = 0x00; dst_mac[2] = 0x5e;
+      dst_mac[3] = (uint8_t)((dst_ip >> 16) & 0x7fu);
+      dst_mac[4] = (uint8_t)((dst_ip >> 8) & 0xffu);
+      dst_mac[5] = (uint8_t)(dst_ip & 0xffu);
+    } else {
+      uint32_t next_hop = ((dst_ip & s->netmask) == (s->our_ip & s->netmask)) ? dst_ip : s->gw_ip;
+      if (!arp_lookup(s, next_hop, dst_mac)) {
+        static const uint8_t kZero[6] = {0};
+        sta_send_arp(s, 1u, kZero, next_hop);
+        if (s->have_gw_mac) memcpy(dst_mac, s->gw_mac, 6);
+        else continue;
+      }
+    }
+    if (sta_send_data_frame(s, dst_mac, 0x0800u, ip, len, s->ptk_installed) == 0) {
+      s->tx_ip_pkts++;
+    }
+  }
+}
+
+static void usage(void) {
+  fprintf(stderr,
+          "Usage: firefly-wifi-sta --ssid=<SSID> [--psk=<PASS> | --psk-env=<VAR>] "
+          "[--channel=<CH>] [--timeout=<SEC>] [--no-utun]\n");
+}
+
+int main(int argc, char **argv) {
+  signal(SIGINT, on_signal);
+  signal(SIGTERM, on_signal);
+  signal(SIGPIPE, SIG_IGN);
+  setvbuf(stdout, NULL, _IONBF, 0);
+
+  WifiStaCtx s;
+  memset(&s, 0, sizeof(s));
+  s.utun_fd = -1;
+  strlcpy(s.state_str, "init", sizeof(s.state_str));
+  pthread_mutex_init(&s.tx_mu, NULL);
+
+  uint8_t hint_ch = 0;
+  uint32_t max_run_sec = 0;
+  bool no_utun = false;
+
+  for (int i = 1; i < argc; ++i) {
+    if (strncmp(argv[i], "--ssid=", 7) == 0) {
+      strlcpy(s.ssid, argv[i] + 7, sizeof(s.ssid));
+    } else if (strncmp(argv[i], "--psk=", 6) == 0) {
+      strlcpy(s.psk, argv[i] + 6, sizeof(s.psk));
+    } else if (strncmp(argv[i], "--psk-env=", 10) == 0) {
+      const char *v = getenv(argv[i] + 10);
+      if (v) strlcpy(s.psk, v, sizeof(s.psk));
+    } else if (strncmp(argv[i], "--channel=", 10) == 0) {
+      hint_ch = (uint8_t)strtoul(argv[i] + 10, NULL, 10);
+    } else if (strncmp(argv[i], "--timeout=", 10) == 0) {
+      max_run_sec = (uint32_t)strtoul(argv[i] + 10, NULL, 10);
+    } else if (strcmp(argv[i], "--no-utun") == 0) {
+      no_utun = true;
+    } else {
+      usage();
+      return 2;
+    }
+  }
+  if (s.ssid[0] == '\0') { usage(); return 2; }
+
+  // Attach configd bootstrap once so SCDynamicStore DNS works cleanly under PID 1 / ADB
+  if (!no_utun && !getenv("FIREFLY_WIFISTA_BS") && geteuid() == 0) {
+    if (attach_configd_bootstrap()) {
+      setenv("FIREFLY_WIFISTA_BS", "1", 1);
+      execv(argv[0], argv);
+    }
+  }
+
+  printf("=== Firefly RK3588S RTL8821CU Native macOS Sequoia Wi-Fi STA ===\n");
+  s.wl_fd = open("/dev/rkwireless", O_RDWR);
+  if (s.wl_fd < 0) { perror("open(/dev/rkwireless)"); return 1; }
+  if (ioctl(s.wl_fd, FIREFLY_WL_IOC_INFO, &s.info) != 0 ||
+      s.info.magic != FIREFLY_WL_MAGIC || !s.info.ready ||
+      s.info.usb_vid != 0x0bdau || s.info.usb_pid != 0xc820u) {
+    fprintf(stderr, "FAIL: /dev/rkwireless RTL8821CU (0bda:c820) not ready\n");
+    close(s.wl_fd);
+    return 2;
+  }
+  s.ep_in   = s.info.wl_bulk_in_ep;
+  s.ep_mgmt = s.info.wl_bulk_out_ep[0];
+  s.ep_data = (s.info.wl_bulk_out_cnt >= 3) ? s.info.wl_bulk_out_ep[2] :
+              (s.info.wl_bulk_out_cnt >= 2) ? s.info.wl_bulk_out_ep[1] : s.info.wl_bulk_out_ep[0];
+
+  // Stage 1: Radio Power-On, EFUSE, Firmware v24.11 & 5-Table PHY Calibration
+  bt_pre_reset_for_coex(s.wl_fd, &s.info);
+  if (rtw8821cu_mac_power_on(s.wl_fd) != 0) { fprintf(stderr, "FAIL: mac_power_on\n"); return 3; }
+  s.sys_cfg1 = rtw_read32(s.wl_fd, 0x00f0);
+  uint8_t phys_ef[512], log_ef[512];
+  if (rtw8821cu_read_efuse(s.wl_fd, phys_ef, log_ef) != 0 || rd_le16(log_ef) != 0x8129u) {
+    fprintf(stderr, "FAIL: efuse read\n"); return 4;
+  }
+  memcpy(s.sta_mac, log_ef + 0x107u, 6);
+  if (((s.sta_mac[0] & s.sta_mac[1] & s.sta_mac[2] & s.sta_mac[3] & s.sta_mac[4] & s.sta_mac[5]) == 0xffu) ||
+      ((s.sta_mac[0] | s.sta_mac[1] | s.sta_mac[2] | s.sta_mac[3] | s.sta_mac[4] | s.sta_mac[5]) == 0x00u)) {
+    memcpy(s.sta_mac, log_ef + 0x11au, 6);
+  }
+  s.xtal_cap = log_ef[0x0b9u];
+  s.rfe_opt  = (uint8_t)(log_ef[0x0cau] & 0x1fu);
+
+  if (rtw8821cu_download_and_boot_fw(s.wl_fd, s.ep_mgmt, &s.fw_ver, &s.fw_sub, &s.mcufw_ctrl) != 0) {
+    fprintf(stderr, "FAIL: firmware boot\n"); return 5;
+  }
+  if (rtw8821cu_mac_init_full(s.wl_fd, s.info.wl_bulk_out_cnt, s.sta_mac) != 0) {
+    fprintf(stderr, "FAIL: mac_init_full\n"); return 6;
+  }
+  s.rctx.rfe_option = s.rfe_opt;
+  s.rctx.xtal_cap   = s.xtal_cap;
+  s.rctx.cut_ver    = (uint8_t)((s.sys_cfg1 >> 12) & 0x0fu);
+  s.rctx.wlg_at_btg = (s.rfe_opt == 2u || s.rfe_opt == 4u || s.rfe_opt == 6u);
+  rtw8821cu_phy_set_param(s.wl_fd, &s.rctx);
+  update_kernel_wl_state(&s);
+  printf("[1/6] RTL8821CU Radio Ready: fw=v%u.%u mcufw=0x%04x phy_writes=%u RF00=0x%05x ep=[in:0x%02x,mgmt:0x%02x,data:0x%02x]\n",
+         s.fw_ver, s.fw_sub, s.mcufw_ctrl, s.rctx.phy_writes, s.rctx.rf00, s.ep_in, s.ep_mgmt, s.ep_data);
+
+  // Drain stale RX FIFO
+  for (int d = 0; d < 8; ++d) {
+    uint8_t tmp[512]; uint16_t act = 0; uint32_t cc = 0;
+    wl_pipe(s.wl_fd, s.ep_in, 64, tmp, 512, 4, &act, &cc);
+    if (act == 0u) break;
+  }
+
+  // Stage 2: Scan for target SSID
+  strlcpy(s.state_str, "scanning", sizeof(s.state_str));
+  write_sta_status_json(&s);
+
+  static const uint8_t kAllCh[22] = { 36,40,44,48,149,153,157,161,165, 1,6,11,2,3,4,5,7,8,9,10,12,13 };
+  ScanTargetCtx sc = { .found = false, .tuned_ch = 0 };
+  for (int pass = 0; pass < 2 && !sc.found && !g_stop; ++pass) {
+    if (hint_ch != 0u) {
+      sc.tuned_ch = hint_ch;
+      rtw8821cu_set_channel(s.wl_fd, &s.rctx, hint_ch);
+      sta_send_probe_req(&s, hint_ch, s.ssid);
+      uint64_t end = now_us() + 400000ULL;
+      while (now_us() < end && !sc.found && !g_stop) rtw_poll_rx_once(&s, 15, cb_scan_target, &sc);
+    }
+    if (sc.found) break;
+    for (size_t i = 0; i < sizeof(kAllCh) && !sc.found && !g_stop; ++i) {
+      uint8_t ch = kAllCh[i];
+      sc.tuned_ch = ch;
+      rtw8821cu_set_channel(s.wl_fd, &s.rctx, ch);
+      sta_send_probe_req(&s, ch, s.ssid);
+      uint64_t end = now_us() + 140000ULL;
+      while (now_us() < end && !sc.found && !g_stop) rtw_poll_rx_once(&s, 15, cb_scan_target, &sc);
+    }
+  }
+  if (!sc.found) {
+    fprintf(stderr, "FAIL [2/6]: Target AP not found on 2.4/5 GHz\n");
+    rtw8821cu_coex_restore_bt_shared(s.wl_fd, &s.rctx);
+    return 7;
+  }
+  printf("[2/6] Target AP Discovered: band=%s ch=%u rssi=%d dBm sec=%s grp_cipher=%02x:%02x:%02x:%02x\n",
+         s.is_5g ? "5GHz" : "2.4GHz", (unsigned)s.channel, (int)s.rssi,
+         s.use_wpa2 ? "WPA2-PSK" : "OPEN",
+         s.grp_cipher[0], s.grp_cipher[1], s.grp_cipher[2], s.grp_cipher[3]);
+
+  if (s.use_wpa2) {
+    if (s.psk[0] == '\0') { fprintf(stderr, "FAIL: AP requires WPA2-PSK (--psk)\n"); return 8; }
+    if (!wpa2_derive_pmk(s.psk, s.ssid, s.pmk)) { fprintf(stderr, "FAIL: PBKDF2 PMK derivation\n"); return 8; }
+  }
+
+  // Program BSSID + tighten RCR to drop unrelated AP & multicast noise (APM|AB|CBSSID_DATA|CBSSID_BCN)
+  rtw8821cu_set_channel(s.wl_fd, &s.rctx, s.channel);
+  for (int i = 0; i < 6; ++i) rtw_write8(s.wl_fd, (uint16_t)(0x0618u + i), s.bssid[i]);
+  rtw_write8(s.wl_fd, 0x0101, 0x00u);   // ENSEC=0 (pure SW crypto)
+  rtw_write16(s.wl_fd, 0x0680, 0x0000u); // REG_SECCFG=0
+  rtw_write32(s.wl_fd, 0x0608, 0xf40062cau);
+  sta_send_deauth(&s, 3u);
+  usleep(50000);
+
+  // Stage 3: 802.11 Open System Authentication
+  strlcpy(s.state_str, "authenticating", sizeof(s.state_str));
+  write_sta_status_json(&s);
+  MgmtWaitCtx aw = {0};
+  for (int attempt = 0; attempt < 6 && !aw.done && !g_stop; ++attempt) {
+    sta_send_auth_req(&s);
+    uint64_t end = now_us() + 450000ULL;
+    while (now_us() < end && !aw.done && !g_stop) rtw_poll_rx_once(&s, 15, cb_wait_auth, &aw);
+  }
+  if (!aw.done || aw.status != 0u) {
+    fprintf(stderr, "FAIL [3/6]: 802.11 Auth failed (done=%u status=%u)\n", (unsigned)aw.done, (unsigned)aw.status);
+    return 9;
+  }
+  printf("[3/6] 802.11 Open System Authentication OK (status=0, rssi=%d dBm)\n", (int)s.rssi);
+
+  // Stage 4: 802.11 Association + WPA2-PSK 4-Way Handshake
+  strlcpy(s.state_str, "associating", sizeof(s.state_str));
+  write_sta_status_json(&s);
+  MgmtWaitCtx asw = {0};
+  for (int attempt = 0; attempt < 6 && !asw.done && !g_stop; ++attempt) {
+    sta_send_assoc_req(&s);
+    uint64_t end = now_us() + 500000ULL;
+    while (now_us() < end && !asw.done && !g_stop) rtw_poll_rx_once(&s, 15, cb_wait_assoc, &asw);
+  }
+  if (!asw.done || asw.status != 0u) {
+    fprintf(stderr, "FAIL [4/6]: 802.11 Assoc failed (done=%u status=%u)\n", (unsigned)asw.done, (unsigned)asw.status);
+    return 10;
+  }
+  s.aid = asw.aid;
+  rtw_write16(s.wl_fd, 0x06a8, (uint16_t)(0xc000u | (s.aid & 0x3fffu)));
+  printf("[4/6] 802.11 Associated OK (AID=%u, rssi=%d dBm)\n", (unsigned)s.aid, (int)s.rssi);
+
+  if (s.use_wpa2) {
+    strlcpy(s.state_str, "wpa2-handshake", sizeof(s.state_str));
+    write_sta_status_json(&s);
+    HandshakeCtx hs;
+    memset(&hs, 0, sizeof(hs));
+    uint64_t end = now_us() + 8000000ULL;
+    while (now_us() < end && !hs.got_m3 && !g_stop) {
+      rtw_poll_rx_once(&s, 15, cb_wpa2_4way, &hs);
+    }
+    if (!hs.got_m3) {
+      fprintf(stderr, "FAIL [4/6]: WPA2-PSK 4-Way Handshake timed out (got_m1=%u)\n", (unsigned)hs.got_m1);
+      sta_send_deauth(&s, 2u);
+      return 11;
+    }
+  }
+
+  // Stage 5: DHCPv4 + Gateway ARP Resolution
+  strlcpy(s.state_str, "dhcp", sizeof(s.state_str));
+  write_sta_status_json(&s);
+  uint32_t xid = arc4random();
+  DhcpWaitCtx dw;
+  memset(&dw, 0, sizeof(dw));
+  dw.xid = xid; dw.expect_msg = 2u; // DHCPOFFER
+  for (int attempt = 0; attempt < 5 && !dw.got && !g_stop; ++attempt) {
+    sta_send_dhcp(&s, 1u, xid, 0u, 0u);
+    uint64_t end = now_us() + 1800000ULL;
+    while (now_us() < end && !dw.got && !g_stop) rtw_poll_rx_once(&s, 15, cb_wait_dhcp, &dw);
+  }
+  if (!dw.got) { fprintf(stderr, "FAIL [5/6]: DHCPDISCOVER timed out\n"); sta_send_deauth(&s, 3u); return 12; }
+
+  DhcpParsed offer = dw.res;
+  memset(&dw, 0, sizeof(dw));
+  dw.xid = xid; dw.expect_msg = 5u; // DHCPACK
+  for (int attempt = 0; attempt < 5 && !dw.got && !g_stop; ++attempt) {
+    sta_send_dhcp(&s, 3u, xid, offer.yiaddr, offer.server_id);
+    uint64_t end = now_us() + 1800000ULL;
+    while (now_us() < end && !dw.got && !g_stop) rtw_poll_rx_once(&s, 15, cb_wait_dhcp, &dw);
+  }
+  if (!dw.got) { fprintf(stderr, "FAIL [5/6]: DHCPREQUEST timed out\n"); sta_send_deauth(&s, 3u); return 13; }
+
+  s.our_ip         = dw.res.yiaddr;
+  s.netmask        = dw.res.netmask;
+  s.gw_ip          = dw.res.router;
+  s.dns_ip         = dw.res.dns;
+  s.dhcp_server_ip = dw.res.server_id;
+  s.lease_sec      = dw.res.lease_sec;
+
+  // Resolve Gateway MAC via ARP
+  for (int attempt = 0; attempt < 5 && !s.have_gw_mac && !g_stop; ++attempt) {
+    static const uint8_t kZero[6] = {0};
+    sta_send_arp(&s, 1u, kZero, s.gw_ip);
+    uint64_t end = now_us() + 500000ULL;
+    while (now_us() < end && !s.have_gw_mac && !g_stop) rtw_poll_rx_once(&s, 15, cb_data_plane, NULL);
+  }
+
+  char ip_s[20], mask_s[20], gw_s[20], dns_s[20];
+  fmt_ip(s.our_ip, ip_s); fmt_ip(s.netmask, mask_s);
+  fmt_ip(s.gw_ip, gw_s);  fmt_ip(s.dns_ip, dns_s);
+  printf("[5/6] DHCPv4 Lease OK: ip=%s mask=%s gw=%s dns=%s lease=%us gw_arp=%u\n",
+         ip_s, mask_s, gw_s, dns_s, s.lease_sec, s.have_gw_mac ? 1u : 0u);
+
+  // Stage 6: Open Native XNU utun, Configure Route/DNS & Enter Full-Duplex Bridge Loop
+  pthread_t utun_thr;
+  bool thr_started = false;
+  if (!no_utun) {
+    s.utun_fd = open_utun_interface(s.utun_name, sizeof(s.utun_name));
+    if (s.utun_fd < 0) { perror("open_utun_interface"); sta_send_deauth(&s, 3u); return 14; }
+    configure_wifi_utun_and_dns(&s);
+    if (pthread_create(&utun_thr, NULL, utun_reader_thread, &s) == 0) thr_started = true;
+    printf("[6/6] Wi-Fi STA ONLINE on %s (ip=%s -> gw=%s, dns=%s, sc_dns_ok=%d)\n",
+           s.utun_name, ip_s, gw_s, dns_s, s.sc_dns_ok);
+  }
+
+  strlcpy(s.state_str, "connected", sizeof(s.state_str));
+  write_sta_status_json(&s);
+
+  uint64_t t_start = now_us();
+  uint64_t last_stat = t_start;
+  uint64_t last_ka   = t_start;
+  while (!g_stop) {
+    drain_tx_ring(&s);
+
+    bool tx_pending = false;
+    pthread_mutex_lock(&s.tx_mu);
+    tx_pending = (s.tx_head != s.tx_tail);
+    pthread_mutex_unlock(&s.tx_mu);
+
+    rtw_poll_rx_once(&s, tx_pending ? 8u : 20u, cb_data_plane, NULL);
+
+    uint64_t now = now_us();
+    if (now - last_ka >= 20000000ULL) {
+      sta_send_null_keepalive(&s);
+      last_ka = now;
+    }
+    if (now - last_stat >= 2000000ULL) {
+      write_sta_status_json(&s);
+      last_stat = now;
+    }
+    if (max_run_sec > 0u && (now - t_start) >= (uint64_t)max_run_sec * 1000000ULL) break;
+  }
+
+  strlcpy(s.state_str, "disconnected", sizeof(s.state_str));
+  write_sta_status_json(&s);
+  sta_send_deauth(&s, 3u);
+  rtw8821cu_coex_restore_bt_shared(s.wl_fd, &s.rctx);
+  if (thr_started) pthread_join(utun_thr, NULL);
+  if (s.utun_fd >= 0) close(s.utun_fd);
+  close(s.wl_fd);
+  return 0;
+}
