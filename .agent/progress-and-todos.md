@@ -6,7 +6,7 @@
 
 ---
 
-## 1. Consolidated Milestone Summary (Probes 1–277)
+## 1. Consolidated Milestone Summary (Probes 1–279)
 
 | Stage / Probes | Milestone Summary | Key Verified Metrics |
 | --- | --- | --- |
@@ -21,6 +21,7 @@
 | **Probes 270–274** | 64 位 Dual-Arena (`0x1fffffffffULL`) 与 `cdevsw` 次设备复用 | 突破 32 槽上限（Arena 0 `0x31400000` + Arena 1 `0x31500000+`）、零新 major 复用（`0x3e/0x3d/0x3c:1`）、**37/37** `/dev/rk*`、**39/39** `sysctl`、**56 款**应用、**168** 框架、**92/92** `FAILS=0`（已推 `origin/main` `626455c`） |
 | **Probe 275** | 第 38 路 `Rk3588GicTmrWdt64` (`/dev/rkgictmr64`, `0x3b:1`) + 第 57 款 `FireflyGicTmr64Studio.app` (172 框架) + 94/94 回归 | **38/38** `/dev/rk*`、**40/40** `sysctl`、**57 款**应用、**172** 框架、**94/94** `FAILS=0` |
 | **Probe 276–277 (OHCI1 快路径 + 高速自动连网 Wi-Fi STA)** | 内核 `v277`（`129,892,352 B` 零膨胀 + 248 槽 PAC 对齐）：`Rk3588Wireless.cpp` OHCI 1.0a §5.2.7.1.2 `SF` 停表 + §6.4.2.5 空闲 ED 零等待快路径 + `FireflyHid` 礼让 + `cc=3` 翻转自动重试；`firefly-wifi-sta` 硬件 USB RX 聚合 (`0x0603`) + 实时速率遥测 + 开机免命令自动连网；`FireflyWireless.app` 顶栏 STA 状态集成 | 根除 OHCI1 锁死（实测 30 分钟连续在线 `0%` 丢包）；HTTPS 实测从 `44.4 KB/s` 暴涨 **7.4× 至 `330.1 KB/s` (`2.64 Mbps`, `0.768 s`)**，网关延迟 **`min 3.15 ms` / `avg 4.56 ms`**，`tx_errs=0`、`rx_mic_errs=0`、`rx_crc_errs=0`，`16/16` `./firefly.sh doctor` 全绿 |
+| **Probe 278–279 (EHCI1 480 Mbps 零 IAAD + 802.11ac VHT 256-QAM 物理层全速释放)** | 冻结零膨胀内核 `v279`（`129,892,352 B` exact + 248 槽 PAC 对齐）：`Rk3588Wireless.cpp` 新增 `EHCI1 @ 0xfc880000` 480 Mbps 高速异步调度引擎 + 零 IAAD 持久 3-QH Bulk 环 + 16 KiB `FIREFLY_WL_IOC_PIPE_PTR` 指针直传 + 安全回退 OHCI1；`firefly-wifi-sta` 集成 2-call 批处理 CommonCrypto AES-128-CCM、802.11n/ac HT/VHT + WMM QoS + 64 槽 Block-Ack 重排缓冲（`40 ms` 超时 + `RCR BIT_ACF` 直收 BAR）、纯 TCP ACK 批量合并、修复 RTL8821C `rx_ldpc=false` VHT 能力位与 `MAC -> BB -> AGC -> AGC_BTG -> RF_A` 加载顺序及 `5 KiB / 256 µs` RX 聚合（`0x0805`） | 接收信号暴涨 **`+29 dB`（`-78..-81 dBm -> -48..-59 dBm`）**，解锁 **99.9%+ 802.11ac VHT1SS MCS6–8（`0x32–0x34`, 256-QAM）**；公网 HTTPS 吞吐再飙升 **6.1–6.8×**：单流镜像 **`1.90 MB/s` (`15.24 Mbps`，峰值 `2.24 MB/s` / `17.91 Mbps`)**、双流并发 **`2.01 MB/s` (`16.06 Mbps`)**、Cloudflare 5MB **`1.32 MB/s` (`10.58 Mbps`, `3.78 s`)**、实时 PHY 峰值 **`20.06 Mbps`**、网关延迟 **`min 1.83–2.07 ms`**；`26,904` 次 EHCI1 传输 `0` USB 错误、`0` MIC/CRC/TX 错误、`0` TCP RTO |
 
 > 完整逐轮技术参数、CDHash、SHA-256 与日志路径见 `.agent/history-probes.md`、`inventory/INDEX.md` 与 `inventory/SHA256SUMS`。
 
@@ -30,8 +31,8 @@
 
 1. **U 盘 `IOBlockStorageDevice` 接入（Finder / DiskArbitration 自动挂载）**：
    - 将现有 `Rk3588UsbHost`（`/dev/usb_disk0`）向上桥接至 macOS `IOBlockStorageDevice` / `IOMedia`，支持外接 U 盘在 Finder 自动挂载读写（待连接实体 U 盘后实机验证）。
-2. **Wi-Fi STA 吞吐与桌面集成进阶（核心联网与 30 分钟长稳已验证）**：
-   - `firefly-wifi-sta` 已具备 `--config` (`0600`)、`--status`、自动重连与 30 分钟连续 5 GHz WPA2-PSK 零丢包能力；后续可探索 OHCI1 多 TD 链式 RX 或 EHCI1 高速切换以进一步突破单包吞吐，并接入 `FireflyWireless.app` 图形连接入口。
+2. **Wi-Fi STA 物理层 80 MHz IQK 与图形连接入口进阶（EHCI1 480 Mbps + 802.11ac VHT 256-QAM 已达成）**：
+   - `firefly-wifi-sta` 已实现 EHCI1 480 Mbps 零 IAAD 持久 QH + 802.11ac VHT20 256-QAM (`15–20 Mbps` 实测、`0` USB 错误、`0` RTO) + 开机免命令自动连网；后续可进一步补齐 RTL8821C 固件 H2C Offload IQK 以解锁 80 MHz 433.3 Mbps 宽带 VHT，并在 `FireflyWireless.app` 中集成图形密码连接面板。
 3. **存储与构建收敛评估**：
    - 按 `.agent/consolidation-plan.md` 评估 `inputs/macos-15.8.3/` 中 `ota/` 与 `SharedSupport.dmg`（各 15 GiB）是否仅保留一份或冷备至外部存储。
 

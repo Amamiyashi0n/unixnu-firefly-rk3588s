@@ -100,11 +100,26 @@ typedef struct FireflyWlStateUpdate {
   uint16_t wl_fw_subver;
 } FireflyWlStateUpdate;
 
+typedef struct FireflyWlPipePtrReq {
+  uint64_t user_buf;         /* in: userland buffer pointer (up to 16384 B) */
+  uint32_t len;              /* in: transfer length (0..16384) */
+  uint32_t actual_len;       /* out: bytes transferred */
+  uint32_t timeout_ms;       /* in: timeout in ms */
+  uint32_t status;           /* out: OHCI CC or EHCI qTD status (0 = OK, 0xf = NAK timeout) */
+  uint16_t mps;              /* in: max packet size (0 = auto: 512 HS / 64 FS) */
+  uint8_t  addr;             /* in: 0 -> default 4 */
+  uint8_t  ep;               /* in: endpoint address */
+} FireflyWlPipePtrReq;
+
+#define FIREFLY_WL_MAX_PIPE16_BYTES 16384u
+
 #define FIREFLY_WL_IOC_INFO      (0x40000000UL | ((sizeof(FireflyWlInfo) & 0x1fffUL) << 16) | ('W' << 8) | 1UL)
 #define FIREFLY_WL_IOC_CTRL      (0xc0000000UL | ((sizeof(FireflyWlCtrlReq) & 0x1fffUL) << 16) | ('W' << 8) | 2UL)
 #define FIREFLY_WL_IOC_PIPE      (0xc0000000UL | ((sizeof(FireflyWlPipeReq) & 0x1fffUL) << 16) | ('W' << 8) | 3UL)
 #define FIREFLY_WL_IOC_SET_STATE (0x80000000UL | ((sizeof(FireflyWlStateUpdate) & 0x1fffUL) << 16) | ('W' << 8) | 4UL)
 #define FIREFLY_WL_IOC_RESET_TOG (0x20000000UL | ('W' << 8) | 5UL)
+#define FIREFLY_WL_IOC_SET_HS    (0xc0000000UL | ((sizeof(uint32_t) & 0x1fffUL) << 16) | ('W' << 8) | 6UL)
+#define FIREFLY_WL_IOC_PIPE_PTR  (0xc0000000UL | ((sizeof(FireflyWlPipePtrReq) & 0x1fffUL) << 16) | ('W' << 8) | 7UL)
 
 void firefly_wireless_start(void);
 void firefly_wireless_register_dev(void);

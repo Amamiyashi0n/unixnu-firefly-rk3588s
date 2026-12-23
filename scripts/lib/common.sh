@@ -18,9 +18,9 @@ FIREFLY_CLT_BIN="${FIREFLY_CLT_BIN:-/opt/unixnu-linux/CommandLineTools/usr/bin}"
 FIREFLY_SDK_STUBS="$REPO_ROOT/build/sequoia-metal/sdk-stubs"
 
 # Frozen Prelinked Kernel Invariants (Probe 277 OHCI1 zero-wait fastpath baseline: 0 B g_io_map growth)
-FROZEN_KERNEL_REL="build/sequoia-xnu/arm64-fileset/24H241-soft-pauth-apfs-v277.macho"
-FROZEN_KERNEL_ORIG_SHA256="7fac8ea46f6a04150e7497b91e73f7741a294a8af38fa9f4b9d754f0a6a0d78d"
-FROZEN_KERNEL_TRANSLATED_SHA256="c3202da445ba059fe2798a7bb468acb2c19864b7d2fff5181656f32fc432625b"
+FROZEN_KERNEL_REL="build/sequoia-xnu/arm64-fileset/24H241-soft-pauth-apfs-v279.macho"
+FROZEN_KERNEL_ORIG_SHA256="93c91dbb244c080f6d4ddf0e138409f369dcb8ea2c745d54709a6abf2277d913"
+FROZEN_KERNEL_TRANSLATED_SHA256="361b6182dac7c5932acd478198d4151895a6d563f4984d3febdc727a019b1bdf"
 FROZEN_ADT_BYTES=14860
 
 AGENT_FILES=(

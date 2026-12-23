@@ -64,6 +64,7 @@ const char __attribute__((section("__DATA_CONST,__const"))) kWlStrFail[]  = "rk3
 const char __attribute__((section("__DATA_CONST,__const"))) kWlStrProbe[] = "rk3588-wireless: RTL8821CU %04x:%04x @ OHCI1 addr=%u ifaces=%u bt_ep=[0x%02x,0x%02x,0x%02x] wl_ep=[in:0x%02x,out:%u:0x%02x/0x%02x]\n";
 const char __attribute__((section("__DATA_CONST,__const"))) kWlStrFmt[]   = "ready=%u usb=%04x:%04x@%u ifaces=%u ctrl=%u pipe=%u err=%u bt=[ready:%u,rom:%u,fw:0x%04x_%04x,bd:%02x:%02x:%02x:%02x:%02x:%02x,ble_adv:%u,rssi:%d] wifi=[ready:%u,chip:0x%x,mcufw:0x%04x,fw:v%u.%u,mac:%02x:%02x:%02x:%02x:%02x:%02x,xtal:0x%02x,therm:0x%02x]";
 
+constexpr uint64_t kEhci1Phys       = 0xfc880000ULL;
 constexpr uint64_t kOhci1Phys       = 0xfc8c0000ULL;
 constexpr uint32_t kOhciMmioSize    = 0x00001000u;
 constexpr uint32_t kDmaPhysBase     = 0x30d00000u;
@@ -76,7 +77,15 @@ constexpr uint32_t kOffTd1          = 0x00140u;
 constexpr uint32_t kOffTd2          = 0x00180u;
 constexpr uint32_t kOffTdDummy      = 0x001c0u;
 constexpr uint32_t kOffSetupBuf     = 0x00200u;
-constexpr uint32_t kOffDataBuf      = 0x04000u; // 16 KiB-aligned -> 8 KiB contiguous 2-page OHCI TD window!
+constexpr uint32_t kOffEhciQhHead   = 0x01000u;
+constexpr uint32_t kOffEhciQhBulk0  = 0x01040u; // Persistent HS Bulk IN  ep=0x84
+constexpr uint32_t kOffEhciQhBulk1  = 0x01080u; // Persistent HS Bulk OUT ep=0x05
+constexpr uint32_t kOffEhciQhBulk2  = 0x010c0u; // Persistent HS Bulk OUT ep=0x08
+constexpr uint32_t kOffEhciQhWork   = 0x01100u; // Transient QH for EP0 / misc EPs
+constexpr uint32_t kOffEhciQtd0     = 0x01180u;
+constexpr uint32_t kOffEhciQtd1     = 0x011c0u;
+constexpr uint32_t kOffEhciQtd2     = 0x01200u;
+constexpr uint32_t kOffDataBuf      = 0x04000u; // 16 KiB-aligned -> up to 20 KiB single EHCI qTD / 8 KiB OHCI TD!
 
 // OHCI 1.0a registers (FireflyHid uses ONLY 0x20/0x24 + CLF bit 1; Rk3588Wireless uses ONLY 0x28/0x2c + BLF bit 2)
 constexpr uint32_t kHcRevision        = 0x00u;
@@ -105,12 +114,35 @@ struct alignas(16) OhciTd {
   uint32_t be;
 };
 
-IOLock            *gMutex     = nullptr;
-volatile uint32_t *gOhci1     = nullptr;
-uint8_t           *gDmaVirt   = nullptr;
-int                gDevMajor  = -1;
-bool               gMapped    = false;
+struct alignas(64) EhciQh {
+  uint32_t horizLink;
+  uint32_t epChar;
+  uint32_t epCap;
+  uint32_t currQtd;
+  uint32_t nextQtd;
+  uint32_t altNextQtd;
+  uint32_t token;
+  uint32_t buf[5];
+};
+
+struct alignas(32) EhciQtd {
+  uint32_t nextQtd;
+  uint32_t altNextQtd;
+  uint32_t token;
+  uint32_t buf[5];
+};
+
+IOLock            *gMutex      = nullptr;
+volatile uint32_t *gOhci1      = nullptr;
+volatile uint32_t *gEhci1      = nullptr;
+uint32_t           gEhciOp     = 0x10u;
+uint8_t           *gDmaVirt    = nullptr;
+int                gDevMajor   = -1;
+bool               gMapped     = false;
 bool               gEnumerated = false;
+bool               gHighSpeed  = false;
+bool               gEhciFastQhs = false;
+constexpr uint8_t  kFastBulkEps[3] = { 0x84u, 0x05u, 0x08u };
 
 uint8_t            gToggleIn[16]  = {};
 uint8_t            gToggleOut[16] = {};
@@ -128,7 +160,7 @@ inline void wr32(volatile uint32_t *base, uint32_t off, uint32_t val) {
   __asm__ volatile("dsb sy" ::: "memory");
 }
 
-void dmaCleanInv(void *virt, size_t bytes) {
+__attribute__((noinline)) void dmaCleanInv(void *virt, size_t bytes) {
   uint64_t ctr = 0;
   __asm__ volatile("mrs %0, ctr_el0" : "=r"(ctr));
   const uintptr_t line = static_cast<uintptr_t>(4u) << ((ctr >> 16) & 15u);
@@ -163,12 +195,18 @@ void resetAllTogglesLocked() {
 bool ensureMappedLocked() {
   if (gMapped) return true;
   vm_offset_t ohciVa = mapPhysKernelVa(kOhci1Phys, kOhciMmioSize, kIOMapInhibitCache);
+  vm_offset_t ehciVa = mapPhysKernelVa(kEhci1Phys, kOhciMmioSize, kIOMapInhibitCache);
   vm_offset_t dmaVa  = mapPhysKernelVa(kDmaPhysBase, kDmaPhysSize, kIOMapWriteCombineCache);
   if (!ohciVa || !dmaVa) {
     printf(kWlStrFail);
     return false;
   }
   gOhci1   = reinterpret_cast<volatile uint32_t *>(ohciVa);
+  gEhci1   = reinterpret_cast<volatile uint32_t *>(ehciVa);
+  if (gEhci1) {
+    uint32_t cl = rd32(gEhci1, 0x00u) & 0xffu;
+    if (cl >= 0x10u && cl <= 0x40u) gEhciOp = cl;
+  }
   gDmaVirt = reinterpret_cast<uint8_t *>(dmaVa);
   for (uint32_t o = 0; o < 0x8000u; o += 8u) {
     *reinterpret_cast<uint64_t *>(gDmaVirt + o) = 0ULL;
@@ -183,6 +221,391 @@ bool ensureMappedLocked() {
   gInfo.bt_best_rssi_dbm = -127;
   gMapped = true;
   return true;
+}
+
+// ---- USB 2.0 High-Speed 480 Mbps EHCI1 (0xfc880000) Async QH/qTD Engine ----
+__attribute__((noinline)) void ehciFillQtdBufs(EhciQtd *q, uint32_t phys, uint32_t len) {
+  q->buf[0] = phys;
+  uint32_t pg = (phys & ~0xfffu) + 0x1000u;
+  for (int i = 1; i < 5; ++i) {
+    q->buf[i] = (len > 0u) ? pg : 0u;
+    pg += 0x1000u;
+  }
+}
+
+__attribute__((noinline)) void ehciRingIaadLocked() {
+  wr32(gEhci1, gEhciOp + 0x04u, (1u << 5));
+  wr32(gEhci1, gEhciOp + 0x00u, rd32(gEhci1, gEhciOp + 0x00u) | (1u << 6));
+  for (int w = 0; w < 150; ++w) {
+    if ((rd32(gEhci1, gEhciOp + 0x04u) & (1u << 5)) != 0u) break;
+    IODelay(10);
+  }
+  wr32(gEhci1, gEhciOp + 0x04u, (1u << 5));
+}
+
+__attribute__((noinline)) void ehciRunQhLocked(EhciQh *qh, EhciQtd *qtdLast, uint32_t timeoutMs) {
+  if (timeoutMs == 0u) timeoutMs = 1u;
+  if (timeoutMs > 5000u) timeoutMs = 5000u;
+  auto *qhHead = reinterpret_cast<EhciQh *>(gDmaVirt + kOffEhciQhHead);
+  const uint32_t savedLink = qhHead->horizLink;
+  qh->horizLink = savedLink;
+  dmaCleanInv(gDmaVirt + kOffEhciQhWork, 0x140u);
+  qhHead->horizLink = (kDmaPhysBase + kOffEhciQhWork) | 2u;
+  dmaCleanInv(qhHead, sizeof(EhciQh));
+
+  bool stop = false;
+  const uint32_t fastTicks = (timeoutMs < 2u ? timeoutMs : 2u) * 50u;
+  for (uint32_t t = 0; t < fastTicks; ++t) {
+    IODelay(20);
+    dmaCleanInv(qh, sizeof(EhciQh));
+    dmaCleanInv(qtdLast, sizeof(EhciQtd));
+    if ((qtdLast->token & 0x80u) == 0u || (qh->token & 0x40u) != 0u) { stop = true; break; }
+  }
+  if (!stop && timeoutMs > 2u) {
+    for (uint32_t m = 2u; m < timeoutMs; ++m) {
+      IOSleep(1);
+      dmaCleanInv(qh, sizeof(EhciQh));
+      dmaCleanInv(qtdLast, sizeof(EhciQtd));
+      if ((qtdLast->token & 0x80u) == 0u || (qh->token & 0x40u) != 0u) break;
+    }
+  }
+
+  // Unlink transient working QH & ring Interrupt-on-Async-Advance Doorbell
+  qhHead->horizLink = savedLink;
+  dmaCleanInv(qhHead, sizeof(EhciQh));
+  ehciRingIaadLocked();
+  dmaCleanInv(qh, sizeof(EhciQh));
+  dmaCleanInv(qtdLast, sizeof(EhciQtd));
+}
+
+__attribute__((noinline)) int ehciControlXferLocked(uint8_t addr, uint8_t mps, const uint8_t setup[8],
+                          uint8_t *data, uint16_t len, uint32_t timeoutMs,
+                          uint16_t *actualOut, uint32_t *ccOut) {
+  const bool dirIn = (setup[0] & 0x80u) != 0u;
+  auto *qh = reinterpret_cast<EhciQh *>(gDmaVirt + kOffEhciQhWork);
+  auto *q0 = reinterpret_cast<EhciQtd *>(gDmaVirt + kOffEhciQtd0);
+  auto *q1 = reinterpret_cast<EhciQtd *>(gDmaVirt + kOffEhciQtd1);
+  auto *q2 = reinterpret_cast<EhciQtd *>(gDmaVirt + kOffEhciQtd2);
+
+  for (int i = 0; i < 8; ++i) gDmaVirt[kOffSetupBuf + i] = setup[i];
+  dmaCleanInv(gDmaVirt + kOffSetupBuf, 64u);
+  if (len > 0u) {
+    for (uint16_t i = 0; i < len; ++i) gDmaVirt[kOffDataBuf + i] = (!dirIn && data) ? data[i] : 0u;
+    dmaCleanInv(gDmaVirt + kOffDataBuf, len);
+  }
+
+  q0->nextQtd    = (len > 0u) ? (kDmaPhysBase + kOffEhciQtd1) : (kDmaPhysBase + kOffEhciQtd2);
+  q0->altNextQtd = 1u;
+  q0->token      = (8u << 16) | (3u << 10) | (2u << 8) | 0x80u; // DT=0, SETUP, Active
+  ehciFillQtdBufs(q0, kDmaPhysBase + kOffSetupBuf, 8u);
+
+  if (len > 0u) {
+    q1->nextQtd    = kDmaPhysBase + kOffEhciQtd2;
+    q1->altNextQtd = kDmaPhysBase + kOffEhciQtd2; // Short IN advances cleanly to Status stage
+    q1->token      = (1u << 31) | (static_cast<uint32_t>(len) << 16) | (3u << 10) |
+                     (dirIn ? (1u << 8) : 0u) | 0x80u;
+    ehciFillQtdBufs(q1, kDmaPhysBase + kOffDataBuf, len);
+  }
+
+  q2->nextQtd    = 1u;
+  q2->altNextQtd = 1u;
+  q2->token      = (1u << 31) | (3u << 10) | ((len > 0u && dirIn) ? 0u : (1u << 8)) | 0x80u;
+  ehciFillQtdBufs(q2, 0u, 0u);
+
+  qh->horizLink  = (kDmaPhysBase + kOffEhciQhHead) | 2u;
+  qh->epChar     = (static_cast<uint32_t>(mps) << 16) | (1u << 14) | (2u << 12) | (addr & 0x7fu);
+  qh->epCap      = (1u << 30);
+  qh->currQtd    = 0u;
+  qh->nextQtd    = kDmaPhysBase + kOffEhciQtd0;
+  qh->altNextQtd = 1u;
+  qh->token      = 0u;
+
+  ehciRunQhLocked(qh, q2, timeoutMs);
+  dmaCleanInv(q1, sizeof(EhciQtd));
+
+  const bool ok = ((q2->token & 0xfcu) == 0u);
+  if (ccOut) *ccOut = ok ? 0u : (q2->token & 0xffu);
+  uint16_t actual = 0u;
+  if (ok) {
+    if (len > 0u) {
+      uint32_t rem = (q1->token >> 16) & 0x7fffu;
+      actual = (rem <= len) ? static_cast<uint16_t>(len - rem) : 0u;
+      if (dirIn && data && actual > 0u) {
+        dmaCleanInv(gDmaVirt + kOffDataBuf, actual);
+        for (uint16_t i = 0; i < actual; ++i) data[i] = gDmaVirt[kOffDataBuf + i];
+      }
+    }
+    if (setup[0] == 0x00u && setup[1] == 0x09u) {
+      resetAllTogglesLocked();
+      gInfo.cfg_value = setup[2];
+    } else if (setup[0] == 0x02u && setup[1] == 0x01u && setup[2] == 0x00u) {
+      const uint8_t ep = setup[4];
+      if ((ep & 0x80u) != 0u) gToggleIn[ep & 0x0fu] = 0u;
+      else                    gToggleOut[ep & 0x0fu] = 0u;
+    }
+    __atomic_fetch_add(&gInfo.ctrl_xfers, 1u, __ATOMIC_RELAXED);
+  } else {
+    __atomic_fetch_add(&gInfo.xfer_errors, 1u, __ATOMIC_RELAXED);
+  }
+  if (actualOut) *actualOut = actual;
+  return ok ? 0 : 5;
+}
+
+__attribute__((noinline)) int ehciPipeXferLocked(uint8_t addr, uint8_t epAddr, uint16_t mps,
+                       uint8_t *kbuf, uint64_t ubuf, uint32_t len, uint32_t timeoutMs,
+                       uint32_t *actualOut, uint32_t *ccOut) {
+  if (len > FIREFLY_WL_MAX_PIPE16_BYTES) return 22;
+  const uint8_t epNum = epAddr & 0x0fu;
+  const bool dirIn = (epAddr & 0x80u) != 0u;
+  if (mps == 0u || (mps == 64u && epAddr != gInfo.bt_evt_ep)) mps = 512u;
+  if (timeoutMs == 0u) timeoutMs = 200u;
+
+  if (len > 0u) {
+    if (!dirIn) {
+      if (ubuf) {
+        if (copyin(ubuf, gDmaVirt + kOffDataBuf, len) != 0) return 14;
+      } else if (kbuf) {
+        for (uint32_t i = 0; i < len; ++i) gDmaVirt[kOffDataBuf + i] = kbuf[i];
+      }
+      dmaCleanInv(gDmaVirt + kOffDataBuf, len);
+    } else {
+      dmaCleanInv(gDmaVirt + kOffDataBuf, len);
+    }
+  }
+
+  auto *q0 = reinterpret_cast<EhciQtd *>(gDmaVirt + kOffEhciQtd0);
+  uint8_t &tog = dirIn ? gToggleIn[epNum] : gToggleOut[epNum];
+
+  q0->nextQtd    = 1u;
+  q0->altNextQtd = 1u;
+  q0->token      = (tog ? (1u << 31) : 0u) | (len << 16) | (3u << 10) |
+                   (dirIn ? (1u << 8) : 0u) | 0x80u;
+  ehciFillQtdBufs(q0, (len > 0u) ? (kDmaPhysBase + kOffDataBuf) : 0u, len);
+
+  // Zero-IAAD Persistent-QH Fastpath for HS Bulk EPs (0x84, 0x05, 0x08) on addr=4
+  int fastSlot = -1;
+  if (gEhciFastQhs && addr == kDefaultDevAddr && mps == 512u) {
+    for (int i = 0; i < 3; ++i) {
+      if (kFastBulkEps[i] == epAddr) { fastSlot = i; break; }
+    }
+  }
+
+  EhciQh *qh = nullptr;
+  bool unlinked = false;
+  if (fastSlot >= 0) {
+    const uint32_t qhOff = kOffEhciQhBulk0 + static_cast<uint32_t>(fastSlot) * 0x40u;
+    const uint32_t prevOff = (fastSlot == 0) ? kOffEhciQhHead : (qhOff - 0x40u);
+    qh = reinterpret_cast<EhciQh *>(gDmaVirt + qhOff);
+    auto *prevQh = reinterpret_cast<EhciQh *>(gDmaVirt + prevOff);
+
+    dmaCleanInv(q0, sizeof(EhciQtd));
+    qh->nextQtd = kDmaPhysBase + kOffEhciQtd0;
+    dmaCleanInv(qh, sizeof(EhciQh));
+
+    bool done = false;
+    const uint32_t fastTicks = (timeoutMs < 2u ? timeoutMs : 2u) * 200u;
+    for (uint32_t t = 0; t < fastTicks; ++t) {
+      IODelay(5);
+      dmaCleanInv(q0, sizeof(EhciQtd));
+      if ((q0->token & 0x80u) == 0u) { done = true; break; }
+    }
+    if (!done && timeoutMs > 2u) {
+      for (uint32_t m = 2u; m < timeoutMs; ++m) {
+        IOSleep(1);
+        dmaCleanInv(q0, sizeof(EhciQtd));
+        if ((q0->token & 0x80u) == 0u) { done = true; break; }
+      }
+    }
+
+    if (done && (q0->token & 0xfcu) == 0u) {
+      // Clean retirement: qh->nextQtd is already 1 (T-bit) and Active=0 -> ZERO unlink / ZERO IAAD!
+      dmaCleanInv(qh, sizeof(EhciQh));
+    } else {
+      // NAK timeout or Halted error: splice out, IAAD fence, reset overlay, re-link
+      unlinked = true;
+      const uint32_t nextLink = qh->horizLink;
+      prevQh->horizLink = nextLink;
+      dmaCleanInv(prevQh, sizeof(EhciQh));
+      ehciRingIaadLocked();
+      dmaCleanInv(qh, sizeof(EhciQh));
+      dmaCleanInv(q0, sizeof(EhciQtd));
+    }
+  } else {
+    qh = reinterpret_cast<EhciQh *>(gDmaVirt + kOffEhciQhWork);
+    qh->epChar     = (static_cast<uint32_t>(mps) << 16) | (1u << 14) | (2u << 12) |
+                     (static_cast<uint32_t>(epNum) << 8) | (addr & 0x7fu);
+    qh->epCap      = (1u << 30);
+    qh->currQtd    = 0u;
+    qh->nextQtd    = kDmaPhysBase + kOffEhciQtd0;
+    qh->altNextQtd = 1u;
+    qh->token      = 0u;
+    ehciRunQhLocked(qh, q0, timeoutMs);
+  }
+
+  const bool retired = ((q0->token & 0x80u) == 0u);
+  const bool inOverlay = (qh->currQtd == (kDmaPhysBase + kOffEhciQtd0));
+  const uint32_t tok = retired ? q0->token : (inOverlay ? qh->token : q0->token);
+  const uint32_t rem = (tok >> 16) & 0x7fffu;
+  const uint32_t actual = (rem <= len) ? (len - rem) : 0u;
+  if (retired || (inOverlay && actual > 0u)) {
+    tog = static_cast<uint8_t>((qh->token >> 31) & 1u);
+  }
+  if (unlinked) {
+    // Re-arm clean idle overlay and re-link persistent QH back into the async ring
+    const uint32_t qhOff = kOffEhciQhBulk0 + static_cast<uint32_t>(fastSlot) * 0x40u;
+    const uint32_t prevOff = (fastSlot == 0) ? kOffEhciQhHead : (qhOff - 0x40u);
+    auto *prevQh = reinterpret_cast<EhciQh *>(gDmaVirt + prevOff);
+    qh->currQtd    = 0u;
+    qh->nextQtd    = 1u;
+    qh->altNextQtd = 1u;
+    qh->token      = 0u;
+    dmaCleanInv(qh, sizeof(EhciQh));
+    prevQh->horizLink = (kDmaPhysBase + qhOff) | 2u;
+    dmaCleanInv(prevQh, sizeof(EhciQh));
+  }
+  if (dirIn && actual > 0u) {
+    dmaCleanInv(gDmaVirt + kOffDataBuf, actual);
+    if (ubuf) {
+      if (copyout(gDmaVirt + kOffDataBuf, ubuf, actual) != 0) return 14;
+    } else if (kbuf) {
+      for (uint32_t i = 0; i < actual; ++i) kbuf[i] = gDmaVirt[kOffDataBuf + i];
+    }
+  }
+  if (actualOut) *actualOut = actual;
+  if (retired && (tok & 0xfcu) == 0u) {
+    if (ccOut) *ccOut = 0u;
+    __atomic_fetch_add(&gInfo.pipe_xfers, 1u, __ATOMIC_RELAXED);
+    return 0;
+  }
+  if (!retired && (tok & 0x7cu) == 0u) {
+    if (ccOut) *ccOut = 0xfu;
+    return 35; // EAGAIN on pure NAK timeout (partial IN bytes preserved if any)
+  }
+  if (ccOut) *ccOut = tok & 0xffu;
+  __atomic_fetch_add(&gInfo.xfer_errors, 1u, __ATOMIC_RELAXED);
+  return 5;
+}
+
+__attribute__((noinline)) bool ehciCtrl8(uint8_t addr, uint8_t bm, uint8_t req,
+                                         uint16_t wval, uint16_t widx, uint8_t *buf, uint16_t len) {
+  uint8_t s[8] = {
+    bm, req, static_cast<uint8_t>(wval), static_cast<uint8_t>(wval >> 8),
+    static_cast<uint8_t>(widx), static_cast<uint8_t>(widx >> 8),
+    static_cast<uint8_t>(len), static_cast<uint8_t>(len >> 8)
+  };
+  uint16_t act = 0u; uint32_t cc = 0u;
+  return ehciControlXferLocked(addr, 64u, s, buf, len, 350u, &act, &cc) == 0 && (len == 0u || act >= len);
+}
+
+__attribute__((noinline)) int ehciSwitchHighSpeedLocked(bool enable) {
+  if (!ensureMappedLocked() || !gEhci1) return 6;
+  if (!enable) {
+    if (gHighSpeed) {
+      wr32(gEhci1, gEhciOp + 0x00u, 0u);
+      for (int i = 0; i < 50 && (rd32(gEhci1, gEhciOp + 0x04u) & (1u << 12)) == 0u; ++i) IOSleep(1);
+      wr32(gEhci1, gEhciOp + 0x40u, 0u);
+      gHighSpeed = false;
+      gEhciFastQhs = false;
+      gEnumerated = false;
+      gInfo.ohci_rev = 0x10u;
+      resetAllTogglesLocked();
+    }
+    return 0;
+  }
+  if (gHighSpeed) return 0;
+  gEhciFastQhs = false;
+
+  wr32(gEhci1, gEhciOp + 0x00u, 0u);
+  for (int i = 0; i < 50 && (rd32(gEhci1, gEhciOp + 0x04u) & (1u << 12)) == 0u; ++i) IOSleep(1);
+  wr32(gEhci1, gEhciOp + 0x00u, (1u << 1));
+  for (int i = 0; i < 100 && (rd32(gEhci1, gEhciOp + 0x00u) & (1u << 1)) != 0u; ++i) IODelay(50);
+
+  auto *qhHead = reinterpret_cast<EhciQh *>(gDmaVirt + kOffEhciQhHead);
+  for (uint32_t o = 0; o < 0x280u; o += 4u) *reinterpret_cast<uint32_t *>(gDmaVirt + kOffEhciQhHead + o) = 0u;
+  qhHead->horizLink  = (kDmaPhysBase + kOffEhciQhHead) | 2u;
+  qhHead->epChar     = (1u << 15);
+  qhHead->nextQtd    = 1u;
+  qhHead->altNextQtd = 1u;
+  qhHead->token      = 0x40u;
+  dmaCleanInv(qhHead, sizeof(EhciQh));
+
+  wr32(gEhci1, gEhciOp + 0x08u, 0u);
+  wr32(gEhci1, gEhciOp + 0x10u, 0u);
+  wr32(gEhci1, gEhciOp + 0x18u, kDmaPhysBase + kOffEhciQhHead);
+  wr32(gEhci1, gEhciOp + 0x00u, (1u << 16) | (1u << 5) | 1u);
+  for (int i = 0; i < 50 && (rd32(gEhci1, gEhciOp + 0x04u) & (1u << 15)) == 0u; ++i) IOSleep(1);
+
+  wr32(gEhci1, gEhciOp + 0x40u, 1u);
+  IOSleep(20);
+  uint32_t psc = rd32(gEhci1, gEhciOp + 0x44u) & ~0x2au;
+  wr32(gEhci1, gEhciOp + 0x44u, psc | (1u << 12));
+  for (int i = 0; i < 50 && (rd32(gEhci1, gEhciOp + 0x44u) & 1u) == 0u; ++i) IOSleep(5);
+  psc = rd32(gEhci1, gEhciOp + 0x44u);
+  wr32(gEhci1, gEhciOp + 0x44u, (psc & ~0x2eu) | (1u << 8));
+  IOSleep(55);
+  wr32(gEhci1, gEhciOp + 0x44u, rd32(gEhci1, gEhciOp + 0x44u) & ~(1u << 8) & ~0x2au);
+  for (int i = 0; i < 20 && (rd32(gEhci1, gEhciOp + 0x44u) & (1u << 8)) != 0u; ++i) IOSleep(2);
+  IOSleep(15);
+
+  uint8_t d18[18] = {};
+  bool ok = (rd32(gEhci1, gEhciOp + 0x44u) & (1u << 2)) != 0u &&
+            ehciCtrl8(0u, 0x80u, 0x06u, 0x0100u, 0u, d18, 8u) &&
+            ehciCtrl8(0u, 0x00u, 0x05u, 2u, 0u, nullptr, 0u);
+  if (ok) {
+    IOSleep(10);
+    ok = ehciCtrl8(2u, 0x00u, 0x09u, 1u, 0u, nullptr, 0u);
+  }
+  bool foundWl = false;
+  if (ok) {
+    IOSleep(15);
+    for (uint16_t p = 1u; p <= 4u; ++p) (void)ehciCtrl8(2u, 0x23u, 0x03u, 8u, p, nullptr, 0u);
+    IOSleep(120);
+    for (uint16_t p = 1u; p <= 4u && !foundWl; ++p) {
+      uint8_t pst[4] = {};
+      if (!ehciCtrl8(2u, 0xa3u, 0x00u, 0u, p, pst, 4u)) continue;
+      if ((pst[0] & 1u) == 0u) continue;
+      if (!ehciCtrl8(2u, 0x23u, 0x03u, 4u, p, nullptr, 0u)) continue;
+      IOSleep(60);
+      (void)ehciCtrl8(2u, 0x23u, 0x01u, 20u, p, nullptr, 0u);
+      IOSleep(25);
+      if (ehciCtrl8(0u, 0x80u, 0x06u, 0x0100u, 0u, d18, 18u) &&
+          d18[8] == 0xdau && d18[9] == 0x0bu && d18[10] == 0x20u && d18[11] == 0xc8u &&
+          ehciCtrl8(0u, 0x00u, 0x05u, 4u, 0u, nullptr, 0u)) {
+        IOSleep(15);
+        foundWl = ehciCtrl8(4u, 0x00u, 0x09u, 1u, 0u, nullptr, 0u);
+      }
+    }
+  }
+  if (!foundWl) {
+    wr32(gEhci1, gEhciOp + 0x00u, 0u);
+    wr32(gEhci1, gEhciOp + 0x40u, 0u);
+    return 5;
+  }
+  IOSleep(20);
+  // Link persistent HS Bulk QHs (ep 0x84 IN, 0x05 OUT, 0x08 OUT) into the Async ring for zero-IAAD I/O
+  for (int i = 0; i < 3; ++i) {
+    const uint32_t qhOff = kOffEhciQhBulk0 + static_cast<uint32_t>(i) * 0x40u;
+    auto *bqh = reinterpret_cast<EhciQh *>(gDmaVirt + qhOff);
+    const uint32_t nextOff = (i < 2) ? (qhOff + 0x40u) : kOffEhciQhHead;
+    bqh->horizLink  = (kDmaPhysBase + nextOff) | 2u;
+    bqh->epChar     = (512u << 16) | (1u << 14) | (2u << 12) |
+                      (static_cast<uint32_t>(kFastBulkEps[i] & 0x0fu) << 8) | kDefaultDevAddr;
+    bqh->epCap      = (1u << 30);
+    bqh->currQtd    = 0u;
+    bqh->nextQtd    = 1u;
+    bqh->altNextQtd = 1u;
+    bqh->token      = 0u;
+    dmaCleanInv(bqh, sizeof(EhciQh));
+  }
+  qhHead->horizLink = (kDmaPhysBase + kOffEhciQhBulk0) | 2u;
+  dmaCleanInv(qhHead, sizeof(EhciQh));
+  gEhciFastQhs = true;
+  gHighSpeed = true;
+  gEnumerated = false;
+  gInfo.ohci_rev = 0x20u;
+  gInfo.ohci_hc_control = rd32(gEhci1, gEhciOp + 0x00u);
+  resetAllTogglesLocked();
+  return 0;
 }
 
 // Spec-compliant OHCI 1.0a (§5.2.7.1.2) HcBulkHeadED runner coexisting with FireflyHid:
@@ -299,6 +722,9 @@ int doControlXferLocked(uint8_t addr, uint8_t mps, const uint8_t setup[8],
   if (addr == 0u) addr = gInfo.usb_addr ? gInfo.usb_addr : kDefaultDevAddr;
   if (mps == 0u)  mps  = gInfo.ep0_mps  ? gInfo.ep0_mps  : kDefaultEp0Mps;
   if (timeoutMs == 0u) timeoutMs = 500u;
+  if (gHighSpeed) {
+    return ehciControlXferLocked(addr, mps, setup, data, len, timeoutMs, actualOut, ccOut);
+  }
 
   const bool dirIn = (setup[0] & 0x80u) != 0u;
   auto *ed    = reinterpret_cast<OhciEd *>(gDmaVirt + kOffEd);
@@ -397,6 +823,12 @@ int doPipeXferLocked(uint8_t addr, uint8_t epAddr, uint16_t mps,
   if (!ensureMappedLocked()) return 6;
 
   if (addr == 0u) addr = gInfo.usb_addr ? gInfo.usb_addr : kDefaultDevAddr;
+  if (gHighSpeed) {
+    uint32_t act32 = 0u;
+    int rc = ehciPipeXferLocked(addr, epAddr, mps, data, 0ULL, len, timeoutMs, &act32, ccOut);
+    if (actualOut) *actualOut = static_cast<uint16_t>(act32);
+    return rc;
+  }
   const bool dirIn = (epAddr & 0x80u) != 0u;
   if (mps == 0u) mps = (epAddr == gInfo.bt_evt_ep && gInfo.bt_evt_mps) ? gInfo.bt_evt_mps : 64u;
   if (timeoutMs == 0u) timeoutMs = 200u;
@@ -500,8 +932,8 @@ void readUsbStringAsciiLocked(uint8_t idx, char *out, size_t cap) {
 
 bool probeDeviceDescriptorsLocked() {
   if (!ensureMappedLocked()) return false;
-  gInfo.ohci_rev        = rd32(gOhci1, kHcRevision) & 0xffu;
-  gInfo.ohci_hc_control = rd32(gOhci1, kHcControl);
+  gInfo.ohci_rev        = gHighSpeed ? 0x20u : (rd32(gOhci1, kHcRevision) & 0xffu);
+  gInfo.ohci_hc_control = (gHighSpeed && gEhci1) ? rd32(gEhci1, gEhciOp + 0x00u) : rd32(gOhci1, kHcControl);
   if (gEnumerated && gInfo.ready) return true;
 
   // Wait up to 3.5s on early boot if FireflyHid is still enumerating Hub 1a40:0101 -> addr=4
@@ -644,7 +1076,8 @@ int rkwlIoctl(dev_t, unsigned long cmd, char *data, int, struct proc *) {
     if (!out) return 22;
     IOLockLock(gMutex);
     (void)probeDeviceDescriptorsLocked();
-    if (gOhci1) gInfo.ohci_hc_control = rd32(gOhci1, kHcControl);
+    if (gHighSpeed && gEhci1) gInfo.ohci_hc_control = rd32(gEhci1, gEhciOp + 0x00u);
+    else if (gOhci1)          gInfo.ohci_hc_control = rd32(gOhci1, kHcControl);
     *out = gInfo;
     IOLockUnlock(gMutex);
     return 0;
@@ -703,6 +1136,45 @@ int rkwlIoctl(dev_t, unsigned long cmd, char *data, int, struct proc *) {
     resetAllTogglesLocked();
     IOLockUnlock(gMutex);
     return 0;
+  }
+  if (cmd == FIREFLY_WL_IOC_SET_HS) {
+    auto *en = reinterpret_cast<uint32_t *>(data);
+    if (!en) return 22;
+    IOLockLock(gMutex);
+    int rc = ehciSwitchHighSpeedLocked(*en != 0u);
+    if (rc == 0 && gHighSpeed) (void)probeDeviceDescriptorsLocked();
+    *en = gHighSpeed ? 1u : 0u;
+    IOLockUnlock(gMutex);
+    return rc;
+  }
+  if (cmd == FIREFLY_WL_IOC_PIPE_PTR) {
+    auto *req = reinterpret_cast<FireflyWlPipePtrReq *>(data);
+    if (!req || !req->user_buf || req->len > FIREFLY_WL_MAX_PIPE16_BYTES) return 22;
+    IOLockLock(gMutex);
+    if (!gEnumerated) (void)probeDeviceDescriptorsLocked();
+    uint32_t act = 0u;
+    uint32_t st  = 0xfu;
+    int rc = 0;
+    uint8_t addr = req->addr ? req->addr : (gInfo.usb_addr ? gInfo.usb_addr : kDefaultDevAddr);
+    if (gHighSpeed) {
+      rc = ehciPipeXferLocked(addr, req->ep, req->mps, nullptr, req->user_buf, req->len, req->timeout_ms, &act, &st);
+    } else {
+      if (req->len > FIREFLY_WL_MAX_PIPE_BYTES) { IOLockUnlock(gMutex); return 22; }
+      const bool dirIn = (req->ep & 0x80u) != 0u;
+      uint8_t *tmp = gDmaVirt + 0x0c000u; // Scratch bounce in 256 KiB DMA carveout
+      if (!dirIn && req->len > 0u && copyin(req->user_buf, tmp, req->len) != 0) {
+        IOLockUnlock(gMutex);
+        return 14;
+      }
+      uint16_t a16 = 0u;
+      rc = doPipeXferLocked(addr, req->ep, req->mps, tmp, static_cast<uint16_t>(req->len), req->timeout_ms, &a16, &st);
+      act = a16;
+      if (dirIn && act > 0u && copyout(tmp, req->user_buf, act) != 0) rc = 14;
+    }
+    req->actual_len = act;
+    req->status     = st;
+    IOLockUnlock(gMutex);
+    return rc;
   }
   return 25; // ENOTTY
 }
