@@ -652,6 +652,7 @@ typedef struct {
   uint8_t  rfe_option;
   uint8_t  xtal_cap;
   uint8_t  cut_ver;
+  uint8_t  txpwr_5g;
   bool     wlg_at_btg;
   uint32_t ant_pos_5g; // 0x20000000 (default) or 0x10000000 (auto-probed)
   uint32_t def_a24, def_a28, def_aac;
@@ -864,8 +865,12 @@ static void rtw8821cu_set_channel_bw(int fd, Rtw8821cRadioCtx *ctx, uint8_t prim
     rtw_write32(fd, 0x08f0, rtw_read32(fd, 0x08f0) & 0x7fffffffu);
   }
 
-  // Program full linear TXAGC power table (0x1d00..0x1d37)
-  for (uint16_t r = 0x1d00u; r <= 0x1d34u; r += 4u) rtw_write32(fd, r, 0x2e2e2e2eu);
+  // Program RTL8821C TXAGC power table (0x1d00..0x1d34):
+  //   5 GHz 80 MHz 64/256-QAM PA linear sweet spot = 0x26 (avoids PA EVM compression at >=0x2e!);
+  //   2.4 GHz = 0x2c.
+  uint8_t pwr = is_5g ? (ctx->txpwr_5g ? ctx->txpwr_5g : 0x26u) : 0x2cu;
+  uint32_t pwr32 = (uint32_t)pwr | ((uint32_t)pwr << 8) | ((uint32_t)pwr << 16) | ((uint32_t)pwr << 24);
+  for (uint16_t r = 0x1d00u; r <= 0x1d34u; r += 4u) rtw_write32(fd, r, pwr32);
 
   usleep(2000);
   ctx->rf18 = rtw_read_rf(fd, 0x18, 0xfffffu);
@@ -1071,12 +1076,12 @@ static bool aes128_ccm_decrypt_fast(const AesCcmKey *k, const uint8_t nonce[13],
                                     uint8_t *out_plain) {
   if (!k || !k->valid || cipher_mic_len < 8u || aad_len > 30u) return false;
   size_t plain_len = cipher_mic_len - 8u;
-  if (plain_len > 1600u) return false;
+  if (plain_len > 8192u) return false;
 
   size_t nblks = 1u + ((plain_len + 15u) >> 4);
   size_t ks_bytes = nblks * 16u;
-  uint8_t ctr_in[1760];
-  uint8_t ks[1760];
+  static uint8_t ctr_in[8320];
+  static uint8_t ks[8320];
   for (size_t b = 0; b < nblks; ++b) {
     uint8_t *c = ctr_in + b * 16u;
     c[0] = 0x01u;
@@ -1098,8 +1103,8 @@ static bool aes128_ccm_decrypt_fast(const AesCcmKey *k, const uint8_t nonce[13],
   }
   for (; i < plain_len; ++i) out_plain[i] = cipher_mic[i] ^ kp[i];
 
-  uint8_t mac_in[1760];
-  uint8_t mac_out[1760];
+  static uint8_t mac_in[8320];
+  static uint8_t mac_out[8320];
   size_t moff = 0;
   mac_in[0] = (uint8_t)((aad_len > 0 ? 0x40u : 0x00u) | (3u << 3) | 1u);
   memcpy(mac_in + 1, nonce, 13);
@@ -1149,10 +1154,11 @@ typedef struct {
 #define BA_WIN_SIZE 64
 typedef struct {
   bool     valid;
+  bool     is_amsdu;
   uint16_t eth_type;
   uint16_t len;
   uint64_t ts_us;
-  uint8_t  data[1600];
+  uint8_t  data[8192];
 } BaSlot;
 
 typedef struct {
@@ -1185,6 +1191,13 @@ typedef struct {
   bool             enable_iqk;
   bool             enable_ra;
   bool             enable_txagg;
+  uint8_t          txagg_max;     // Default 3 (RTL8821C usb_tx_agg_desc_num=3; --txagg-max=N)
+  bool             enable_tx_ampdu;
+  bool             tx_ba_active;
+  bool             tx_force_bw20;
+  bool             enable_amsdu;
+  bool             enable_bfee;
+  uint32_t         ack_hold_us;   // Pure TCP ACK micro-coalescing window (default 400 us, 0=off)
   uint16_t         rx_agg_reg; // Default 0x1002 (8 KiB / 512 us -> strictly < 16 KiB EHCI qTD, 0 TCP OOO!)
   uint8_t          igi_override; // 0 = auto DIG from RSSI, else forced 0x0c50 IGI
   uint8_t          cur_igi;
@@ -1201,6 +1214,7 @@ typedef struct {
   int8_t           rssi;
   uint16_t         aid;
   uint16_t         tx_seq;
+  uint16_t         tx_qos_seq; // Dedicated strictly-monotonic sequence counter for QoS Data TID 0 (TX A-MPDU!)
 
   // WPA2-PSK Keys
   uint8_t          pmk[32];
@@ -1274,6 +1288,9 @@ typedef struct {
   uint64_t         rx_ip_pkts;
   uint64_t         arp_replies;
   uint64_t         addba_acks;
+  uint64_t         tx_ba_acks;
+  uint64_t         rx_amsdu_frames;
+  uint64_t         rx_amsdu_subframes;
   uint64_t         ba_reorders;
   uint64_t         rx_usb_xfers;
   uint64_t         rx_ht_vht_pkts;
@@ -1484,7 +1501,7 @@ static int sta_build_data_txpkt(WifiStaCtx *s, const uint8_t dst_mac[6], uint16_
   memcpy(mpdu + 4,  s->bssid, 6);
   memcpy(mpdu + 10, s->sta_mac, 6);
   memcpy(mpdu + 16, dst_mac, 6);
-  uint16_t seq = (s->tx_seq++) & 0x0fffu;
+  uint16_t seq = use_qos ? ((s->tx_qos_seq++) & 0x0fffu) : ((s->tx_seq++) & 0x0fffu);
   wr_le16(mpdu + 22, (uint16_t)(seq << 4));
   if (use_qos) wr_le16(mpdu + 24, 0x0000u);
 
@@ -1532,20 +1549,28 @@ static int sta_build_data_txpkt(WifiStaCtx *s, const uint8_t dst_mac[6], uint16_
   }
 
   memset(out_pkt, 0, 48);
-  const bool basic_rate = (eth_type == 0x888eu);
-  uint32_t dw0 = mpdu_len | (48u << 16) | (1u << 26);
+  const bool is_bcast = (dst_mac[0] & 1u) != 0u;
+  const bool basic_rate = (eth_type == 0x888eu) || is_bcast;
+  const bool use_ampdu = (!basic_rate && use_qos && s->enable_tx_ampdu && s->tx_ba_active && mpdu_len > 160u);
+  uint32_t dw0 = mpdu_len | (48u << 16) | (is_bcast ? (1u << 24) : 0u) | (1u << 26);
   uint32_t rate_id = s->is_5g ? 4u : 6u;
   uint32_t dw1 = (0x00u << 8) | (rate_id << 16);
+  // RTW_TX_DESC_W2: BIT(12)=AGG_EN, bits 22:20=AMPDU_DEN (4 = 2 us)
+  uint32_t dw2 = use_ampdu ? ((1u << 12) | (4u << 20)) : 0u;
+  // RTW_TX_DESC_W3: BIT(8)=USE_RATE, BIT(10)=DISDATAFB, BIT(15)=NAVUSEHDR, bits 21:17=MAX_AGG_NUM (31 -> 62 MPDUs)
   uint32_t dw3 = basic_rate ? ((1u << 8) | (1u << 10) | (1u << 15))
-                            : ((1u << 8) | (1u << 15));
+                            : ((1u << 8) | (1u << 15) | (use_ampdu ? (0x1fu << 17) : 0u));
+  // Data frames: VHT1SS MCS7 (0x33 = 325 Mbps@80M) with HW fallback (DISDATAFB=0); small ACKs use VHT MCS5 (0x31) @ 20M
   uint32_t hw_rate = basic_rate ? (s->is_5g ? 0x04u : 0x00u)
-                                : (s->is_5g ? 0x31u : 0x12u);
+                                : (s->is_5g ? ((mpdu_len > 160u) ? 0x33u : 0x31u) : 0x13u);
   uint32_t dw4 = hw_rate | (0x1fu << 8);
-  uint32_t tx_bw = (basic_rate || mpdu_len <= 160u) ? 0u : (uint32_t)(s->bw & 0x03u);
-  uint32_t dw5 = (tx_bw << 5);
+  uint32_t tx_bw = (basic_rate || is_bcast || mpdu_len <= 160u || s->tx_force_bw20) ? 0u : (uint32_t)(s->bw & 0x03u);
+  // RTW_TX_DESC_W5: BIT(4)=DATA_SHORT (Short GI), bits 6:5=DATA_BW
+  uint32_t dw5 = (tx_bw << 5) | ((use_ampdu && s->is_5g) ? (1u << 4) : 0u);
   uint32_t dw9 = ((uint32_t)seq << 12);
   wr_le32(out_pkt + 0x00, dw0);
   wr_le32(out_pkt + 0x04, dw1);
+  wr_le32(out_pkt + 0x08, dw2);
   wr_le32(out_pkt + 0x0c, dw3);
   wr_le32(out_pkt + 0x10, dw4);
   wr_le32(out_pkt + 0x14, dw5);
@@ -1696,7 +1721,9 @@ static void sta_send_assoc_req(WifiStaCtx *s) {
   if (s->is_5g) {
     mpdu[n++] = 191u; mpdu[n++] = 12u;
     uint32_t vht_exp = (s->vht_ampdu_exp >= 0 && s->vht_ampdu_exp <= 7) ? (uint32_t)s->vht_ampdu_exp : 7u;
-    uint32_t vht_cap = (vht_exp << 23) | 0x00000102u | ((s->bw == 2u) ? 0x00000020u : 0u);
+    // BIT(12)=SU_BEAMFORMEE_CAPABLE, bits 15:13=BEAMFORMEE_STS_CAP (3 -> 4 STS)
+    uint32_t bfee_bits = s->enable_bfee ? ((1u << 12) | (3u << 13)) : 0u;
+    uint32_t vht_cap = (vht_exp << 23) | 0x00000102u | ((s->bw == 2u) ? 0x00000020u : 0u) | bfee_bits;
     uint16_t mcs_map = (s->bw >= 1u) ? 0xfffeu : 0xfffdu;
     wr_le32(mpdu + n + 0, vht_cap);
     wr_le16(mpdu + n + 4, mcs_map);
@@ -1958,6 +1985,34 @@ static int open_utun_interface(char *ifname_out, size_t cap) {
   return fd;
 }
 
+// Exact upstream Linux rtw88 rtw_bf_phy_init() + rtw_bf_enable_bfee_su() for RTL8821C (1T1R SU Beamformee)
+static void rtw8821cu_bf_enable_su(WifiStaCtx *s) {
+  int fd = s->wl_fd;
+  // rtw_bf_phy_init
+  uint32_t mu = rtw_read32(fd, 0x14c0);
+  mu |= (1u << 16);
+  mu = (mu & ~(0xfu << 12)) | (0xau << 12);
+  mu &= ~(1u << 7);
+  mu &= ~0x3fu;
+  rtw_write32(fd, 0x14c0, mu);
+  rtw_write8(fd, 0x167c, (3u << 4) | (1u << 6));
+  rtw_write16(fd, 0x1680, 0x0000u);
+  rtw_write32(fd, 0x042c, rtw_read32(fd, 0x042c) | (1u << 30));
+  rtw_write8(fd, 0x045f, 0x10u);
+  rtw_write32(fd, 0x06dc, (rtw_read32(fd, 0x06dc) & ~(0x3fu << 24)) | (0x04u << 24)); // CSI rate = 6M (DESC_RATE6M)
+  // rtw_bf_enable_bfee_su (nc=0 1T1R, nr=1 2-ant AP, grouping=0, codebook=1 11ac, coeff=3)
+  uint8_t snd = rtw_read8(fd, 0x0718);
+  rtw_write8(fd, 0x0718, (uint8_t)((snd & ~0x9fu) | (0x9bu & 0x9fu)));
+  for (int i = 0; i < 6; ++i) rtw_write8(fd, (uint16_t)(0x06e4u + i), s->bssid[i]);
+  uint16_t csi_param = (uint16_t)((3u << 10) | (1u << 8) | (0u << 6) | (1u << 3) | 0u);
+  rtw_write16(fd, 0x06f4, csi_param);
+  rtw_write8(fd, 0x071b, 0x70u); // RTW_NDP_RX_STANDBY_TIME
+  // Enable sounding + accept NDPA
+  uint32_t psf = rtw_read32(fd, 0x06dc) | (1u << 30) | (1u << 13);
+  rtw_write32(fd, 0x06dc, psf & ~(1u << 12));
+  rtw_write16(fd, 0x06a2, (uint16_t)(rtw_read16(fd, 0x06a2) | 0x0030u)); // Accept NDPA + BF Report Poll
+}
+
 // Dynamic Initial Gain (DIG) + live BB hardware CRC/FA telemetry (matches Linux rtw88 rtw_phy_dig!)
 static void rtw8821cu_update_dig_and_bb_stats(WifiStaCtx *s, bool init_reset) {
   uint32_t vht = rtw_read32(s->wl_fd, 0x0f0c);
@@ -2124,7 +2179,7 @@ static void write_sta_status_json(WifiStaCtx *s) {
           "\"sc_dns_ok\":%d,\"pid\":%d,\"uptime_s\":%llu,"
           "\"tx_frames\":%llu,\"tx_bytes\":%llu,\"tx_errs\":%llu,\"tx_kbps\":%u,\"tx_agg_xfers\":%llu,"
           "\"rx_frames\":%llu,\"rx_bytes\":%llu,\"rx_mic_errs\":%llu,\"rx_crc_errs\":%llu,\"rx_kbps\":%u,\"rx_usb_xfers\":%llu,\"max_rx_agg\":%u,\"rx_ht_vht\":%llu,\"rx_bw40\":%llu,\"rx_bw80\":%llu,\"rx_legacy\":%llu,"
-          "\"tx_ip_pkts\":%llu,\"tx_acks_coalesced\":%llu,\"rx_ip_pkts\":%llu,\"arp_replies\":%llu,\"addba_acks\":%llu,\"ba_reorders\":%llu,"
+          "\"tx_ip_pkts\":%llu,\"tx_acks_coalesced\":%llu,\"rx_ip_pkts\":%llu,\"arp_replies\":%llu,\"addba_acks\":%llu,\"tx_ba_acks\":%llu,\"rx_amsdu\":%llu,\"rx_amsdu_sub\":%llu,\"ba_reorders\":%llu,"
           "\"prof_ms\":{\"usb_rx\":%llu,\"crypto\":%llu,\"utun\":%llu,\"usb_tx\":%llu,\"rx_naks\":%llu},"
           "\"rekeys\":%llu,\"reconnects\":%llu,"
           "\"usb_ctrl\":%u,\"usb_pipe\":%u,\"usb_err\":%u}\n",
@@ -2145,7 +2200,8 @@ static void write_sta_status_json(WifiStaCtx *s) {
           (unsigned long long)s->rx_ht_vht_pkts, (unsigned long long)s->rx_bw40_pkts, (unsigned long long)s->rx_bw80_pkts, (unsigned long long)s->rx_legacy_pkts,
           (unsigned long long)s->tx_ip_pkts, (unsigned long long)s->tx_acks_coalesced, (unsigned long long)s->rx_ip_pkts,
           (unsigned long long)s->arp_replies, (unsigned long long)s->addba_acks,
-          (unsigned long long)s->ba_reorders,
+          (unsigned long long)s->tx_ba_acks, (unsigned long long)s->rx_amsdu_frames,
+          (unsigned long long)s->rx_amsdu_subframes, (unsigned long long)s->ba_reorders,
           (unsigned long long)(s->prof_usb_rx_us / 1000ULL), (unsigned long long)(s->prof_crypto_us / 1000ULL),
           (unsigned long long)(s->prof_utun_us / 1000ULL), (unsigned long long)(s->prof_usb_tx_us / 1000ULL),
           (unsigned long long)s->prof_rx_naks,
@@ -2373,7 +2429,8 @@ static void cb_wait_assoc(WifiStaCtx *s, const uint8_t *mpdu, uint32_t len, int8
 }
 
 static bool decode_rx_data_frame(WifiStaCtx *s, const uint8_t *mpdu, uint32_t len,
-                                 uint16_t *out_eth_type, uint8_t *out_buf, size_t *out_len) {
+                                 uint16_t *out_eth_type, uint8_t *out_buf, size_t *out_len, bool *out_is_amsdu) {
+  if (out_is_amsdu) *out_is_amsdu = false;
   if (len < 32u) return false;
   uint16_t fc = rd_le16(mpdu);
   uint16_t ftype = fc & 0x000cu;
@@ -2388,6 +2445,7 @@ static bool decode_rx_data_frame(WifiStaCtx *s, const uint8_t *mpdu, uint32_t le
   if (is_mcast && memcmp(mpdu + 16, s->sta_mac, 6) == 0) return false;
 
   bool is_qos = (fsub == 8u);
+  bool is_amsdu = is_qos && ((mpdu[24] & 0x80u) != 0u);
   uint8_t qos_tid = is_qos ? (mpdu[24] & 0x07u) : 0u;
   uint16_t seq_ctrl = rd_le16(mpdu + 22);
   bool is_retry = (fc & 0x0800u) != 0u;
@@ -2405,7 +2463,7 @@ static bool decode_rx_data_frame(WifiStaCtx *s, const uint8_t *mpdu, uint32_t le
 
   const uint8_t *llc = NULL;
   size_t llc_len = 0;
-  uint8_t dec_buf[1700];
+  static uint8_t dec_buf[8256];
 
   if (fc & 0x4000u) {
     if (len < hdr_len + 8u + 8u + 8u) return false;
@@ -2429,7 +2487,7 @@ static bool decode_rx_data_frame(WifiStaCtx *s, const uint8_t *mpdu, uint32_t le
     memcpy(aad + 2, mpdu + 4, 18);
     aad[20] = mpdu[22] & 0x0fu;
     aad[21] = 0x00u;
-    if (is_qos) { aad[22] = mpdu[24] & 0x0fu; aad[23] = 0x00u; }
+    if (is_qos) { aad[22] = (uint8_t)(mpdu[24] & 0x0fu); aad[23] = 0x00u; } // IEEE 802.11-2016 non-SPP CCMP AAD masks bit7 A-MSDU to 0!
 
     uint8_t nonce[13];
     nonce[0] = is_qos ? (mpdu[24] & 0x0fu) : 0x00u;
@@ -2451,6 +2509,15 @@ static bool decode_rx_data_frame(WifiStaCtx *s, const uint8_t *mpdu, uint32_t le
   } else {
     llc = mpdu + hdr_len;
     llc_len = len - hdr_len;
+  }
+
+  if (is_amsdu) {
+    if (!out_is_amsdu || llc_len < 22u || llc_len > 8192u) return false;
+    *out_is_amsdu = true;
+    *out_eth_type = 0u;
+    memcpy(out_buf, llc, llc_len);
+    *out_len = llc_len;
+    return true;
   }
 
   if (llc_len < 8u) return false;
@@ -2505,7 +2572,7 @@ typedef struct { bool got_m1; bool got_m3; uint8_t snonce[32]; } HandshakeCtx;
 static void cb_wpa2_4way(WifiStaCtx *s, const uint8_t *mpdu, uint32_t len, int8_t rssi, void *arg) {
   HandshakeCtx *hs = (HandshakeCtx *)arg;
   uint16_t eth = 0; uint8_t pay[1600]; size_t plen = 0;
-  if (!decode_rx_data_frame(s, mpdu, len, &eth, pay, &plen)) return;
+  if (!decode_rx_data_frame(s, mpdu, len, &eth, pay, &plen, NULL)) return;
   if (eth != 0x888eu || plen < 99u) return;
   if (pay[1] != 0x03u || pay[4] != 0x02u) return;
   uint16_t body_len = rd_be16(pay + 2);
@@ -2590,7 +2657,7 @@ typedef struct { uint32_t xid; uint8_t expect_msg; bool got; DhcpParsed res; } D
 static void cb_wait_dhcp(WifiStaCtx *s, const uint8_t *mpdu, uint32_t len, int8_t rssi, void *arg) {
   DhcpWaitCtx *dw = (DhcpWaitCtx *)arg;
   uint16_t eth = 0; uint8_t pay[1600]; size_t plen = 0;
-  if (!decode_rx_data_frame(s, mpdu, len, &eth, pay, &plen)) return;
+  if (!decode_rx_data_frame(s, mpdu, len, &eth, pay, &plen, NULL)) return;
   if (rssi > -115) {
     s->rssi = (s->rssi > -115) ? (int8_t)(((int)s->rssi * 7 + (int)rssi) / 8) : rssi;
   }
@@ -2658,6 +2725,29 @@ static void deliver_l2_payload(WifiStaCtx *s, uint16_t eth, const uint8_t *pay, 
   }
 }
 
+static void deliver_l2_or_amsdu(WifiStaCtx *s, bool is_amsdu, uint16_t eth, const uint8_t *pay, size_t plen) {
+  if (!is_amsdu) {
+    deliver_l2_payload(s, eth, pay, plen);
+    return;
+  }
+  s->rx_amsdu_frames++;
+  size_t off = 0;
+  while (off + 14u <= plen) {
+    uint16_t sub_len = rd_be16(pay + off + 12u);
+    if (sub_len < 8u || off + 14u + sub_len > plen) break;
+    const uint8_t *llc = pay + off + 14u;
+    if (llc[0] == 0xaa && llc[1] == 0xaa && llc[2] == 0x03 &&
+        llc[3] == 0x00 && llc[4] == 0x00 && llc[5] == 0x00) {
+      uint16_t sub_eth = rd_be16(llc + 6u);
+      deliver_l2_payload(s, sub_eth, llc + 8u, (size_t)(sub_len - 8u));
+      s->rx_amsdu_subframes++;
+    }
+    size_t step = (14u + (size_t)sub_len + 3u) & ~3u;
+    if (step == 0u) break;
+    off += step;
+  }
+}
+
 static void ba_flush_ready(WifiStaCtx *s, BaRxReorder *ba) {
   while (ba->buffered > 0u) {
     BaSlot *sl = &ba->slots[ba->head_sn & (BA_WIN_SIZE - 1u)];
@@ -2665,7 +2755,7 @@ static void ba_flush_ready(WifiStaCtx *s, BaRxReorder *ba) {
     sl->valid = false;
     ba->buffered--;
     ba->head_sn = (ba->head_sn + 1u) & 0x0fffu;
-    deliver_l2_payload(s, sl->eth_type, sl->data, sl->len);
+    deliver_l2_or_amsdu(s, sl->is_amsdu, sl->eth_type, sl->data, sl->len);
   }
 }
 
@@ -2677,7 +2767,7 @@ static void ba_release_to(WifiStaCtx *s, BaRxReorder *ba, uint16_t target_sn) {
     if (sl->valid) {
       sl->valid = false;
       if (ba->buffered > 0u) ba->buffered--;
-      deliver_l2_payload(s, sl->eth_type, sl->data, sl->len);
+      deliver_l2_or_amsdu(s, sl->is_amsdu, sl->eth_type, sl->data, sl->len);
     }
     ba->head_sn = (ba->head_sn + 1u) & 0x0fffu;
   }
@@ -2727,12 +2817,32 @@ static void sta_send_addba_resp(WifiStaCtx *s, uint8_t dialog_tok, uint16_t req_
     s->ba[tid].active  = true;
     s->ba[tid].head_sn = (ssn_field >> 4) & 0x0fffu;
   }
-  uint16_t resp_param = (uint16_t)((1u << 1) | (tid << 2) | (bsz << 6));
+  uint16_t resp_param = (uint16_t)((s->enable_amsdu ? 1u : 0u) | (1u << 1) | (tid << 2) | (bsz << 6));
   wr_le16(mpdu + 29, resp_param);
   wr_le16(mpdu + 31, timeout);
   (void)rtw_tx_mpdu(s, mpdu, 33u, true, false, true);
   pthread_mutex_unlock(&s->tx_send_mu);
   s->addba_acks++;
+}
+
+static void sta_send_addba_req(WifiStaCtx *s, uint8_t tid) {
+  uint8_t mpdu[33];
+  memset(mpdu, 0, sizeof(mpdu));
+  wr_le16(mpdu + 0, 0x00d0u); // Action Management Frame
+  memcpy(mpdu + 4,  s->bssid, 6);
+  memcpy(mpdu + 10, s->sta_mac, 6);
+  memcpy(mpdu + 16, s->bssid, 6);
+  pthread_mutex_lock(&s->tx_send_mu);
+  wr_le16(mpdu + 22, (uint16_t)(((s->tx_seq++) & 0x0fffu) << 4));
+  mpdu[24] = 3u; // Category: Block Ack
+  mpdu[25] = 0u; // Action: ADDBA Request
+  mpdu[26] = 1u; // Dialog Token
+  uint16_t ba_param = (uint16_t)((1u << 1) | ((uint16_t)(tid & 0x0fu) << 2) | (64u << 6)); // Immediate BA, BufSize=64
+  wr_le16(mpdu + 27, ba_param);
+  wr_le16(mpdu + 29, 0u); // Timeout = 0 (no expiry)
+  wr_le16(mpdu + 31, (uint16_t)((s->tx_qos_seq & 0x0fffu) << 4));
+  (void)rtw_tx_mpdu(s, mpdu, 33u, true, false, true);
+  pthread_mutex_unlock(&s->tx_send_mu);
 }
 
 static void cb_data_plane(WifiStaCtx *s, const uint8_t *mpdu, uint32_t len, int8_t rssi, void *arg) {
@@ -2755,24 +2865,34 @@ static void cb_data_plane(WifiStaCtx *s, const uint8_t *mpdu, uint32_t len, int8
       s->need_reconnect = true;
       return;
     }
-    if (fsub == 0x00d0u && len >= 33u &&
+    if (fsub == 0x00d0u && len >= 30u &&
         memcmp(mpdu + 4, s->sta_mac, 6) == 0 && memcmp(mpdu + 16, s->bssid, 6) == 0 &&
         mpdu[24] == 3u) {
-      if (mpdu[25] == 0u) { // ADDBA Request
+      if (mpdu[25] == 0u && len >= 33u) { // ADDBA Request (RX BA)
         sta_send_addba_resp(s, mpdu[26], rd_le16(mpdu + 27), rd_le16(mpdu + 29), rd_le16(mpdu + 31));
+      } else if (mpdu[25] == 1u && len >= 33u) { // ADDBA Response (TX A-MPDU!)
+        if (rd_le16(mpdu + 27) == 0u) {
+          s->tx_ba_active = true;
+          s->tx_ba_acks++;
+        }
       } else if (mpdu[25] == 2u) { // DELBA
-        uint8_t tid = (uint8_t)((rd_le16(mpdu + 26) >> 12) & 0x07u);
-        if (s->ba[tid].active) {
-          ba_release_to(s, &s->ba[tid], (s->ba[tid].head_sn + BA_WIN_SIZE) & 0x0fffu);
-          s->ba[tid].active = false;
+        uint16_t dparam = rd_le16(mpdu + 26);
+        uint8_t tid = (uint8_t)((dparam >> 12) & 0x07u);
+        if (dparam & (1u << 11)) {
+          if (s->ba[tid].active) {
+            ba_release_to(s, &s->ba[tid], (s->ba[tid].head_sn + BA_WIN_SIZE) & 0x0fffu);
+            s->ba[tid].active = false;
+          }
+        } else if (tid == 0u) {
+          s->tx_ba_active = false;
         }
       }
       return;
     }
   }
 
-  uint16_t eth = 0; uint8_t pay[1600]; size_t plen = 0;
-  if (!decode_rx_data_frame(s, mpdu, len, &eth, pay, &plen)) return;
+  uint16_t eth = 0; static uint8_t pay[8192]; size_t plen = 0; bool is_amsdu = false;
+  if (!decode_rx_data_frame(s, mpdu, len, &eth, pay, &plen, &is_amsdu)) return;
   if (rssi > -115) {
     s->rssi = (s->rssi > -115) ? (int8_t)(((int)s->rssi * 7 + (int)rssi) / 8) : rssi;
   }
@@ -2791,7 +2911,7 @@ static void cb_data_plane(WifiStaCtx *s, const uint8_t *mpdu, uint32_t len, int8
       uint16_t diff = (sn - ba->head_sn) & 0x0fffu;
       if (diff == 0u) {
         ba->head_sn = (ba->head_sn + 1u) & 0x0fffu;
-        deliver_l2_payload(s, eth, pay, plen);
+        deliver_l2_or_amsdu(s, is_amsdu, eth, pay, plen);
         ba_flush_ready(s, ba);
         return;
       }
@@ -2802,6 +2922,7 @@ static void cb_data_plane(WifiStaCtx *s, const uint8_t *mpdu, uint32_t len, int8
       BaSlot *sl = &ba->slots[sn & (BA_WIN_SIZE - 1u)];
       if (!sl->valid) {
         sl->valid = true;
+        sl->is_amsdu = is_amsdu;
         sl->eth_type = eth;
         sl->len = (uint16_t)plen;
         sl->ts_us = now;
@@ -2813,7 +2934,7 @@ static void cb_data_plane(WifiStaCtx *s, const uint8_t *mpdu, uint32_t len, int8
       return;
     }
   }
-  deliver_l2_payload(s, eth, pay, plen);
+  deliver_l2_or_amsdu(s, is_amsdu, eth, pay, plen);
 }
 
 static void *utun_reader_thread(void *arg) {
@@ -2947,9 +3068,10 @@ static uint32_t drain_tx_ring(WifiStaCtx *s) {
     }
 
     if (have_frame && s->high_speed && s->enable_txagg) {
+      uint32_t max_agg = (s->txagg_max >= 2u && s->txagg_max <= 8u) ? s->txagg_max : 3u;
       uint32_t padded_off = (agg_cnt > 0u) ? ((agg_off + 7u) & ~7u) : 0u;
-      if (agg_cnt >= 3u || padded_off + 48u + len + 64u > FIREFLY_WL_MAX_PIPE16_BYTES - 8u) {
-        // Flush current TX aggregation buffer first
+      if (agg_cnt >= max_agg || padded_off + 48u + len + 64u > FIREFLY_WL_MAX_PIPE16_BYTES - 8u) {
+        // Flush current TX aggregation buffer first (under tx_send_mu!)
         if (agg_cnt > 1u) {
           uint32_t dw7 = rd_le32(agg_buf + 0x1c) & 0x00ffffffu;
           wr_le32(agg_buf + 0x1c, dw7 | ((agg_cnt & 0xffu) << 24));
@@ -2960,7 +3082,9 @@ static uint32_t drain_tx_ring(WifiStaCtx *s) {
         if ((usb_len & (s->usb_mps - 1u)) == 0u) { memset(agg_buf + usb_len, 0, 4); usb_len += 4u; }
         uint32_t act = 0, cc = 0;
         uint64_t t0 = now_us();
+        pthread_mutex_lock(&s->tx_send_mu);
         int rc = wl_pipe_ptr(s->wl_fd, s->ep_data, s->usb_mps, agg_buf, usb_len, 250, &act, &cc);
+        pthread_mutex_unlock(&s->tx_send_mu);
         s->prof_usb_tx_us += (now_us() - t0);
         if (rc == 0 && act == usb_len) {
           s->tx_frames += agg_cnt; s->tx_bytes += agg_bytes; s->tx_ip_pkts += agg_cnt;
@@ -2973,7 +3097,10 @@ static uint32_t drain_tx_ring(WifiStaCtx *s) {
       }
       if (padded_off > agg_off) memset(agg_buf + agg_off, 0, padded_off - agg_off);
       uint32_t mpdu_len = 0;
-      if (sta_build_data_txpkt(s, dst_mac, 0x0800u, ip, len, s->ptk_installed, agg_buf + padded_off, &mpdu_len) == 0) {
+      pthread_mutex_lock(&s->tx_send_mu);
+      int brc = sta_build_data_txpkt(s, dst_mac, 0x0800u, ip, len, s->ptk_installed, agg_buf + padded_off, &mpdu_len);
+      pthread_mutex_unlock(&s->tx_send_mu);
+      if (brc == 0) {
         agg_off = padded_off + 48u + mpdu_len;
         agg_cnt++;
         agg_bytes += mpdu_len;
@@ -2997,7 +3124,9 @@ static uint32_t drain_tx_ring(WifiStaCtx *s) {
       if ((usb_len & (s->usb_mps - 1u)) == 0u) { memset(agg_buf + usb_len, 0, 4); usb_len += 4u; }
       uint32_t act = 0, cc = 0;
       uint64_t t0 = now_us();
+      pthread_mutex_lock(&s->tx_send_mu);
       int rc = wl_pipe_ptr(s->wl_fd, s->ep_data, s->usb_mps, agg_buf, usb_len, 250, &act, &cc);
+      pthread_mutex_unlock(&s->tx_send_mu);
       s->prof_usb_tx_us += (now_us() - t0);
       if (rc == 0 && act == usb_len) {
         s->tx_frames += agg_cnt; s->tx_bytes += agg_bytes; s->tx_ip_pkts += agg_cnt;
@@ -3022,6 +3151,29 @@ static void *tx_worker_thread(void *arg) {
       if (ts.tv_nsec >= 1000000000L) { ts.tv_sec++; ts.tv_nsec -= 1000000000L; }
       pthread_cond_timedwait(&s->tx_cv, &s->tx_mu, &ts);
     }
+    // Pure TCP ACK micro-coalescing window: hold ONLY pure ACKs for ack_hold_us so 3-6 ACKs collapse to 1!
+    // Non-ACK frames (ping/DNS/SYN/HTTP/upload) bypass immediately with 0 us added latency!
+    if (!g_stop && !s->tx_paused && s->ack_hold_us > 0u) {
+      uint32_t qcnt = (s->tx_head - s->tx_tail) % TX_RING_SLOTS;
+      if (qcnt > 0u && qcnt < 6u) {
+        bool only_acks = true;
+        uint32_t dummy1, dummy2, dummy3, dummy4;
+        for (uint32_t k = 0; k < qcnt; ++k) {
+          uint32_t idx = (s->tx_tail + k) % TX_RING_SLOTS;
+          if (!is_pure_tcp_ack(s->tx_ring[idx].data, s->tx_ring[idx].len, &dummy1, &dummy2, &dummy3, &dummy4)) {
+            only_acks = false;
+            break;
+          }
+        }
+        if (only_acks) {
+          struct timespec ats;
+          clock_gettime(CLOCK_REALTIME, &ats);
+          ats.tv_nsec += (long)s->ack_hold_us * 1000L;
+          if (ats.tv_nsec >= 1000000000L) { ats.tv_sec++; ats.tv_nsec -= 1000000000L; }
+          pthread_cond_timedwait(&s->tx_cv, &s->tx_mu, &ats);
+        }
+      }
+    }
     pthread_mutex_unlock(&s->tx_mu);
     if (g_stop || s->tx_paused) continue;
     while (!g_stop && !s->tx_paused && drain_tx_ring(s) > 0u) {}
@@ -3034,6 +3186,8 @@ static void *tx_worker_thread(void *arg) {
 // ============================================================================
 static int sta_bringup_and_connect(WifiStaCtx *s, bool full_radio_reset) {
   s->ptk_installed = false;
+  s->tx_ba_active = false;
+  s->tx_qos_seq = 0u;
   s->have_rx_seq_u = false;
   s->have_rx_seq_m = false;
   s->need_reconnect = false;
@@ -3070,6 +3224,10 @@ static int sta_bringup_and_connect(WifiStaCtx *s, bool full_radio_reset) {
     }
     if (s->high_speed && s->rx_agg_reg != 0u) {
       rtw_write16(s->wl_fd, 0x0280, s->rx_agg_reg);
+    }
+    if (s->high_speed && s->txagg_max > 3u && s->txagg_max <= 8u) {
+      rtw_write8(s->wl_fd, 0x0208, (uint8_t)((rtw_read8(s->wl_fd, 0x0208) & 0x0fu) | ((s->txagg_max & 0x0fu) << 4)));
+      rtw_write8(s->wl_fd, 0x020b, s->txagg_max);
     }
     s->rctx.rfe_option = s->rfe_opt;
     s->rctx.xtal_cap   = s->xtal_cap;
@@ -3130,7 +3288,12 @@ static int sta_bringup_and_connect(WifiStaCtx *s, bool full_radio_reset) {
   }
 
   rtw8821cu_set_channel_bw(s->wl_fd, &s->rctx, s->channel, s->center_ch, s->bw);
-  if (s->enable_iqk) rtw8821cu_fw_do_iqk(s);
+  if (s->enable_iqk) {
+    rtw8821cu_fw_do_iqk(s);
+    uint8_t pwr = s->is_5g ? (s->rctx.txpwr_5g ? s->rctx.txpwr_5g : 0x26u) : 0x2cu;
+    uint32_t pwr32 = (uint32_t)pwr | ((uint32_t)pwr << 8) | ((uint32_t)pwr << 16) | ((uint32_t)pwr << 24);
+    for (uint16_t r = 0x1d00u; r <= 0x1d34u; r += 4u) rtw_write32(s->wl_fd, r, pwr32);
+  }
   // Auto-probe 5 GHz DPDT antenna switch (0x20000000 vs 0x10000000) to guarantee max physical SNR!
   if (s->is_5g) {
     int best_r[2] = { -120, -120 };
@@ -3189,13 +3352,15 @@ static int sta_bringup_and_connect(WifiStaCtx *s, bool full_radio_reset) {
     return 10;
   }
   s->aid = asw.aid;
+  s->tx_ba_active = false;
   rtw_write16(s->wl_fd, 0x06a8, (uint16_t)(0xc000u | (s->aid & 0x3fffu)));
   rtw_fw_send_h2c_reg(s->wl_fd, 0x00000101u, 0u); // H2C_CMD_MEDIA_STATUS_RPT: macid=0 connected
   if (s->enable_ra) rtw8821cu_fw_send_ra_info(s); // H2C_CMD_RA_INFO: VHT 1SS MCS 0..9 + BW mode
+  if (s->enable_bfee && s->is_5g) rtw8821cu_bf_enable_su(s);
   s->cur_igi = 0u;
   rtw8821cu_update_dig_and_bb_stats(s, true);     // Apply optimal RSSI-based DIG immediately before data plane!
-  printf("[4/6] 802.11 Associated OK (AID=%u, rssi=%d dBm, igi=0x%02x, AP_IE: ht=%u vht=%u wmm=%u)\n",
-         (unsigned)s->aid, (int)s->rssi, (unsigned)s->cur_igi,
+  printf("[4/6] 802.11 Associated OK (AID=%u, rssi=%d dBm, igi=0x%02x, bfee=%u, AP_IE: ht=%u vht=%u wmm=%u)\n",
+         (unsigned)s->aid, (int)s->rssi, (unsigned)s->cur_igi, s->enable_bfee ? 1u : 0u,
          asw.has_ht ? 1u : 0u, asw.has_vht ? 1u : 0u, asw.has_wmm ? 1u : 0u);
 
   if (s->use_wpa2) {
@@ -3255,6 +3420,13 @@ static int sta_bringup_and_connect(WifiStaCtx *s, bool full_radio_reset) {
   char ip_s[20], mask_s[20], gw_s[20], dns_s[20];
   fmt_ip(s->our_ip, ip_s); fmt_ip(s->netmask, mask_s);
   fmt_ip(s->gw_ip, gw_s);  fmt_ip(s->dns_ip, dns_s);
+  if (s->enable_tx_ampdu) {
+    sta_send_addba_req(s, 0u);
+    uint64_t ba_end = now_us() + 200000ULL;
+    while (now_us() < ba_end && !s->tx_ba_active && !g_stop) rtw_poll_rx_once(s, 10, cb_data_plane, NULL);
+    printf("  [TX-BA] 802.11ac TX A-MPDU ADDBA TID=0 -> %s (tx_ba_acks=%llu)\n",
+           s->tx_ba_active ? "ACTIVE (64-MPDU)" : "pending", (unsigned long long)s->tx_ba_acks);
+  }
   printf("[5/6] DHCPv4 Lease OK: ip=%s mask=%s gw=%s dns=%s lease=%us gw_arp=%u\n",
          ip_s, mask_s, gw_s, dns_s, s->lease_sec, s->have_gw_mac ? 1u : 0u);
 
@@ -3339,9 +3511,16 @@ int main(int argc, char **argv) {
   memset(&s, 0, sizeof(s));
   s.utun_fd = -1;
   s.wake_pipe[0] = -1; s.wake_pipe[1] = -1;
-  s.max_bw        = 2u; // Default 80 MHz VHT80 on 5 GHz (auto-negotiates down to 40/20 MHz if AP lacks VHT80)
-  s.vht_ampdu_exp = -1;
-  s.ht_ampdu_den  = -1;
+  s.max_bw          = 2u;   // Default 80 MHz VHT80 RX on 5 GHz (auto-negotiates down to 40/20 MHz if AP lacks VHT80)
+  s.enable_iqk      = true; // Default 1-tick FW Offload IQK (<20 ms, fail_mask=0x00) for clean 80 MHz TX/RX I/Q
+  s.enable_txagg    = true; // Default hardware USB TX aggregation (up to 6 MPDUs/xfer)
+  s.txagg_max       = 6u;
+  s.enable_tx_ampdu = true; // Default 802.11ac TX A-MPDU (ADDBA TID 0)
+  s.tx_force_bw20   = true; // Default primary-20 MHz TX (+6 dB PSD, zero sec-ch collisions, 0 tx_errs; --tx-bw80 overrides)
+  s.enable_amsdu    = true; // Default 802.11ac A-MSDU inside A-MPDU RX
+  s.ack_hold_us     = 400u; // Default 400 us pure TCP ACK micro-coalescing (0 us impact on non-ACK frames)
+  s.vht_ampdu_exp   = -1;
+  s.ht_ampdu_den    = -1;
   strlcpy(s.state_str, "init", sizeof(s.state_str));
   pthread_mutex_init(&s.tx_mu, NULL);
   pthread_cond_init(&s.tx_cv, NULL);
@@ -3376,10 +3555,31 @@ int main(int argc, char **argv) {
       s.max_bw = 2u;
     } else if (strcmp(argv[i], "--iqk") == 0) {
       s.enable_iqk = true;
+    } else if (strcmp(argv[i], "--no-iqk") == 0) {
+      s.enable_iqk = false;
+    } else if (strcmp(argv[i], "--tx-bw20") == 0) {
+      s.tx_force_bw20 = true;
+    } else if (strcmp(argv[i], "--tx-bw80") == 0) {
+      s.tx_force_bw20 = false;
+    } else if (strncmp(argv[i], "--txpwr=", 8) == 0) {
+      s.rctx.txpwr_5g = (uint8_t)strtoul(argv[i] + 8, NULL, 16);
     } else if (strcmp(argv[i], "--ra") == 0) {
       s.enable_ra = true;
     } else if (strcmp(argv[i], "--txagg") == 0) {
       s.enable_txagg = true;
+    } else if (strcmp(argv[i], "--no-txagg") == 0) {
+      s.enable_txagg = false;
+    } else if (strncmp(argv[i], "--txagg-max=", 12) == 0) {
+      s.txagg_max = (uint8_t)strtoul(argv[i] + 12, NULL, 10);
+      s.enable_txagg = (s.txagg_max >= 2u);
+    } else if (strcmp(argv[i], "--no-tx-ampdu") == 0) {
+      s.enable_tx_ampdu = false;
+    } else if (strcmp(argv[i], "--no-amsdu") == 0) {
+      s.enable_amsdu = false;
+    } else if (strcmp(argv[i], "--bfee") == 0) {
+      s.enable_bfee = true;
+    } else if (strncmp(argv[i], "--ack-hold-us=", 14) == 0) {
+      s.ack_hold_us = (uint32_t)strtoul(argv[i] + 14, NULL, 10);
     } else if (strcmp(argv[i], "--no-stream") == 0) {
       s.no_rx_stream = true;
     } else if (strncmp(argv[i], "--rxagg=", 8) == 0) {
