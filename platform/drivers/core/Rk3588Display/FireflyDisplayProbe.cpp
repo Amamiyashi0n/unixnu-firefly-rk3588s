@@ -8,6 +8,8 @@
 #include <libkern/c++/OSMetaClass.h>
 #include <libkern/c++/OSData.h>
 #include <libkern/c++/OSArray.h>
+#include <libkern/c++/OSDictionary.h>
+#include <libkern/c++/OSString.h>
 #include <libkern/c++/OSKext.h>
 #include <libkern/OSKextLib.h>
 #include <kern/task.h>
@@ -586,8 +588,18 @@ void native_legacy_display_late_probe(void) {
                             dispSvc->setProperty("IODisplayEDID", edid);
                             dispSvc->setProperty("DisplayVendorID", (unsigned long long)((b[8] << 8) | b[9]), 32);
                             dispSvc->setProperty("DisplayProductID", (unsigned long long)(b[10] | (b[11] << 8)), 32);
+                            dispSvc->setProperty("DisplaySerialNumber", 3588ULL, 32);
+                            if (OSDictionary *names = OSDictionary::withCapacity(1)) {
+                                if (OSString *enName = OSString::withCString("Firefly HDMI0 1080p60")) {
+                                    names->setObject("en_US", enName);
+                                    enName->release();
+                                }
+                                dispSvc->setProperty("DisplayProductName", names);
+                                names->release();
+                            }
                             dispSvc->setName("NativeDisplay");
                             edidAttached = dispSvc->attach(display);
+                            if (edidAttached) dispSvc->registerService();
                         }
                         IOLog("FireflyDisplay: AppleDisplay attached=%d (kext=%d obj=%p edid=%p)\n",
                               edidAttached ? 1 : 0, (int)gfxLoad, dispObj, edid);
@@ -616,6 +628,69 @@ void native_legacy_display_late_probe(void) {
 
     firefly_gmac1_start();
     mali_start();
+    // Publish native macOS System Information metadata for Hardware (SPHardwareDataType)
+    // on IOPlatformExpertDevice (plat->getProvider()) and Arm Mali-G610 MC4 GPU (SPDisplaysDataType)
+    // via a registered 'sgx' parent node carrying device_type='display', model, gpu-core-count & VRAM.
+    if (IOService *plat = IOService::getPlatform()) {
+        if (IOService *platDev = plat->getProvider()) {
+            platDev->setProperty("IOPlatformSerialNumber", "FFRK3588S008");
+            if (OSData *mn = OSData::withBytes("ROC-RK3588S-PC V12", 19)) {
+                platDev->setProperty("model-number", mn);
+                mn->release();
+            }
+            if (OSData *bid = OSData::withBytes("ROC-RK3588S-PC-V12", 19)) {
+                platDev->setProperty("board-id", bid);
+                bid->release();
+            }
+        }
+        IOService *agxSvc = nullptr;
+        if (OSIterator *it = plat->getChildIterator(gIOServicePlane)) {
+            while (IORegistryEntry *ch = OSDynamicCast(IORegistryEntry, it->getNextObject())) {
+                if (ch->metaCast("IOAccelerator") || strcmp(ch->getName(), "AGXAccelerator") == 0) {
+                    agxSvc = OSDynamicCast(IOService, ch);
+                    if (agxSvc) agxSvc->retain();
+                    break;
+                }
+            }
+            it->release();
+        }
+        if (IOService *sgx = new IOService) {
+            if (sgx->init()) {
+                sgx->setName("sgx");
+                const uint32_t gpuCores = 4u, vendId = 0x13b5u, devId = 0xa867u;
+                const uint8_t builtIn = 1u;
+                if (OSData *d = OSData::withBytes("display", 8))           { sgx->setProperty("device_type", d); d->release(); }
+                if (OSData *d = OSData::withBytes("Arm Mali-G610 MC4", 18)){ sgx->setProperty("model", d); d->release(); }
+                if (OSData *d = OSData::withBytes(&gpuCores, 4))           { sgx->setProperty("gpu-core-count", d); d->release(); }
+                if (OSData *d = OSData::withBytes(&vendId, 4))             { sgx->setProperty("vendor-id", d); d->release(); }
+                if (OSData *d = OSData::withBytes(&devId, 4))              { sgx->setProperty("device-id", d); d->release(); }
+                if (OSData *d = OSData::withBytes(&builtIn, 1))            { sgx->setProperty("built-in", d); d->release(); }
+                sgx->setProperty("VRAM,totalMB", 320ULL, 32);
+                sgx->setProperty("IOFBMemorySize", 335544320ULL, 32);
+                sgx->setProperty("MetalPluginName", "NativeMaliMetal");
+                sgx->setProperty("MetalPluginClassName", "NativeMaliMetalDevice");
+                if (sgx->attach(plat)) {
+                    if (IORegistryEntry *armIo = IORegistryEntry::fromPath("/arm-io", gIODTPlane)) {
+                        sgx->setName("sgx", gIODTPlane);
+                        (void)sgx->attachToParent(armIo, gIODTPlane);
+                        armIo->release();
+                    }
+                    sgx->registerService();
+                    if (agxSvc) {
+                        agxSvc->setProperty("model", "Arm Mali-G610 MC4");
+                        agxSvc->setProperty("gpu-core-count", 4ULL, 32);
+                        agxSvc->setProperty("VRAM,totalMB", 320ULL, 32);
+                        agxSvc->setProperty("IOFBMemorySize", 335544320ULL, 32);
+                        if (agxSvc->attach(sgx)) {
+                            agxSvc->detach(plat);
+                        }
+                    }
+                }
+            }
+            sgx->release();
+        }
+        OSSafeReleaseNULL(agxSvc);
+    }
     firefly_usb_adb_start();
     firefly_hid_late_probe();
     firefly_sensors_start();

@@ -2178,8 +2178,11 @@ static int open_utun_interface(char *ifname_out, size_t cap) {
   sc.sc_family = AF_SYSTEM;
   sc.ss_sysaddr = AF_SYS_CONTROL;
   sc.sc_id = ci.ctl_id;
-  sc.sc_unit = 0;
-  if (connect(fd, (struct sockaddr *)&sc, sizeof(sc)) < 0) { close(fd); return -1; }
+  sc.sc_unit = 2; /* Deterministically claim utun1 for Firefly Wi-Fi (utun0 reserved for firefly-netd) */
+  if (connect(fd, (struct sockaddr *)&sc, sizeof(sc)) < 0) {
+    sc.sc_unit = 0; /* Fallback to auto-assigned unit if utun1 is busy */
+    if (connect(fd, (struct sockaddr *)&sc, sizeof(sc)) < 0) { close(fd); return -1; }
+  }
   socklen_t len = (socklen_t)cap;
   if (getsockopt(fd, SYSPROTO_CONTROL, UTUN_OPT_IFNAME, ifname_out, &len) < 0) { close(fd); return -1; }
   int sbuf = 1048576;

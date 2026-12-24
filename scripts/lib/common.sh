@@ -17,10 +17,10 @@ FIREFLY_LLVM_CLANG="${FIREFLY_LLVM_CLANG:-/opt/unixnu-linux/llvm/bin/clang-24}"
 FIREFLY_CLT_BIN="${FIREFLY_CLT_BIN:-/opt/unixnu-linux/CommandLineTools/usr/bin}"
 FIREFLY_SDK_STUBS="$REPO_ROOT/build/sequoia-metal/sdk-stubs"
 
-# Frozen Prelinked Kernel Invariants (Probe 286 PWM11 Fan Control + Native SPNetwork/CoreAudio + Independent HDMI0/Analog Audio Route: 0 B g_io_map growth)
-FROZEN_KERNEL_REL="build/sequoia-xnu/arm64-fileset/24H241-soft-pauth-apfs-v286.macho"
-FROZEN_KERNEL_ORIG_SHA256="780ff6bb8efd4930664eaed850446eb481b66bc386eed97629aa6414d021f6f5"
-FROZEN_KERNEL_TRANSLATED_SHA256="950dd4fe078ec57da198b30f0b39c819ba0d0dc4ab398fec246c9b89bde66c1d"
+# Frozen Prelinked Kernel Invariants (Probe 287 Native Hardware/Display IORegistry + PWM11 Fan Control + Independent HDMI0/Analog Audio Route: 0 B g_io_map growth)
+FROZEN_KERNEL_REL="build/sequoia-xnu/arm64-fileset/24H241-soft-pauth-apfs-v287.macho"
+FROZEN_KERNEL_ORIG_SHA256="0f007e29d63c731b422f56e7cd69461cc2da62c8994eedb77ac63f0eeb6ea0ee"
+FROZEN_KERNEL_TRANSLATED_SHA256="130855cf1c249fe2d7521c51f9924065ee02189374abf56c69d39306c797ced7"
 FROZEN_ADT_BYTES=14860
 
 AGENT_FILES=(

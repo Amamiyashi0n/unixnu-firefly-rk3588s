@@ -103,10 +103,13 @@ static int open_utun_interface(char *ifname_out, size_t ifname_cap) {
     sc.sc_family = AF_SYSTEM;
     sc.ss_sysaddr = AF_SYS_CONTROL;
     sc.sc_id = ci.ctl_id;
-    sc.sc_unit = 0;
+    sc.sc_unit = 1; /* Deterministically claim utun0 for USB SLIRP fallback */
     if (connect(fd, (struct sockaddr *)&sc, sizeof(sc)) < 0) {
-        close(fd);
-        return -1;
+        sc.sc_unit = 0; /* Fallback to auto-assigned unit if utun0 is busy */
+        if (connect(fd, (struct sockaddr *)&sc, sizeof(sc)) < 0) {
+            close(fd);
+            return -1;
+        }
     }
     socklen_t len = (socklen_t)ifname_cap;
     if (getsockopt(fd, SYSPROTO_CONTROL, UTUN_OPT_IFNAME, ifname_out, &len) < 0) {
@@ -117,12 +120,27 @@ static int open_utun_interface(char *ifname_out, size_t ifname_cap) {
     return fd;
 }
 
+static int wifi_sta_is_connected(void) {
+    FILE *f = fopen("/private/var/run/firefly-wifi-sta.json", "r");
+    if (!f) return 0;
+    char buf[256];
+    size_t n = fread(buf, 1, sizeof(buf) - 1, f);
+    fclose(f);
+    buf[n] = '\0';
+    return strstr(buf, "\"state\":\"connected\"") != NULL;
+}
+
 static void configure_routes_and_dns(const char *ifname, int *sc_ok_out) {
     char cmd[512];
     snprintf(cmd, sizeof(cmd),
              "/sbin/ifconfig %s inet %s %s netmask 255.255.255.252 mtu %d up >/dev/null 2>&1",
              ifname, NETD_LOCAL_IP, NETD_GW_IP, NETD_MTU);
     system(cmd);
+    /* Never clobber default route, resolv.conf, or global SCDynamicStore when Firefly Wi-Fi is online */
+    if (wifi_sta_is_connected()) {
+        *sc_ok_out = 1;
+        return;
+    }
     system("/sbin/route -n add -net default " NETD_GW_IP " >/dev/null 2>&1 || /sbin/route -n change -net default " NETD_GW_IP " >/dev/null 2>&1 || true");
 
     FILE *rf = fopen("/private/var/run/resolv.conf.tmp", "w");

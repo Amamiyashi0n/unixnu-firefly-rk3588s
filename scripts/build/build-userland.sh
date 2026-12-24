@@ -356,8 +356,7 @@ if "desktop/setup.sh" in setup_map:
     for app, cli, e2e in SETUP_APPS:
         block_lines.extend([
             f"/bin/mkdir -p /Applications/{app}.app/Contents/MacOS 2>/dev/null || true",
-            f"/bin/cp -X -f /Library/GPUBundles/NativeMaliMetal.bundle/Contents/MacOS/{app} /Applications/{app}.app/Contents/MacOS/{app} 2>/dev/null || true",
-            f"/bin/chmod 0755 /Applications/{app}.app/Contents/MacOS/{app} 2>/dev/null || true",
+            f"/bin/ln -sf /Library/GPUBundles/NativeMaliMetal.bundle/Contents/MacOS/{app} /Applications/{app}.app/Contents/MacOS/{app} 2>/dev/null || true",
             f"/bin/cp -X -f /Library/GPUBundles/NativeMaliMetal.bundle/Contents/Resources/{app}-Info.plist /Applications/{app}.app/Contents/Info.plist 2>/dev/null || true",
             f"/bin/chmod 0644 /Applications/{app}.app/Contents/Info.plist 2>/dev/null || true",
             f"/bin/ln -sf /Applications/{app}.app/Contents/MacOS/{app} /usr/local/bin/{cli}",
