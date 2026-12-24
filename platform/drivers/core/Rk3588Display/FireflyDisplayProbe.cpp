@@ -596,7 +596,7 @@ void native_legacy_display_late_probe(void) {
                             dispSvc->setProperty("IODisplayEDID", edid);
                             dispSvc->setProperty("DisplayVendorID", (unsigned long long)((b[8] << 8) | b[9]), 32);
                             dispSvc->setProperty("DisplayProductID", (unsigned long long)(b[10] | (b[11] << 8)), 32);
-                            dispSvc->setProperty("DisplaySerialNumber", 3588ULL, 32);
+                            dispSvc->setProperty("DisplaySerialNumber", 0xfd626d62ULL, 32); // match CGSDisplayStatusQuery(1, 0xd) for SPDisplaysReporter
                             if (OSDictionary *names = OSDictionary::withCapacity(1)) {
                                 if (OSString *enName = OSString::withCString("Firefly HDMI0 1080p60")) {
                                     names->setObject("en_US", enName);
@@ -658,23 +658,70 @@ void native_legacy_display_late_probe(void) {
             if (OSData *ed = OSData::withBytes(&eCores, 4)) { cpusNode->setProperty("e-core-count", ed); ed->release(); }
             cpusNode->release();
         }
-        // Populate IODeviceTree:/memory so SPMemoryReporter reports actual hardware LPDDR4 type & vendor.
+        // Populate IODeviceTree:/product/udid-version = 2 so MobileGestalt derives a real
+        // %08llX-%016llX ProvisioningUniqueDeviceID / UniqueDeviceID from chip-id & unique-chip-id.
+        if (IORegistryEntry *prodNode = IORegistryEntry::fromPath("/product", gIODTPlane)) {
+            const uint32_t udidVer = 2u;
+            if (OSData *uv = OSData::withBytes(&udidVer, 4)) { prodNode->setProperty("udid-version", uv); uv->release(); }
+            prodNode->release();
+        }
+        // Populate IODeviceTree:/chosen dram-type/dram-vendor (SPMemoryReporter reads /chosen)
+        // and IODeviceTree:/memory for full hardware LPDDR4 type & vendor reporting.
+        if (IORegistryEntry *chosenNode = IORegistryEntry::fromPath("/chosen", gIODTPlane)) {
+            if (OSData *dt = OSData::withBytes("LPDDR4", 6))           { chosenNode->setProperty("dram-type", dt); dt->release(); }
+            if (OSData *dv = OSData::withBytes("Rockchip 64-bit", 15)) { chosenNode->setProperty("dram-vendor", dv); dv->release(); }
+            chosenNode->release();
+        }
         if (IORegistryEntry *memNode = IORegistryEntry::fromPath("/memory", gIODTPlane)) {
-            if (OSData *dt = OSData::withBytes("LPDDR4", 7))          { memNode->setProperty("dram-type", dt); dt->release(); }
-            if (OSData *dv = OSData::withBytes("Rockchip 64-bit", 16)){ memNode->setProperty("dram-vendor", dv); dv->release(); }
+            if (OSData *dt = OSData::withBytes("LPDDR4", 6))           { memNode->setProperty("dram-type", dt); dt->release(); }
+            if (OSData *dv = OSData::withBytes("Rockchip 64-bit", 15)) { memNode->setProperty("dram-vendor", dv); dv->release(); }
             memNode->release();
         } else if (IORegistryEntry *dtRoot = IORegistryEntry::fromPath("/", gIODTPlane)) {
             if (IOService *mn = new IOService) {
                 if (mn->init()) {
                     mn->setName("memory", gIODTPlane);
-                    if (OSData *dt = OSData::withBytes("LPDDR4", 7))          { mn->setProperty("dram-type", dt); dt->release(); }
-                    if (OSData *dv = OSData::withBytes("Rockchip 64-bit", 16)){ mn->setProperty("dram-vendor", dv); dv->release(); }
+                    if (OSData *dt = OSData::withBytes("LPDDR4", 6))           { mn->setProperty("dram-type", dt); dt->release(); }
+                    if (OSData *dv = OSData::withBytes("Rockchip 64-bit", 15)) { mn->setProperty("dram-vendor", dv); dv->release(); }
                     (void)mn->attachToParent(dtRoot, gIODTPlane);
                 }
                 mn->release();
             }
             dtRoot->release();
         }
+        // Populate IODeviceTree:/efi/platform for SPPlatformReporter and remoted.
+        IORegistryEntry *efiPlatExisting = IORegistryEntry::fromPath("/efi/platform", gIODTPlane);
+        if (efiPlatExisting) {
+            efiPlatExisting->release();
+        } else if (IORegistryEntry *dtRoot = IORegistryEntry::fromPath("/", gIODTPlane)) {
+            IORegistryEntry *efiNode = IORegistryEntry::fromPath("/efi", gIODTPlane);
+            if (!efiNode) {
+                if (IOService *en = new IOService) {
+                    if (en->init()) {
+                        en->setName("efi", gIODTPlane);
+                        if (en->attachToParent(dtRoot, gIODTPlane)) efiNode = en;
+                        else en->release();
+                    } else {
+                        en->release();
+                    }
+                }
+            }
+            if (efiNode) {
+                if (IOService *ep = new IOService) {
+                    if (ep->init()) {
+                        ep->setName("platform", gIODTPlane);
+                        if (OSData *ct = OSData::withBytes("Mini", 4))                { ep->setProperty("chassis-type", ct); ct->release(); }
+                        if (OSData *md = OSData::withBytes("ROC-RK3588S-PC V12", 18)) { ep->setProperty("Model", md); md->release(); }
+                        if (OSData *sn = OSData::withBytes("FFRK3588S008", 12))       { ep->setProperty("SystemSerialNumber", sn); sn->release(); }
+                        (void)ep->attachToParent(efiNode, gIODTPlane);
+                    }
+                    ep->release();
+                }
+                efiNode->release();
+            }
+            dtRoot->release();
+        }
+        // Ensure IOUSBHostFamily is loaded so USB/BT kexts resolve host types cleanly.
+        (void)OSKextLoadKextWithIdentifier("com.apple.iokit.IOUSBHostFamily");
         IOService *agxSvc = nullptr;
         if (OSIterator *it = plat->getChildIterator(gIOServicePlane)) {
             while (IORegistryEntry *ch = OSDynamicCast(IORegistryEntry, it->getNextObject())) {
@@ -691,7 +738,7 @@ void native_legacy_display_late_probe(void) {
                 sgx->setName("sgx");
                 const uint32_t gpuCores = 4u, vendId = 0x13b5u, devId = 0xa867u;
                 const uint8_t builtIn = 1u;
-                if (OSData *d = OSData::withBytes("display", 8))           { sgx->setProperty("device_type", d); d->release(); }
+                if (OSData *d = OSData::withBytes("sgx", 4))               { sgx->setProperty("device_type", d); d->release(); }
                 if (OSData *d = OSData::withBytes("Arm Mali-G610 MC4", 18)){ sgx->setProperty("model", d); d->release(); }
                 if (OSData *d = OSData::withBytes(&gpuCores, 4))           { sgx->setProperty("gpu-core-count", d); d->release(); }
                 if (OSData *d = OSData::withBytes(&vendId, 4))             { sgx->setProperty("vendor-id", d); d->release(); }

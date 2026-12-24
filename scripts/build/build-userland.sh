@@ -15,7 +15,7 @@ CORE_TARGETS=(
   FireflyMediaForge FireflyControlDeck FireflyEdgeServer FireflyAudio
   firefly-adbd firefly-netd firefly-net-bench
   firefly-wifi-scan firefly-wifi-sta firefly-wireless-bench
-  firefly-gmac-bench firefly-usb-bench firefly-drivers-e2e
+  firefly-gmac-bench firefly-usb-bench firefly-usbhci firefly-drivers-e2e
 )
 
 E2E_TARGETS=(
@@ -165,6 +165,19 @@ build_one() {
     # Group H: arm64e C hardware benchmarks & /dev/rk* E2E suites
     firefly-gmac-bench)         build_c_bin arm64e core/Rk3588Gmac1 "$name" ;;
     firefly-usb-bench)          build_c_bin arm64e core/Rk3588UsbHost "$name" ;;
+    firefly-usbhci)
+      "$FIREFLY_LLVM_CLANG" \
+        -target arm64e-apple-macos15.0 -isysroot "$SDK_PATH" \
+        -Wl,-syslibroot,"$FIREFLY_SDK_STUBS" \
+        -Wl,-F,"$FIREFLY_SDK_STUBS/System/Library/Frameworks" \
+        -Wl,-L,"$FIREFLY_SDK_STUBS/usr/lib" \
+        -fobjc-arc -fno-objc-exceptions -fno-unwind-tables -fno-asynchronous-unwind-tables -Oz -g0 \
+        -Wall -Wextra -Wno-deprecated-declarations -B"$FIREFLY_CLT_BIN" \
+        -Wl,-dead_strip -Wl,-adhoc_codesign -Wl,-S -Wl,-x \
+        -framework Foundation -framework CoreFoundation -framework IOKit -framework IOUSBHost \
+        "$REPO_ROOT/platform/drivers/core/Rk3588UsbHost/firefly-usbhci.m" \
+        -o "$FIREFLY_SCRATCH/$name"
+      ;;
     firefly-drivers-e2e)        build_c_bin arm64e telemetry/Rk3588BoardIo "$name" ;;
     firefly-fabric-e2e)         build_c_bin arm64e telemetry/Rk3588SysFabric "$name" ;;
     firefly-cdev-mmap-e2e)      build_c_bin arm64e telemetry/Rk3588NocQos "$name" ;;
@@ -266,12 +279,16 @@ for t in targets:
     elif t == "firefly-wifi-sta":
         wl_src = root / "platform/drivers/core/Rk3588Wireless/org.unixnu.firefly.wifista.plist"
         put_file("GPUBundles/NativeMaliMetal.bundle/Contents/Resources/org.unixnu.firefly.wifista.plist", 0o644, wl_src.read_bytes())
+    elif t == "firefly-usbhci":
+        uh_src = root / "platform/drivers/core/Rk3588UsbHost/org.unixnu.firefly.usbhci.plist"
+        put_file("GPUBundles/NativeMaliMetal.bundle/Contents/Resources/org.unixnu.firefly.usbhci.plist", 0o644, uh_src.read_bytes())
     print(f"  [OK] {t}: {len(data)} B, CDHash={h}")
 
 # Always keep LaunchDaemon & LaunchAgent plists synchronized in the addon bundle
 for ld_rel, ld_name in (
     ("platform/drivers/core/Rk3588Net/org.unixnu.firefly.netd.plist", "org.unixnu.firefly.netd.plist"),
     ("platform/drivers/core/Rk3588Wireless/org.unixnu.firefly.wifista.plist", "org.unixnu.firefly.wifista.plist"),
+    ("platform/drivers/core/Rk3588UsbHost/org.unixnu.firefly.usbhci.plist", "org.unixnu.firefly.usbhci.plist"),
     ("platform/apps/core/FireflyStatusBar/org.unixnu.firefly.statusbar.plist", "org.unixnu.firefly.statusbar.plist"),
 ):
     lp = root / ld_rel
@@ -339,7 +356,7 @@ SETUP_APPS = [
 ]
 
 STANDALONE_BINS = [
-    "firefly-gmac-bench", "firefly-usb-bench", "firefly-drivers-e2e",
+    "firefly-gmac-bench", "firefly-usb-bench", "firefly-usbhci", "firefly-drivers-e2e",
     "firefly-netd", "firefly-net-bench", "firefly-wifi-sta",
 ]
 
@@ -381,6 +398,9 @@ if "desktop/setup.sh" in setup_map:
         "/bin/cp -X -f /Library/GPUBundles/NativeMaliMetal.bundle/Contents/Resources/org.unixnu.firefly.wifista.plist /Library/LaunchDaemons/org.unixnu.firefly.wifista.plist 2>/dev/null || true",
         "/usr/sbin/chown root:wheel /Library/LaunchDaemons/org.unixnu.firefly.wifista.plist 2>/dev/null || true",
         "/bin/chmod 0644 /Library/LaunchDaemons/org.unixnu.firefly.wifista.plist 2>/dev/null || true",
+        "/bin/cp -X -f /Library/GPUBundles/NativeMaliMetal.bundle/Contents/Resources/org.unixnu.firefly.usbhci.plist /Library/LaunchDaemons/org.unixnu.firefly.usbhci.plist 2>/dev/null || true",
+        "/usr/sbin/chown root:wheel /Library/LaunchDaemons/org.unixnu.firefly.usbhci.plist 2>/dev/null || true",
+        "/bin/chmod 0644 /Library/LaunchDaemons/org.unixnu.firefly.usbhci.plist 2>/dev/null || true",
         "/bin/mkdir -p /Library/LaunchAgents 2>/dev/null || true",
         "/bin/cp -X -f /Library/GPUBundles/NativeMaliMetal.bundle/Contents/Resources/org.unixnu.firefly.statusbar.plist /Library/LaunchAgents/org.unixnu.firefly.statusbar.plist 2>/dev/null || true",
         "/usr/sbin/chown root:wheel /Library/LaunchAgents/org.unixnu.firefly.statusbar.plist 2>/dev/null || true",
@@ -391,6 +411,11 @@ if "desktop/setup.sh" in setup_map:
         "/bin/launchctl bootstrap system /Library/LaunchDaemons/org.unixnu.firefly.wifista.plist 2>/dev/null || (",
         "  if [ -f /private/etc/firefly-wifi.conf ] && ! /bin/ps ax -o comm= | /usr/bin/grep -q 'firefly-wifi-sta'; then",
         "    (/usr/local/bin/firefly-wifi-sta --config=/private/etc/firefly-wifi.conf >/private/var/tmp/firefly-wifi-sta.log 2>&1) </dev/null >/dev/null 2>&1 &",
+        "  fi",
+        ")",
+        "/bin/launchctl bootstrap system /Library/LaunchDaemons/org.unixnu.firefly.usbhci.plist 2>/dev/null || (",
+        "  if ! /bin/ps ax -o comm= | /usr/bin/grep -q 'firefly-usbhci'; then",
+        "    (/usr/local/bin/firefly-usbhci >/private/var/tmp/firefly-usbhci.log 2>&1) </dev/null >/dev/null 2>&1 &",
         "  fi",
         ")",
         "if [ -f /Library/GPUBundles/NativeMaliMetal.bundle/Contents/MacOS/FireflyPlayer ] && [ -d /Applications/FireflyPlayer.app/Contents/MacOS ]; then",
@@ -431,20 +456,33 @@ def parse_cs_meta(b: bytes):
         off += sz
     return cpusub, ft, t_off, t_sz, cs_off, cs_sz
 
-def build_ld64_adhoc_cs(code_b: bytes, ident: str, exec_base: int, exec_lim: int, exec_flags: int, alloc_sz: int) -> bytes:
+def build_ld64_adhoc_cs(code_b: bytes, ident: str, exec_base: int, exec_lim: int, exec_flags: int, alloc_sz: int, ent_xml: bytes = None) -> bytes:
     clim = len(code_b)
     nslots = (clim + 4095) // 4096
     idb = ident.encode("utf-8") + b"\x00"
     idoff = 88
-    hoff = idoff + len(idb)
+    nspec = 5 if ent_xml is not None else 0
+    ent_blob = (struct.pack(">II", 0xfade7171, 8 + len(ent_xml)) + ent_xml) if ent_xml is not None else b""
+    spec_hashes = (hashlib.sha256(ent_blob).digest() + bytes(4 * 32)) if ent_xml is not None else b""
+    hoff = idoff + len(idb) + nspec * 32
     cdlen = hoff + nslots * 32
-    sblen = 20 + cdlen
-    assert sblen <= alloc_sz
+    nblobs = 2 if ent_xml is not None else 1
+    hdr_sz = 12 + nblobs * 8
+    sblen = hdr_sz + cdlen + len(ent_blob)
+    assert sblen <= alloc_sz, f"sblen {sblen} > alloc_sz {alloc_sz}"
     hashes = b"".join(hashlib.sha256(code_b[i*4096:min((i+1)*4096, clim)]).digest() for i in range(nslots))
-    sb = struct.pack(">IIIII", 0xfade0cc0, sblen, 1, 0, 20)
-    cd = struct.pack(">IIIIIIIIIBBBBIIIIQQQQ", 0xfade0c02, cdlen, 0x20400, 0x20002, hoff, idoff, 0, nslots, clim, 32, 2, 0, 12, 0, 0, 0, 0, 0, exec_base, exec_lim, exec_flags)
-    raw = sb + cd + idb + hashes
+    flags = 0x00002 if ent_xml is not None else 0x20002
+    if ent_xml is not None:
+        sb = struct.pack(">IIIIIII", 0xfade0cc0, sblen, 2, 0, hdr_sz, 5, hdr_sz + cdlen)
+    else:
+        sb = struct.pack(">IIIII", 0xfade0cc0, sblen, 1, 0, hdr_sz)
+    cd = struct.pack(">IIIIIIIIIBBBBIIIIQQQQ", 0xfade0c02, cdlen, 0x20400, flags, hoff, idoff, nspec, nslots, clim, 32, 2, 0, 12, 0, 0, 0, 0, 0, exec_base, exec_lim, exec_flags)
+    raw = sb + cd + idb + spec_hashes + hashes + ent_blob
     return raw + bytes(alloc_sz - len(raw))
+
+ENTITLEMENTS_MAP = {
+    "firefly-usbhci": root / "platform/drivers/core/Rk3588UsbHost/firefly-usbhci.entitlements",
+}
 
 STRIP_BINS = (
     [a for a, _, _ in SETUP_APPS]
@@ -473,17 +511,21 @@ for bk in STRIP_BINS:
     pin.write_bytes(orig)
     subprocess.check_call([str(clt / "strip"), "-u", "-r", "-o", str(pst), str(pin)], stderr=subprocess.DEVNULL)
     st_len = pst.stat().st_size
+    ent_path = ENTITLEMENTS_MAP.get(bk)
+    ent_xml = ent_path.read_bytes() if ent_path and ent_path.is_file() else None
     est = (st_len + 4095) // 4096 + 2
-    asz = ((20 + 88 + len(bk) + 1 + est * 32) + 15) & ~15
+    nspec_pad = (5 * 32 + 8 + len(ent_xml) + 8) if ent_xml is not None else 0
+    asz = ((20 + 88 + len(bk) + 1 + est * 32 + nspec_pad) + 15) & ~15
     subprocess.check_call([str(clt / "codesign_allocate"), "-i", str(pst), "-a", arch, str(asz), "-o", str(pal)], stderr=subprocess.DEVNULL)
     alb = pal.read_bytes()
     _, ft2, to2, ts2, cso2, css2 = parse_cs_meta(alb)
-    signed = alb[:cso2] + build_ld64_adhoc_cs(alb[:cso2], bk, to2, ts2, 1 if ft2 == 2 else 0, css2)
-    if len(signed) + 512 < len(orig):
+    signed = alb[:cso2] + build_ld64_adhoc_cs(alb[:cso2], bk, to2, ts2, 1 if ft2 == 2 else 0, css2, ent_xml=ent_xml)
+    if ent_xml is not None or len(signed) + 512 < len(orig):
         nh = calc_cdhash(signed)
         cd_map[bk] = nh
         put_file(dest, 0o755, signed)
-        print(f"[build-userland] Stripped LC_SYMTAB & re-signed {bk}: {len(orig)} -> {len(signed)} B (saved {len(orig)-len(signed)} B, cdhash={nh[:12]}...)")
+        tag = "entitled" if ent_xml is not None else "stripped"
+        print(f"[build-userland] Signed ({tag}) {bk}: {len(orig)} -> {len(signed)} B (cdhash={nh[:12]}...)")
 
 cd_path.write_text(json.dumps(cd_map, indent=2) + "\n")
 aad.write(str(addon_path), files)

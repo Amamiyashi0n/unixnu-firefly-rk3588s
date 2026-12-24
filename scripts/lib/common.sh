@@ -17,11 +17,11 @@ FIREFLY_LLVM_CLANG="${FIREFLY_LLVM_CLANG:-/opt/unixnu-linux/llvm/bin/clang-24}"
 FIREFLY_CLT_BIN="${FIREFLY_CLT_BIN:-/opt/unixnu-linux/CommandLineTools/usr/bin}"
 FIREFLY_SDK_STUBS="$REPO_ROOT/build/sequoia-metal/sdk-stubs"
 
-# Frozen Prelinked Kernel Invariants (Probe 287 Native Hardware/Display IORegistry + PWM11 Fan Control + Independent HDMI0/Analog Audio Route: 0 B g_io_map growth)
-FROZEN_KERNEL_REL="build/sequoia-xnu/arm64-fileset/24H241-soft-pauth-apfs-v296.macho"
-FROZEN_KERNEL_ORIG_SHA256="f8bd403a13768eadcc196d2b3bf81056ef1bc8bb16e002c17d5d6834a107d545"
-FROZEN_KERNEL_TRANSLATED_SHA256="0f18b617e1b25e49606b96eed2097fbd520e246848a9c6b7baec5dbef34e01d5"
-FROZEN_ADT_BYTES=14860
+# Frozen Prelinked Kernel Invariants (Probe 305 sgx device_type + AppleCLCDMetaClass + DisplaySerialNumber + udid-version + IOBluetoothFamily + AppleUSBUserHCI)
+FROZEN_KERNEL_REL="build/sequoia-xnu/arm64-fileset/24H241-soft-pauth-apfs-v305.macho"
+FROZEN_KERNEL_ORIG_SHA256="8cc73000531eb410a95052291278b5eb0238a0fdd366206f239eae07951d5beb"
+FROZEN_KERNEL_TRANSLATED_SHA256="06d563f34110e6e2e3d5b6a9bfde3961aa9c897e2658692dff1bb92a225caa2e"
+FROZEN_ADT_BYTES=15304
 
 AGENT_FILES=(
   ".agent/README.md"

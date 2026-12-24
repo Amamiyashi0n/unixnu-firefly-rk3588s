@@ -1474,7 +1474,26 @@ public:
     NATIVE_LEGACY_LEAVES(LEAF)
 #undef LEAF
 };
-OSDefineMetaClassAndStructors(NativeLegacyDisplay,IOMobileFramebufferLegacy)
+// Register an abstract "AppleCLCD" OSMetaClass between IOMobileFramebufferLegacy and
+// NativeLegacyDisplay with zero vtable/ABI impact so IOObjectConformsTo(display, "AppleCLCD")
+// returns true for SPDisplaysReporter without adding a separate class vtable.
+class AppleCLCDMetaClass : public OSMetaClass {
+public:
+    AppleCLCDMetaClass()
+        : OSMetaClass("AppleCLCD", &IOMobileFramebufferLegacy::gMetaClass, sizeof(NativeLegacyDisplay)) {}
+    OSObject *alloc() const override { return nullptr; }
+};
+static AppleCLCDMetaClass gAppleCLCDMetaClass;
+NativeLegacyDisplay::MetaClass NativeLegacyDisplay::gMetaClass;
+const OSMetaClass *const NativeLegacyDisplay::metaClass = &NativeLegacyDisplay::gMetaClass;
+const OSMetaClass *const NativeLegacyDisplay::superClass = &gAppleCLCDMetaClass;
+NativeLegacyDisplay::NativeLegacyDisplay(const OSMetaClass *meta)
+    : IOMobileFramebufferLegacy(meta) {}
+NativeLegacyDisplay::~NativeLegacyDisplay() {}
+const OSMetaClass *NativeLegacyDisplay::getMetaClass() const { return &gMetaClass; }
+NativeLegacyDisplay::MetaClass::MetaClass()
+    : OSMetaClass("NativeLegacyDisplay", &gAppleCLCDMetaClass, sizeof(NativeLegacyDisplay)) {}
+OSDefineDefaultStructors(NativeLegacyDisplay,IOMobileFramebufferLegacy)
 extern "C" void native_legacy_direct_snapshot(void) {if(gDirectDisplay)gDirectDisplay->snapshot();}
 IOService *native_legacy_display_allocate(void) {return new NativeLegacyDisplay;}
 extern "C" void native_legacy_gpu_complete(void *display,int status) {if(display)static_cast<NativeLegacyDisplay *>(display)->gpuComplete(status);}

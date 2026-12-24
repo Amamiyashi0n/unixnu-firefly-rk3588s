@@ -51,6 +51,8 @@
 1. **硬件插接实测（实体外设依赖）**：
    - USB 3.0/2.0 全端口键鼠 HID 即插即用、USB U 盘、MicroSD（`Rk3588Sdmmc`）与 M.2 SATA0（`Rk3588PcieSata`）的原生 `IOBlockStorageDevice -> IOMedia -> DiskArbitration` 自动挂载驱动桥均已完成；接入实体 USB 3.0 U 盘、MicroSD 卡、SATA 盘或 2.4 GHz 无线键鼠接收器后即可直接体验与复测。
 2. **系统报告与桌面细项打磨（P2 可选）**：
+   - 已完成（Probe 299–311，内核 v305）：Apple 命令行工具链与 SDK、`SPHardwareDataType`（Chip/UDID/Mini）、`SPMemoryDataType`（LPDDR4）、`SPDisplaysDataType`（1920x1080@60）、`SPBluetoothDataType`（不再挂起）。
+   - **唯一未收敛缺口**：`SPUSBDataType` 仅显示 `AppleUSBUserHCI`，Realtek 网卡未枚举；`firefly-usbhci` 已签名带 entitlement 并常驻，但内核只下发 ControllerPowerOn/Start/Pause，从未下发 `PortPowerOn`（仅 Probe 307 开机时出现过一次）。下一步：反汇编 `AppleUSBHostController` 找出 PortPowerOn 触发条件。
    - 后续可进一步排查 `WindowServer` 在 `loginwindow` 界面的常驻 CPU 占用（或待桌面登录后复测真实负载），并按需补齐 `SPDisplaysDataType` 显示器分辨率行、`SPHardwareDataType` `Chip`/`Provisioning UDID` 与 `SPMemoryDataType` `LPDDR4` 字段；如有需要可探索轻量 BLE HID（HOGP）键鼠直连。
 3. **存储与构建收敛评估**：
    - 按 `.agent/consolidation-plan.md` 评估 `inputs/macos-15.8.3/` 中 `ota/` 与 `SharedSupport.dmg`（各 15 GiB）是否仅保留一份或冷备至外部存储。

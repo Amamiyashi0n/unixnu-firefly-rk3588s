@@ -61,7 +61,77 @@ kern_b = subprocess.check_output(["mtype", "-i", str(base_img), "::/EFI/UniXNU/P
 adt_b = subprocess.check_output(["mtype", "-i", str(base_img), "::/EFI/UniXNU/Payloads/kernel.macho.adt"])
 
 assert hashlib.sha256(kern_b).hexdigest() == exp_ksha, "Frozen kernel SHA-256 mismatch!"
-assert len(adt_b) == exp_adt, "Frozen ADT byte size mismatch!"
+
+def ensure_adt_sysinfo(raw: bytes) -> bytes:
+    """Idempotently ensure /product/product-soc-name, /chosen/dram-*, and /efi/platform in ADT."""
+    def parse(off):
+        nprops, nch = struct.unpack_from("<II", raw, off)
+        pos = off + 8
+        props = []
+        for _ in range(nprops):
+            nm = raw[pos:pos+32].split(b"\x00", 1)[0]
+            ln_raw = struct.unpack_from("<I", raw, pos+32)[0]
+            ln = ln_raw & 0x7fffffff
+            val = raw[pos+36:pos+36+ln]
+            props.append((nm, ln_raw & 0x80000000, val))
+            pos += 36 + ((ln + 3) & ~3)
+        children = []
+        for _ in range(nch):
+            ch, pos = parse(pos)
+            children.append(ch)
+        return [props, children], pos
+    def node_name(node):
+        for nm, _, val in node[0]:
+            if nm == b"name":
+                return val.split(b"\x00", 1)[0]
+        return b""
+    def set_prop(node, key: bytes, val: bytes):
+        for i, (nm, fl, _) in enumerate(node[0]):
+            if nm == key:
+                node[0][i] = (nm, fl, val)
+                return
+        node[0].append((key, 0, val))
+    def find_child(node, name: bytes):
+        for ch in node[1]:
+            if node_name(ch) == name:
+                return ch
+        return None
+    def encode(node) -> bytes:
+        out = bytearray(struct.pack("<II", len(node[0]), len(node[1])))
+        for nm, fl, val in node[0]:
+            assert len(nm) < 32
+            out += nm.ljust(32, b"\x00")
+            out += struct.pack("<I", fl | len(val))
+            out += val + bytes((-len(val)) & 3)
+        for ch in node[1]:
+            out += encode(ch)
+        return bytes(out)
+
+    tree, end = parse(0)
+    assert end == len(raw), f"ADT parse trailing bytes: {end} != {len(raw)}"
+    prod = find_child(tree, b"product")
+    if prod is not None:
+        set_prop(prod, b"product-soc-name", b"Rockchip RK3588S\x00")
+        set_prop(prod, b"udid-version", struct.pack("<I", 2))
+    chosen = find_child(tree, b"chosen")
+    if chosen is not None:
+        set_prop(chosen, b"dram-type", b"LPDDR4")
+        set_prop(chosen, b"dram-vendor", b"Rockchip 64-bit")
+    efi = find_child(tree, b"efi")
+    if efi is None:
+        efi = [[(b"name", 0, b"efi\x00")], []]
+        tree[1].append(efi)
+    plat = find_child(efi, b"platform")
+    if plat is None:
+        plat = [[(b"name", 0, b"platform\x00")], []]
+        efi[1].append(plat)
+    set_prop(plat, b"chassis-type", b"Mini")
+    set_prop(plat, b"Model", b"ROC-RK3588S-PC V12\x00")
+    set_prop(plat, b"SystemSerialNumber", b"FFRK3588S008\x00")
+    return encode(tree)
+
+adt_b = ensure_adt_sysinfo(adt_b)
+assert len(adt_b) == exp_adt, f"ADT byte size mismatch: {len(adt_b)} != {exp_adt}"
 
 pay = scratch / "EFI/UniXNU/Payloads"
 pay.mkdir(parents=True)
