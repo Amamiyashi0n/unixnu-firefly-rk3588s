@@ -1023,8 +1023,11 @@ void usbPollThread(void *, wait_result_t) {
       if (gUsb.ep1InBusy || idleSpins < 20) {
         IODelay(25);
         ++idleSpins;
-      } else {
+      } else if (idleSpins < 100) {
         IOSleep(1);
+        ++idleSpins;
+      } else {
+        IOSleep(4);
       }
     }
   }

@@ -599,8 +599,11 @@ __attribute__((noinline)) int ehciRxDeqLocked(uint64_t ubuf, uint32_t maxLen, ui
       }
     }
     if (!retired) {
-      for (uint32_t m = 0u; m < timeoutMs && gRxStreamActive; ++m) {
-        IOSleep(1);
+      for (uint32_t m = 0u; m < timeoutMs && gRxStreamActive; ) {
+        uint32_t step = (timeoutMs > 4u && m >= 10u) ? 4u : ((timeoutMs > 4u && m >= 2u) ? 2u : 1u);
+        if (step > timeoutMs - m) step = timeoutMs - m;
+        IOSleep(step);
+        m += step;
         __asm__ volatile("dsb ld" ::: "memory");
         if ((qHead->token & 0x80u) == 0u) { retired = true; break; }
       }
