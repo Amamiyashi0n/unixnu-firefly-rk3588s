@@ -64,6 +64,8 @@ extern "C" int firefly_cdev_mmap_slot(uint32_t slot, int64_t off, int prot);
 extern "C" void firefly_cdev_sync_slot(uint32_t slot);
 extern "C" void firefly_sensors_set_fan_override(int32_t duty);
 extern "C" int32_t firefly_sensors_get_fan_override(void);
+extern "C" void firefly_dvfs_set_profile(int32_t profile);
+extern "C" int32_t firefly_dvfs_get_profile(void);
 
 namespace {
 
@@ -275,6 +277,17 @@ int biIoctl(dev_t, unsigned long cmd, char *data, int, struct proc *) {
   }
   if (cmd == FIREFLY_BOARDIO_IOC_GET_FAN) {
     *reinterpret_cast<int32_t *>(data) = firefly_sensors_get_fan_override();
+    IOLockUnlock(gLock);
+    return 0;
+  }
+  if (cmd == FIREFLY_BOARDIO_IOC_SET_POWER_PROFILE) {
+    const int32_t prof = *reinterpret_cast<const int32_t *>(data);
+    firefly_dvfs_set_profile(prof);
+    IOLockUnlock(gLock);
+    return 0;
+  }
+  if (cmd == FIREFLY_BOARDIO_IOC_GET_POWER_PROFILE) {
+    *reinterpret_cast<int32_t *>(data) = firefly_dvfs_get_profile();
     IOLockUnlock(gLock);
     return 0;
   }

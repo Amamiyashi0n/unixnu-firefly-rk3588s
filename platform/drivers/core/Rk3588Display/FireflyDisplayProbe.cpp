@@ -634,6 +634,7 @@ void native_legacy_display_late_probe(void) {
     if (IOService *plat = IOService::getPlatform()) {
         if (IOService *platDev = plat->getProvider()) {
             platDev->setProperty("IOPlatformSerialNumber", "FFRK3588S008");
+            platDev->setProperty("ProvisioningUniqueDeviceID", "00003588-000800FF35880008");
             if (OSData *mn = OSData::withBytes("ROC-RK3588S-PC V12", 19)) {
                 platDev->setProperty("model-number", mn);
                 mn->release();
@@ -642,6 +643,12 @@ void native_legacy_display_late_probe(void) {
                 platDev->setProperty("board-id", bid);
                 bid->release();
             }
+        }
+        if (IORegistryEntry *cpusNode = IORegistryEntry::fromPath("/cpus", gIODTPlane)) {
+            const uint32_t pCores = 4u, eCores = 4u;
+            if (OSData *pd = OSData::withBytes(&pCores, 4)) { cpusNode->setProperty("p-core-count", pd); pd->release(); }
+            if (OSData *ed = OSData::withBytes(&eCores, 4)) { cpusNode->setProperty("e-core-count", ed); ed->release(); }
+            cpusNode->release();
         }
         IOService *agxSvc = nullptr;
         if (OSIterator *it = plat->getChildIterator(gIOServicePlane)) {

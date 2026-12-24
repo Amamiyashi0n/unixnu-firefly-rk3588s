@@ -88,6 +88,23 @@ static bool setFanOverride(int32_t duty) {
   return rc == 0;
 }
 
+static int32_t getPowerProfile(void) {
+  int fd = open("/dev/rkboardio", O_RDWR);
+  if (fd < 0) return 0;
+  int32_t prof = 0;
+  (void)ioctl(fd, FIREFLY_BOARDIO_IOC_GET_POWER_PROFILE, &prof);
+  close(fd);
+  return prof;
+}
+
+static bool setPowerProfile(int32_t prof) {
+  int fd = open("/dev/rkboardio", O_RDWR);
+  if (fd < 0) return false;
+  int rc = ioctl(fd, FIREFLY_BOARDIO_IOC_SET_POWER_PROFILE, &prof);
+  close(fd);
+  return rc == 0;
+}
+
 // ---- CoreAudio Live Device Discovery, Output/Input Switch, Volume & Mute ----
 static AudioDeviceID getDefaultDevice(AudioObjectPropertySelector sel) {
   AudioDeviceID dev = kAudioObjectUnknown;
@@ -236,6 +253,11 @@ static void setDeviceMuted(AudioDeviceID dev, AudioObjectPropertyScope scope, bo
 @property(nonatomic, strong) id miFanBal;
 @property(nonatomic, strong) id miFanPerf;
 @property(nonatomic, strong) id miFanMax;
+@property(nonatomic, strong) id miPwrSub;
+@property(nonatomic, strong) id pwrMenu;
+@property(nonatomic, strong) id miPwrBal;
+@property(nonatomic, strong) id miPwrPerf;
+@property(nonatomic, strong) id miPwrEco;
 @property(nonatomic, strong) id miHwHdr;
 @property(nonatomic, strong) id miRtcHdr;
 @property(nonatomic, copy)   NSString *lastSsid;
@@ -388,6 +410,20 @@ static void setDeviceMuted(AudioDeviceID dev, AudioObjectPropertyScope scope, bo
   [_fanMenu addItem:_miFanMax];
   [_miFanSub setSubmenu:_fanMenu];
 
+  _miPwrSub  = [self makeItem:@"Power Mode (Balanced)" action:nil];
+  [_miPwrSub setEnabled:YES];
+  _pwrMenu   = [[clsMenu alloc] initWithTitle:@"Power Mode"];
+  _miPwrBal  = [self makeItem:@"Balanced (Auto CPU/GPU DVFS)" action:@selector(onPowerProfile:)];
+  [_miPwrBal setTag:0];
+  _miPwrPerf = [self makeItem:@"High Performance (2.4 GHz / 800 MHz GPU)" action:@selector(onPowerProfile:)];
+  [_miPwrPerf setTag:1];
+  _miPwrEco  = [self makeItem:@"Eco / Power Saver (1.6 GHz / 500 MHz GPU)" action:@selector(onPowerProfile:)];
+  [_miPwrEco setTag:2];
+  [_pwrMenu addItem:_miPwrBal];
+  [_pwrMenu addItem:_miPwrPerf];
+  [_pwrMenu addItem:_miPwrEco];
+  [_miPwrSub setSubmenu:_pwrMenu];
+
   _miHwHdr  = [self makeItem:@"SoC: -- °C | Fan: -- | Power: -- mW" action:nil];
   _miRtcHdr = [self makeItem:@"RTC (HYM8563): --" action:nil];
 
@@ -420,6 +456,7 @@ static void setDeviceMuted(AudioDeviceID dev, AudioObjectPropertyScope scope, bo
 
   // Thermal, Fan & Hardware section
   [_menu addItem:_miHwHdr];
+  [_menu addItem:_miPwrSub];
   [_menu addItem:_miFanSub];
   [_menu addItem:_miRtcHdr];
   [_menu addItem:[self makeItem:@"Open System Monitor..." action:@selector(onOpenMonitor:)]];
@@ -483,6 +520,15 @@ static void setDeviceMuted(AudioDeviceID dev, AudioObjectPropertyScope scope, bo
   [(NSMenuItem *)_miFanMax   setState:(ov == 255 ? 1 : 0)];
 }
 
+- (void)refreshPowerProfileMenu {
+  int32_t prof = getPowerProfile();
+  const char *lbl = (prof == 1) ? "High Performance" : (prof == 2) ? "Eco" : "Balanced";
+  [_miPwrSub setTitle:[NSString stringWithFormat:@"Power Mode (%s)", lbl]];
+  [(NSMenuItem *)_miPwrBal  setState:(prof == 0 ? 1 : 0)];
+  [(NSMenuItem *)_miPwrPerf setState:(prof == 1 ? 1 : 0)];
+  [(NSMenuItem *)_miPwrEco  setState:(prof == 2 ? 1 : 0)];
+}
+
 - (void)refreshStatus:(id)timer {
   (void)timer;
   NSString *barTitle = @"Wi-Fi Off";
@@ -544,10 +590,12 @@ static void setDeviceMuted(AudioDeviceID dev, AudioObjectPropertyScope scope, bo
   NSString *rtc = extractKv(sens, @"rtc");
   NSString *pwr = extractKv(dvfs, @"power_mw");
   NSString *b01 = extractKv(dvfs, @"cpub01_mhz");
-  [_miHwHdr setTitle:[NSString stringWithFormat:@"SoC %.1f°C | Fan %@ | %@ mW | Big %@MHz",
-                      (double)socMc / 1000.0, fan.length ? fan : @"-", pwr.length ? pwr : @"-",
-                      b01.length ? b01 : @"-"]];
+  NSString *gpu = extractKv(dvfs, @"gpu_mhz");
+  [_miHwHdr setTitle:[NSString stringWithFormat:@"SoC %.1f°C | Big %@MHz | GPU %@MHz | %@ mW",
+                      (double)socMc / 1000.0, b01.length ? b01 : @"-",
+                      gpu.length ? gpu : @"-", pwr.length ? pwr : @"-"]];
   [_miRtcHdr setTitle:[NSString stringWithFormat:@"RTC (HYM8563): %@", rtc.length ? rtc : @"-"]];
+  [self refreshPowerProfileMenu];
   [self refreshFanMenuWithPwmStr:fan];
 }
 
@@ -603,6 +651,12 @@ static void setDeviceMuted(AudioDeviceID dev, AudioObjectPropertyScope scope, bo
 - (void)onFanPreset:(id)sender {
   int32_t duty = (int32_t)[(NSMenuItem *)sender tag];
   (void)setFanOverride(duty);
+  [self refreshStatus:nil];
+}
+
+- (void)onPowerProfile:(id)sender {
+  int32_t prof = (int32_t)[(NSMenuItem *)sender tag];
+  (void)setPowerProfile(prof);
   [self refreshStatus:nil];
 }
 
@@ -772,9 +826,10 @@ int main(int argc, char **argv) {
       id btn = [ctl.statusItem performSelector:@selector(button)];
       NSString *title = btn ? [btn title] : @"(none)";
       NSInteger items = [(NSMenu *)ctl.menu numberOfItems];
-      printf("FIREFLY_STATUSBAR_OK title='%s' menu_items=%ld out_slider=%d in_slider=%d fan_sub='%s' wifi='%s' bt='%s' audio='%s' hw='%s' rtc='%s'\n",
+      printf("FIREFLY_STATUSBAR_OK title='%s' menu_items=%ld out_slider=%d in_slider=%d pwr_sub='%s' fan_sub='%s' wifi='%s' bt='%s' audio='%s' hw='%s' rtc='%s'\n",
              title.UTF8String, (long)items,
              ctl.outVolSlider ? 1 : 0, ctl.inVolSlider ? 1 : 0,
+             [(NSMenuItem *)ctl.miPwrSub title].UTF8String,
              [(NSMenuItem *)ctl.miFanSub title].UTF8String,
              [(NSMenuItem *)ctl.miWifiHdr title].UTF8String,
              [(NSMenuItem *)ctl.miBtHdr title].UTF8String,

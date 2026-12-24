@@ -35,4 +35,7 @@ void gpuWatch();
 // setting of the clock service it may use (default 0 and 800), rk3588-gpu-boost-ms (default 200).
 void gpuGovernorRun(const Rk3588DvfsRail &rail, bool apply);
 
+uint32_t gpuCurrentMhz();
+uint32_t gpuCurrentMv();
+
 }  // namespace rk3588

@@ -21,6 +21,7 @@
 #include <pexpert/pexpert.h>
 #include <stdint.h>
 #include "Rk3588Governor.h"
+#include "Rk3588Gpu.h"
 #include "Rk3588Thermal.h"
 
 extern "C" uint64_t rk3588_cpu_idle_mach(int cpu);
@@ -36,6 +37,7 @@ constexpr uint64_t kStatsNs = 10000000000ull;
 constexpr uint64_t kLittleCoefficient = 100, kBigCoefficient = 300;
 
 volatile unsigned gThrottleSteps;
+volatile int32_t  gPowerProfile = 0; // 0 = balanced, 1 = performance, 2 = eco
 volatile uint32_t gSysCpulMhz = 0, gSysCpulMv = 0, gSysDsuMhz = 0;
 volatile uint32_t gSysB01Mhz = 0, gSysB01Mv = 0, gSysB23Mhz = 0, gSysB23Mv = 0;
 volatile uint32_t gSysBoosts = 0, gSysPowerMw = 0, gSysTopMw = 0;
@@ -57,6 +59,7 @@ void lowestAtLeast(const Domain &d, uint64_t mhzNeeded, unsigned *index) {
 }  // namespace
 
 unsigned governorThrottleSteps() { return gThrottleSteps; }
+int32_t governorPowerProfile() { return gPowerProfile; }
 
 void governorRun(Domain *domains, unsigned count, bool apply) {
   unsigned floorMhz = 0, boostMs = 300, tmax = 85;
@@ -153,19 +156,23 @@ void governorRun(Domain *domains, unsigned count, bool apply) {
       uint64_t busy = 0;
       for (unsigned c = d.cpu; c < d.cpu + d.cpus && c < cpusSeen; ++c)
         if (busyCpu[c] > busy) busy = busyCpu[c];
-      // the highest point the temperature allows, never under the floor
+      // the highest point the temperature and active power profile allow, never under the floor
       unsigned top = d.count - 1;
+      const int32_t prof = gPowerProfile;
+      if (prof == 2 && !d.hasDsu()) {
+        while (top > floorLevel[i] && d.level[top].mhz > 1608u) --top;
+      }
       for (unsigned step = 0; step < throttle && top > floorLevel[i]; ++step) --top;
       unsigned w = top;
-      if (busy < kHispeedPermille) {
+      if (prof != 1 && busy < kHispeedPermille) {
         lowestAtLeast(d, uint64_t(d.level[d.current].mhz) * busy * 125 / 100000, &w);
       }
       if (w < floorLevel[i]) w = floorLevel[i];
       if (!d.hasDsu()) {
         s.quiet = busy < kQuietPermille ? s.quiet + 1 : 0;
-        if (boost) {
+        if (boost || prof == 1) {
           w = top;
-        } else if (s.quiet < kQuietWindows) {
+        } else if (prof == 0 && s.quiet < kQuietWindows) {
           while (w + 1 < d.count && d.level[w].mhz * 2 < d.level[top].mhz) ++w;   // not under half the top rate while there is work
         }
       }
@@ -218,7 +225,7 @@ void governorRun(Domain *domains, unsigned count, bool apply) {
       State &s = state[i];
       if (!s.disabled) {
         unsigned dsuWant = 0;
-        lowestAtLeast(*little, boost ? 100000 : uint64_t(bigMhz) * 3 / 4, &dsuWant);
+        lowestAtLeast(*little, (boost || gPowerProfile == 1) ? 100000 : uint64_t(bigMhz) * 3 / 4, &dsuWant);
         unsigned target = little->current;
         if (want[i] > little->current) {
           target = want[i];
@@ -307,12 +314,24 @@ void governorRun(Domain *domains, unsigned count, bool apply) {
 
 }  // namespace rk3588
 
+extern "C" void firefly_dvfs_set_profile(int32_t profile) {
+  if (profile < 0 || profile > 2) profile = 0;
+  rk3588::gPowerProfile = profile;
+}
+
+extern "C" int32_t firefly_dvfs_get_profile(void) {
+  return rk3588::gPowerProfile;
+}
+
 extern "C" size_t firefly_dvfs_format(char *buf, size_t cap) {
   if (!buf || cap < 64) return 0;
+  const int32_t prof = rk3588::gPowerProfile;
+  const char *profStr = (prof == 1) ? "performance" : (prof == 2) ? "eco" : "balanced";
   int n = snprintf(buf, cap,
-      "cpub01_mhz=%u cpub01_mv=%u cpub23_mhz=%u cpub23_mv=%u cpul_mhz=%u cpul_mv=%u dsu_mhz=%u throttle_steps=%u boosts=%u power_mw=%u top_power_mw=%u saved_pct=%d",
+      "cpub01_mhz=%u cpub01_mv=%u cpub23_mhz=%u cpub23_mv=%u cpul_mhz=%u cpul_mv=%u dsu_mhz=%u gpu_mhz=%u gpu_mv=%u profile=%s throttle_steps=%u boosts=%u power_mw=%u top_power_mw=%u saved_pct=%d",
       rk3588::gSysB01Mhz, rk3588::gSysB01Mv, rk3588::gSysB23Mhz, rk3588::gSysB23Mv,
       rk3588::gSysCpulMhz, rk3588::gSysCpulMv, rk3588::gSysDsuMhz,
+      rk3588::gpuCurrentMhz(), rk3588::gpuCurrentMv(), profStr,
       rk3588::gThrottleSteps, rk3588::gSysBoosts, rk3588::gSysPowerMw, rk3588::gSysTopMw, rk3588::gSysSavedPct);
   if (n < 0) return 0;
   return static_cast<size_t>(n) < cap ? static_cast<size_t>(n) : (cap - 1);

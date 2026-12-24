@@ -13,4 +13,7 @@ void governorRun(Domain *domains, unsigned count, bool apply);
 // watching): the GPU governor lowers its own ceiling by the same number.
 unsigned governorThrottleSteps();
 
+// Runtime user power profile: 0 = Balanced (default), 1 = Performance, 2 = Eco / Power Saver.
+int32_t governorPowerProfile();
+
 }  // namespace rk3588

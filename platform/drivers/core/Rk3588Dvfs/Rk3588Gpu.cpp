@@ -29,6 +29,7 @@ constexpr uint32_t kGpuIdReg = 0x0, kGpuCommand = 0x30, kGpuStatus = 0x34, kCycl
 constexpr uint32_t kGpuId = 0xa8670005, kTimeEnable = 0x103;   // GPU_COMMAND: start the cycle counter (what the Mali driver's own clock probe writes)
 
 volatile uint32_t *gCru, *gPmu, *gGpu;
+volatile uint32_t gSysGpuMhz = 800, gSysGpuMv = 750;
 
 inline uint32_t cru(uint32_t off) { return gCru[off / 4]; }
 inline void cruWrite(uint32_t off, uint32_t value) {
@@ -341,11 +342,15 @@ void gpuGovernorRun(const Rk3588DvfsRail &rail, bool apply) {
 
     const unsigned load = busy * 1000 / samples;
     samples = busy = 0;
+    const int32_t prof = governorPowerProfile();
     unsigned top = ceiling;
+    if (prof == 2) {
+      while (top > floorLevel && kOpp[top].setting > 500u) --top;
+    }
     for (unsigned step = governorThrottleSteps(); step && top > floorLevel; --step) --top;
     const unsigned cur = currentLevel();
     unsigned want = top;
-    if (load < kHispeedPermille && t >= boostEnd) want = lowestAtLeast(floorLevel, top, uint64_t(kOpp[cur].actual) * load / kTargetPermille);
+    if (prof != 1 && load < kHispeedPermille && t >= boostEnd) want = lowestAtLeast(floorLevel, top, uint64_t(kOpp[cur].actual) * load / kTargetPermille);
     unsigned target = cur;
     if (cur > top) {
       target = top;   // too hot: down now
@@ -376,6 +381,8 @@ void gpuGovernorRun(const Rk3588DvfsRail &rail, bool apply) {
 
     // the model: the GPU's dynamic power is C f V^2 while it works (busy share `load`); the same work at the boot setting takes load * f / f_boot of the time
     const uint64_t mv = apply ? g.uv / 1000 : kBootUv / 1000, mhzCur = currentMhz();
+    gSysGpuMhz = static_cast<uint32_t>(mhzCur);
+    gSysGpuMv  = static_cast<uint32_t>(mv);
     const uint64_t work = uint64_t(load) * mhzCur * kGpuCoefficient;
     powerNowNs += work * mv * mv / 1000000000 * ns / 1000;
     powerBootNs += work * (kBootUv / 1000) * (kBootUv / 1000) / 1000000000 * ns / 1000;
@@ -400,5 +407,8 @@ void gpuGovernorRun(const Rk3588DvfsRail &rail, bool apply) {
     }
   }
 }
+
+uint32_t gpuCurrentMhz() { return gSysGpuMhz; }
+uint32_t gpuCurrentMv()  { return gSysGpuMv; }
 
 }  // namespace rk3588

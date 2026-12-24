@@ -52,7 +52,11 @@ toml_b = subprocess.check_output(["mtype", "-i", str(base_img), "::/EFI/UniXNU/u
 toml_s = toml_b.decode("utf-8")
 if "firefly-hdmi-audio=1" not in toml_s:
     toml_s = toml_s.replace("firefly-early-pauth=1\"", "firefly-early-pauth=1 firefly-hdmi-audio=1\"")
-    toml_b = toml_s.encode("utf-8")
+if "cpumask=31" in toml_s:
+    toml_s = toml_s.replace("cpumask=31", "cpumask=255")
+if "rk3588-gpu=0" in toml_s:
+    toml_s = toml_s.replace("rk3588-gpu=0", "rk3588-gpu=1 rk3588-gpu-min=300 rk3588-gpu-max=800")
+toml_b = toml_s.encode("utf-8")
 kern_b = subprocess.check_output(["mtype", "-i", str(base_img), "::/EFI/UniXNU/Payloads/kernel.macho"])
 adt_b = subprocess.check_output(["mtype", "-i", str(base_img), "::/EFI/UniXNU/Payloads/kernel.macho.adt"])
 
