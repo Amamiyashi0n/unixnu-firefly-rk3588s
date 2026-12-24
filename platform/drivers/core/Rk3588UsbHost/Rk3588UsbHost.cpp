@@ -519,6 +519,13 @@ void updateUsbCtrlMask() {
 
 void ensureUsb2HostControllersLocked() {
   if (gUsb2Inited) {
+    if (gEhci1) {
+      const uint32_t capw = rd32(gEhci1, 0x00);
+      const uint32_t cap1 = capw & 0xffu;
+      gEhci1HciVer = (capw >> 16) & 0xffffu;
+      gEhci1CfgFlag = rd32(gEhci1, cap1 + 0x40) & 1u;
+      gEhci1Ready = (gEhci1HciVer == 0x0100u) ? 1u : 0u;
+    }
     updateUsbCtrlMask();
     return;
   }
@@ -543,7 +550,7 @@ void ensureUsb2HostControllersLocked() {
     const uint32_t cap1 = capw & 0xffu;
     gEhci1HciVer = (capw >> 16) & 0xffffu;
     gEhci1CfgFlag = rd32(gEhci1, cap1 + 0x40) & 1u;
-    if (gEhci1HciVer == 0x0100u && gEhci1CfgFlag == 0u) {
+    if (gEhci1HciVer == 0x0100u) {
       gEhci1Ready = 1u;
     }
   }

@@ -9,6 +9,15 @@
 #include <unistd.h>
 #include "Rk3588UsbHost.h"
 
+static int wireless_hs_ready(void) {
+  char wbuf[512];
+  memset(wbuf, 0, sizeof(wbuf));
+  size_t wlen = sizeof(wbuf) - 1;
+  return (sysctlbyname("debug.firefly_wireless", wbuf, &wlen, NULL, 0) == 0 &&
+          strstr(wbuf, "ready=1") != NULL &&
+          strstr(wbuf, "wifi=[ready:1") != NULL) ? 1 : 0;
+}
+
 int main(void) {
   int fd = open("/dev/rkusb", O_RDWR);
   if (fd < 0) {
@@ -22,10 +31,12 @@ int main(void) {
     close(fd);
     return 2;
   }
+  int hs_wifi_ok = (!info.ehci1_companion_safe && info.ehci1_hciver == 0x0100u && wireless_hs_ready());
   if (info.magic != FIREFLY_USB_MAGIC || info.controller_mask != 0x1fu ||
-      !info.xhci_ready || !info.ehci1_companion_safe) {
-    fprintf(stderr, "USB5 info invalid: magic=0x%08x mask=0x%x xhci=%u ehci1_safe=%u\n",
-            info.magic, info.controller_mask, info.xhci_ready, info.ehci1_companion_safe);
+      !info.xhci_ready || (!info.ehci1_companion_safe && !hs_wifi_ok)) {
+    fprintf(stderr, "USB5 info invalid: magic=0x%08x mask=0x%x xhci=%u ehci1_ver=0x%04x ehci1_safe=%u hs_wifi=%d\n",
+            info.magic, info.controller_mask, info.xhci_ready, info.ehci1_hciver,
+            info.ehci1_companion_safe, hs_wifi_ok);
     close(fd);
     return 3;
   }
@@ -45,9 +56,10 @@ int main(void) {
   size_t slen = sizeof(sbuf) - 1;
   int sc_ok = (sysctlbyname("debug.firefly_usb", sbuf, &slen, NULL, 0) == 0 && slen > 0);
 
-  printf("[firefly-usb-bench] controllers=5/5(mask=0x%02x) xHCI(snpsid=0x%08x,ver=0x%04x) EHCI0(0x%04x) OHCI0(0x%02x) EHCI1(0x%04x,safe=%u) OHCI1(0x%02x,ctl=0x%08x)\n",
+  printf("[firefly-usb-bench] controllers=5/5(mask=0x%02x) xHCI(snpsid=0x%08x,ver=0x%04x) EHCI0(0x%04x) OHCI0(0x%02x) EHCI1(0x%04x,safe=%u,mode=%s) OHCI1(0x%02x,ctl=0x%08x)\n",
          info.controller_mask, info.snpsid, info.hci_ver, info.ehci0_hciver, info.ohci0_rev,
-         info.ehci1_hciver, info.ehci1_companion_safe, info.ohci1_rev, info.ohci1_control);
+         info.ehci1_hciver, info.ehci1_companion_safe, hs_wifi_ok ? "HS-WiFi" : "OHCI1-safe",
+         info.ohci1_rev, info.ohci1_control);
   printf("[firefly-usb-bench] XHCI_TRB_DMA completed=%u/%u elapsed_us=%u avg_rtt_ns=%u trbs_per_sec=%u sysctl_ok=%d\n",
          req.completed, req.iters, req.elapsed_us, req.avg_rtt_ns, req.trbs_per_sec, sc_ok);
 

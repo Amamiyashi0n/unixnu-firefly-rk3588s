@@ -25,6 +25,15 @@ static int check_sysctl_nonempty(const char *name) {
   return (sysctlbyname(name, buf, &len, NULL, 0) == 0 && len > 0) ? 1 : 0;
 }
 
+static int wireless_hs_ready(void) {
+  char buf[512];
+  memset(buf, 0, sizeof(buf));
+  size_t len = sizeof(buf) - 1;
+  return (sysctlbyname("debug.firefly_wireless", buf, &len, NULL, 0) == 0 &&
+          strstr(buf, "ready=1") != NULL &&
+          strstr(buf, "wifi=[ready:1") != NULL) ? 1 : 0;
+}
+
 int main(void) {
   int fails = 0;
 
@@ -48,11 +57,15 @@ int main(void) {
     FireflyUsbInfo ui = {0};
     FireflyUsbTrbBenchReq ub = {0};
     ub.iters = 32u;
-    int ok = (fd >= 0 && ioctl(fd, FIREFLY_USB_IOC_INFO, &ui) == 0 && ui.controller_mask == 0x1fu &&
-              ui.ehci1_companion_safe == 1u && ioctl(fd, FIREFLY_USB_IOC_TRB_BENCH, &ub) == 0 && ub.completed == 32u);
+    int info_ok = (fd >= 0 && ioctl(fd, FIREFLY_USB_IOC_INFO, &ui) == 0);
+    int ehci1_hs_wifi = (info_ok && !ui.ehci1_companion_safe && ui.ehci1_hciver == 0x0100u && wireless_hs_ready());
+    int ok = (info_ok && ui.controller_mask == 0x1fu &&
+              (ui.ehci1_companion_safe == 1u || ehci1_hs_wifi) &&
+              ioctl(fd, FIREFLY_USB_IOC_TRB_BENCH, &ub) == 0 && ub.completed == 32u);
     if (fd >= 0) close(fd);
-    printf("[e2e 2/9] USB5_HOST     ok=%d mask=0x%02x snpsid=0x%08x trb=%u/32(rtt=%uns)\n",
-           ok, ui.controller_mask, ui.snpsid, ub.completed, ub.avg_rtt_ns);
+    printf("[e2e 2/9] USB5_HOST     ok=%d mask=0x%02x ehci1=%s snpsid=0x%08x trb=%u/32(rtt=%uns)\n",
+           ok, ui.controller_mask, ehci1_hs_wifi ? "HS-WiFi" : (ui.ehci1_companion_safe ? "OHCI1-safe" : "BAD"),
+           ui.snpsid, ub.completed, ub.avg_rtt_ns);
     if (!ok) ++fails;
   }
 
