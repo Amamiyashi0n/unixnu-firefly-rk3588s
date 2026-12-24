@@ -876,6 +876,207 @@ L_el0_check_dit:
     cmp w0, w3
     b.eq L_el0_skip4
 
+    /* Fast case 6: ARMv8.4 FEAT_LRCPC2 (STLUR/LDAPUR/LDAPURS B/H/W/X) via AT S1E0{R,W} + hardware ldar/stlr */
+    movz w3, #0x0c00
+    movk w3, #0x3f20, lsl #16
+    and w2, w0, w3
+    movz w3, #0x0000
+    movk w3, #0x1900, lsl #16
+    cmp w2, w3
+    b.ne L_el0_check_pacga
+    lsr w10, w0, #30            /* sz: 0=B, 1=H, 2=W, 3=X */
+    ubfx w11, w0, #22, #2       /* opc: 0=STLUR, 1=LDAPUR, 2=LDAPURS64, 3=LDAPURS32 */
+    cmp w11, #2
+    b.lo Lel0_lrcpc2_valid
+    b.eq 2f
+    cmp w10, #1                 /* opc==3: valid iff sz <= 1 */
+    b.hi L_el0_bail_fast
+    b Lel0_lrcpc2_valid
+2:
+    cmp w10, #2                 /* opc==2: valid iff sz <= 2 */
+    b.hi L_el0_bail_fast
+Lel0_lrcpc2_valid:
+    sbfx x8, x0, #12, #9        /* signed 9-bit byte offset imm9 */
+    ubfx x2, x0, #5, #5         /* rn (31 = SP_EL0) */
+    cmp x2, #31
+    b.ne 3f
+    mrs x9, sp_el0
+    b 4f
+3:
+    adr x3, Lel0_read_reg_table
+    add x3, x3, x2, lsl #3
+    blr x3
+4:
+    add x8, x9, x8              /* effective user VA */
+    mov w2, #1
+    lsl w2, w2, w10             /* nbytes = 1, 2, 4, or 8 */
+    sub w2, w2, #1
+    tst x8, x2                  /* unaligned -> bail to C COPYIN/copyout (also prevents cross-page!) */
+    b.ne L_el0_bail_fast
+    cbnz w11, 5f
+    at s1e0w, x8
+    b 6f
+5:
+    at s1e0r, x8
+6:
+    isb
+    mrs x9, par_el1
+    tbnz x9, #0, L_el0_bail_fast
+    lsr x3, x9, #56
+    cbz x3, L_el0_bail_fast     /* reject Device-nGnRnE MMIO */
+    and x9, x9, #0x0000fffffffff000
+    and x3, x8, #0xfff
+    orr x9, x9, x3              /* physical address */
+    sub sp, sp, #32
+    str w0, [sp, #0]
+    str w10, [sp, #4]
+    str w11, [sp, #8]
+    str x1, [sp, #16]
+    str x9, [sp, #24]
+    mov x0, x9
+    bl _pmap_valid_address
+    cbz w0, Lel0_lrcpc2_bail_sub
+    ldr x0, [sp, #24]
+    bl _phystokv
+    cbz x0, Lel0_lrcpc2_bail_sub
+    mov x8, x0                  /* x8 = kernel linear VA */
+    ldr w0, [sp, #0]            /* w0 = instr */
+    ldr w10, [sp, #4]           /* w10 = sz */
+    ldr w11, [sp, #8]           /* w11 = opc */
+    ldr x1, [sp, #16]           /* x1 = elr_el1 */
+    add sp, sp, #32             /* restore sp so [sp,#0..#64] are saved user regs */
+    cbnz w11, Lel0_lrcpc2_load
+    /* STLUR (opc == 0): read user X[rt] (31 = XZR) and emit hardware stlr* */
+    and x2, x0, #31
+    adr x3, Lel0_read_reg_table
+    add x3, x3, x2, lsl #3
+    blr x3
+    cmp w10, #1
+    b.lo 7f
+    b.eq 8f
+    cmp w10, #2
+    b.eq 9f
+    stlr x9, [x8]
+    b L_el0_skip4
+7:
+    stlrb w9, [x8]
+    b L_el0_skip4
+8:
+    stlrh w9, [x8]
+    b L_el0_skip4
+9:
+    stlr w9, [x8]
+    b L_el0_skip4
+Lel0_lrcpc2_load:
+    cmp w10, #1
+    b.lo 10f
+    b.eq 11f
+    cmp w10, #2
+    b.eq 12f
+    ldar x9, [x8]
+    b Lel0_lrcpc2_store_rt
+10:
+    ldarb w9, [x8]
+    cmp w11, #2
+    b.lo Lel0_lrcpc2_store_rt
+    b.eq 13f
+    sxtb w9, w9
+    b Lel0_lrcpc2_store_rt
+13:
+    sxtb x9, w9
+    b Lel0_lrcpc2_store_rt
+11:
+    ldarh w9, [x8]
+    cmp w11, #2
+    b.lo Lel0_lrcpc2_store_rt
+    b.eq 14f
+    sxth w9, w9
+    b Lel0_lrcpc2_store_rt
+14:
+    sxth x9, w9
+    b Lel0_lrcpc2_store_rt
+12:
+    ldar w9, [x8]
+    cmp w11, #2
+    b.ne Lel0_lrcpc2_store_rt
+    sxtw x9, w9
+Lel0_lrcpc2_store_rt:
+    and x2, x0, #31
+    adr x3, Lel0_write_reg_table
+    add x3, x3, x2, lsl #3
+    blr x3
+    b L_el0_skip4
+Lel0_lrcpc2_bail_sub:
+    add sp, sp, #32
+    b L_el0_bail_fast
+
+Lel0_read_reg_table:
+    ldr x9, [sp, #0]
+    ret
+    ldr x9, [sp, #8]
+    ret
+    ldr x9, [sp, #16]
+    ret
+    ldr x9, [sp, #24]
+    ret
+    mov x9, x4
+    ret
+    mov x9, x5
+    ret
+    mov x9, x6
+    ret
+    mov x9, x7
+    ret
+    ldr x9, [sp, #32]
+    ret
+    ldr x9, [sp, #40]
+    ret
+    ldr x9, [sp, #48]
+    ret
+    ldr x9, [sp, #56]
+    ret
+    mov x9, x12
+    ret
+    mov x9, x13
+    ret
+    mov x9, x14
+    ret
+    mov x9, x15
+    ret
+    mov x9, x16
+    ret
+    mov x9, x17
+    ret
+    mov x9, x18
+    ret
+    mov x9, x19
+    ret
+    mov x9, x20
+    ret
+    mov x9, x21
+    ret
+    mov x9, x22
+    ret
+    mov x9, x23
+    ret
+    mov x9, x24
+    ret
+    mov x9, x25
+    ret
+    mov x9, x26
+    ret
+    mov x9, x27
+    ret
+    mov x9, x28
+    ret
+    mov x9, x29
+    ret
+    ldr x9, [sp, #64]
+    ret
+    mov x9, xzr
+    ret
+
+L_el0_check_pacga:
     /* Only pacga (0x9ac03000) needs C dispatch; reject all other opcodes immediately */
     movz w3, #0xfc00
     movk w3, #0xffe0, lsl #16
