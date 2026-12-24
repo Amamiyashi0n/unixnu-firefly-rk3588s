@@ -2100,6 +2100,70 @@ static int attach_configd_bootstrap(void) {
   return 0;
 }
 
+#define FIREFLY_WIFI_SVC_UUID "F1EF1188-21C0-4A80-8021-AC3588500001"
+
+static void ensure_sc_wifi_service_registered(const char *ifname) {
+  if (geteuid() != 0 || !ifname || !ifname[0]) return;
+  const char *plist = "/Library/Preferences/SystemConfiguration/preferences.plist";
+  if (access(plist, R_OK | W_OK) != 0) return;
+
+  char set_id[96] = {0};
+  FILE *fp = popen("/usr/libexec/PlistBuddy -c 'Print :CurrentSet' /Library/Preferences/SystemConfiguration/preferences.plist 2>/dev/null", "r");
+  if (fp) {
+    char buf[160] = {0};
+    if (fgets(buf, sizeof(buf), fp)) {
+      size_t n = strlen(buf);
+      while (n > 0 && (buf[n - 1] == '\n' || buf[n - 1] == '\r')) buf[--n] = '\0';
+      const char *slash = strrchr(buf, '/');
+      strlcpy(set_id, slash ? slash + 1 : buf, sizeof(set_id));
+    }
+    (void)pclose(fp);
+  }
+  if (set_id[0] == '\0') return;
+
+  char check_cmd[256];
+  snprintf(check_cmd, sizeof(check_cmd),
+           "/usr/libexec/PlistBuddy -c 'Print :NetworkServices:%s:UserDefinedName' %s >/dev/null 2>&1",
+           FIREFLY_WIFI_SVC_UUID, plist);
+  if (system(check_cmd) != 0) {
+    char reg_cmd[2048];
+    snprintf(reg_cmd, sizeof(reg_cmd),
+             "/usr/libexec/PlistBuddy "
+             "-c 'Add :NetworkServices:%s dict' "
+             "-c 'Add :NetworkServices:%s:UserDefinedName string \"Firefly Wi-Fi\"' "
+             "-c 'Add :NetworkServices:%s:DNS dict' "
+             "-c 'Add :NetworkServices:%s:IPv4 dict' "
+             "-c 'Add :NetworkServices:%s:IPv4:ConfigMethod string DHCP' "
+             "-c 'Add :NetworkServices:%s:IPv6 dict' "
+             "-c 'Add :NetworkServices:%s:IPv6:ConfigMethod string Automatic' "
+             "-c 'Add :NetworkServices:%s:Interface dict' "
+             "-c 'Add :NetworkServices:%s:Interface:DeviceName string %s' "
+             "-c 'Add :NetworkServices:%s:Interface:Hardware string AirPort' "
+             "-c 'Add :NetworkServices:%s:Interface:Type string Ethernet' "
+             "-c 'Add :NetworkServices:%s:Interface:UserDefinedName string \"Firefly Wi-Fi\"' "
+             "-c 'Add :NetworkServices:%s:Proxies dict' "
+             "-c 'Add :Sets:%s:Network:Service:%s dict' "
+             "-c 'Add :Sets:%s:Network:Service:%s:__LINK__ string /NetworkServices/%s' "
+             "-c 'Add :Sets:%s:Network:Global:IPv4:ServiceOrder:0 string %s' "
+             "%s >/dev/null 2>&1",
+             FIREFLY_WIFI_SVC_UUID, FIREFLY_WIFI_SVC_UUID, FIREFLY_WIFI_SVC_UUID,
+             FIREFLY_WIFI_SVC_UUID, FIREFLY_WIFI_SVC_UUID, FIREFLY_WIFI_SVC_UUID,
+             FIREFLY_WIFI_SVC_UUID, FIREFLY_WIFI_SVC_UUID, FIREFLY_WIFI_SVC_UUID, ifname,
+             FIREFLY_WIFI_SVC_UUID, FIREFLY_WIFI_SVC_UUID, FIREFLY_WIFI_SVC_UUID,
+             FIREFLY_WIFI_SVC_UUID,
+             set_id, FIREFLY_WIFI_SVC_UUID,
+             set_id, FIREFLY_WIFI_SVC_UUID, FIREFLY_WIFI_SVC_UUID,
+             set_id, FIREFLY_WIFI_SVC_UUID, plist);
+    (void)system(reg_cmd);
+  } else {
+    char upd_cmd[320];
+    snprintf(upd_cmd, sizeof(upd_cmd),
+             "/usr/libexec/PlistBuddy -c 'Set :NetworkServices:%s:Interface:DeviceName %s' %s >/dev/null 2>&1",
+             FIREFLY_WIFI_SVC_UUID, ifname, plist);
+    (void)system(upd_cmd);
+  }
+}
+
 static int open_utun_interface(char *ifname_out, size_t cap) {
   int fd = socket(PF_SYSTEM, SOCK_DGRAM, SYSPROTO_CONTROL);
   if (fd < 0) return -1;
@@ -2249,40 +2313,47 @@ static void configure_wifi_utun_and_dns(WifiStaCtx *s) {
 
         const void *ip_addrs[1] = { lip_cf };
         const void *dst_addrs[1] = { gw_cf };
-        CFArrayRef ip_arr  = CFArrayCreate(NULL, ip_addrs, 1, &kCFTypeArrayCallBacks);
-        CFArrayRef dst_arr = CFArrayCreate(NULL, dst_addrs, 1, &kCFTypeArrayCallBacks);
-        const void *ip_keys[6] = {
-          CFSTR("Addresses"), CFSTR("DestAddresses"), CFSTR("InterfaceName"),
+        char mask_str[20];
+        fmt_ip(s->netmask ? s->netmask : 0xffffff00u, mask_str);
+        CFStringRef mask_cf = CFStringCreateWithCString(NULL, mask_str, kCFStringEncodingUTF8);
+        const void *mask_addrs[1] = { mask_cf };
+        CFArrayRef ip_arr   = CFArrayCreate(NULL, ip_addrs, 1, &kCFTypeArrayCallBacks);
+        CFArrayRef dst_arr  = CFArrayCreate(NULL, dst_addrs, 1, &kCFTypeArrayCallBacks);
+        CFArrayRef mask_arr = CFArrayCreate(NULL, mask_addrs, 1, &kCFTypeArrayCallBacks);
+        const void *ip_keys[7] = {
+          CFSTR("Addresses"), CFSTR("SubnetMasks"), CFSTR("DestAddresses"), CFSTR("InterfaceName"),
           CFSTR("Router"), CFSTR("PrimaryInterface"), CFSTR("PrimaryService")
         };
-        const void *ip_vals[6] = {
-          ip_arr, dst_arr, if_cf, gw_cf, if_cf, CFSTR("org.unixnu.firefly.wifi")
+        const void *ip_vals[7] = {
+          ip_arr, mask_arr, dst_arr, if_cf, gw_cf, if_cf, CFSTR(FIREFLY_WIFI_SVC_UUID)
         };
-        CFDictionaryRef ip_dict = CFDictionaryCreate(NULL, ip_keys, ip_vals, 6,
+        CFDictionaryRef ip_dict = CFDictionaryCreate(NULL, ip_keys, ip_vals, 7,
                                                      &kCFTypeDictionaryKeyCallBacks,
                                                      &kCFTypeDictionaryValueCallBacks);
 
-        Boolean b1 = fn_set(sc, CFSTR("State:/Network/Service/org.unixnu.firefly.wifi/IPv4"), ip_dict);
-        Boolean b2 = fn_set(sc, CFSTR("State:/Network/Service/org.unixnu.firefly.wifi/DNS"), dns_dict);
-        Boolean b3 = fn_set(sc, CFSTR("Setup:/Network/Service/org.unixnu.firefly.wifi/DNS"), dns_dict);
+        ensure_sc_wifi_service_registered(s->utun_name);
+
+        Boolean b1 = fn_set(sc, CFSTR("State:/Network/Service/" FIREFLY_WIFI_SVC_UUID "/IPv4"), ip_dict);
+        Boolean b2 = fn_set(sc, CFSTR("State:/Network/Service/" FIREFLY_WIFI_SVC_UUID "/DNS"), dns_dict);
+        Boolean b3 = fn_set(sc, CFSTR("Setup:/Network/Service/" FIREFLY_WIFI_SVC_UUID "/DNS"), dns_dict);
         Boolean b4 = fn_set(sc, CFSTR("State:/Network/Global/IPv4"), ip_dict);
         Boolean b5 = fn_set(sc, CFSTR("State:/Network/Global/DNS"), dns_dict);
+        (void)fn_set(sc, CFSTR("State:/Network/Service/org.unixnu.firefly.wifi/IPv4"), ip_dict);
+        (void)fn_set(sc, CFSTR("State:/Network/Service/org.unixnu.firefly.wifi/DNS"), dns_dict);
         (void)fn_set(sc, CFSTR("State:/Network/Service/org.unixnu.firefly.utun/IPv4"), ip_dict);
         (void)fn_set(sc, CFSTR("State:/Network/Service/org.unixnu.firefly.utun/DNS"), dns_dict);
-        (void)fn_set(sc, CFSTR("Setup:/Network/Service/org.unixnu.firefly.utun/DNS"), dns_dict);
-        // Publish native macOS interface Link & named Wi-Fi Service descriptors for SystemConfiguration visibility
         const void *lk[1] = { CFSTR("Active") };
         const void *lv[1] = { kCFBooleanTrue };
         CFDictionaryRef link_dict = CFDictionaryCreate(kCFAllocatorDefault, lk, lv, 1,
                                                        &kCFTypeDictionaryKeyCallBacks,
                                                        &kCFTypeDictionaryValueCallBacks);
         const void *ifk[4] = { CFSTR("DeviceName"), CFSTR("Hardware"), CFSTR("Type"), CFSTR("UserDefinedName") };
-        const void *ifv[4] = { if_cf, CFSTR("AirPort"), CFSTR("Ethernet"), CFSTR("Firefly Wi-Fi (802.11ac)") };
+        const void *ifv[4] = { if_cf, CFSTR("AirPort"), CFSTR("Ethernet"), CFSTR("Firefly Wi-Fi") };
         CFDictionaryRef if_dict = CFDictionaryCreate(kCFAllocatorDefault, ifk, ifv, 4,
                                                      &kCFTypeDictionaryKeyCallBacks,
                                                      &kCFTypeDictionaryValueCallBacks);
         const void *svk[1] = { CFSTR("UserDefinedName") };
-        const void *svv[1] = { CFSTR("Firefly Wi-Fi (802.11ac)") };
+        const void *svv[1] = { CFSTR("Firefly Wi-Fi") };
         CFDictionaryRef svc_dict = CFDictionaryCreate(kCFAllocatorDefault, svk, svv, 1,
                                                       &kCFTypeDictionaryKeyCallBacks,
                                                       &kCFTypeDictionaryValueCallBacks);
@@ -2293,8 +2364,14 @@ static void configure_wifi_utun_and_dns(WifiStaCtx *s) {
         CFStringRef cf_ik = CFStringCreateWithCString(kCFAllocatorDefault, if_ip_key,   kCFStringEncodingUTF8);
         if (link_dict && cf_lk) (void)fn_set(sc, cf_lk, link_dict);
         if (cf_ik)              (void)fn_set(sc, cf_ik, ip_dict);
-        if (if_dict)            (void)fn_set(sc, CFSTR("Setup:/Network/Service/org.unixnu.firefly.wifi/Interface"), if_dict);
-        if (svc_dict)           (void)fn_set(sc, CFSTR("Setup:/Network/Service/org.unixnu.firefly.wifi"), svc_dict);
+        if (if_dict) {
+          (void)fn_set(sc, CFSTR("Setup:/Network/Service/" FIREFLY_WIFI_SVC_UUID "/Interface"), if_dict);
+          (void)fn_set(sc, CFSTR("Setup:/Network/Service/org.unixnu.firefly.wifi/Interface"), if_dict);
+        }
+        if (svc_dict) {
+          (void)fn_set(sc, CFSTR("Setup:/Network/Service/" FIREFLY_WIFI_SVC_UUID), svc_dict);
+          (void)fn_set(sc, CFSTR("Setup:/Network/Service/org.unixnu.firefly.wifi"), svc_dict);
+        }
         if (cf_lk)     CFRelease(cf_lk);
         if (cf_ik)     CFRelease(cf_ik);
         if (link_dict) CFRelease(link_dict);
@@ -2302,7 +2379,8 @@ static void configure_wifi_utun_and_dns(WifiStaCtx *s) {
         if (svc_dict)  CFRelease(svc_dict);
         s->sc_dns_ok = (b1 && b2 && b3 && b4 && b5) ? 1 : 0;
 
-        CFRelease(ip_dict); CFRelease(dst_arr); CFRelease(ip_arr);
+        CFRelease(ip_dict); CFRelease(mask_arr); CFRelease(mask_cf);
+        CFRelease(dst_arr); CFRelease(ip_arr);
         CFRelease(dns_dict); CFRelease(dom_arr); CFRelease(dns_arr);
         CFRelease(if_cf); CFRelease(dns_cf); CFRelease(lip_cf); CFRelease(gw_cf);
       }
@@ -2338,10 +2416,19 @@ static void write_sta_status_json(WifiStaCtx *s) {
     s->rate_prev_rx_bytes = s->rx_bytes;
   }
 
+  char ssid_safe[96];
+  size_t sj = 0;
+  for (size_t si = 0; s->ssid[si] && sj + 2 < sizeof(ssid_safe); ++si) {
+    char c = s->ssid[si];
+    if (c == '"' || c == '\\') ssid_safe[sj++] = '\\';
+    if ((unsigned char)c >= 0x20u && (unsigned char)c < 0x7fu) ssid_safe[sj++] = c;
+  }
+  ssid_safe[sj] = '\0';
+
   FILE *f = fopen(STA_STATUS_PATH ".tmp", "w");
   if (!f) return;
   fprintf(f,
-          "{\"state\":\"%s\",\"ifname\":\"%s\",\"usb_speed\":\"%s\",\"channel\":%u,\"center_ch\":%u,\"bw_mhz\":%u,\"band\":\"%s\","
+          "{\"state\":\"%s\",\"ssid\":\"%s\",\"ifname\":\"%s\",\"usb_speed\":\"%s\",\"channel\":%u,\"center_ch\":%u,\"bw_mhz\":%u,\"band\":\"%s\","
           "\"rssi_dbm\":%d,\"igi\":\"0x%02x\",\"bb_vht_ok\":%u,\"bb_vht_err\":%u,\"bb_fa\":%u,\"iqk_done\":%u,\"iqk_fail\":\"0x%02x\",\"last_rx_rate\":\"0x%02x\",\"max_rx_rate\":\"0x%02x\",\"last_rx_bw\":%u,\"aid\":%u,\"wpa2\":%u,\"ptk_installed\":%u,\"gtk_id\":%u,"
           "\"ip\":\"%s\",\"netmask\":\"%s\",\"gateway\":\"%s\",\"dns\":\"%s\","
           "\"sc_dns_ok\":%d,\"pid\":%d,\"uptime_s\":%llu,"
@@ -2352,7 +2439,7 @@ static void write_sta_status_json(WifiStaCtx *s) {
           "\"rekeys\":%llu,\"reconnects\":%llu,"
           "\"bt_ready\":%u,\"bt_fw\":\"0x%04x_%04x\","
           "\"usb_ctrl\":%u,\"usb_pipe\":%u,\"usb_err\":%u}\n",
-          s->state_str, s->utun_name[0] ? s->utun_name : "none",
+          s->state_str, ssid_safe, s->utun_name[0] ? s->utun_name : "none",
           s->high_speed ? "HS-480M" : "FS-12M", s->channel, s->center_ch ? s->center_ch : s->channel,
           (s->bw == 2u) ? 80u : ((s->bw == 1u) ? 40u : 20u),
           s->is_5g ? "5GHz" : "2.4GHz", (int)s->rssi, (unsigned)s->cur_igi,

@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // FireflyStatusBar.mm: Native macOS Sequoia 15.8.3 (arm64e PAC) Menu Bar Status Agent
 //   (/Applications/FireflyStatusBar.app, LaunchAgent org.unixnu.firefly.statusbar).
-//   Exposes live RK3588S Wi-Fi (802.11ac 80 MHz), Bluetooth 4.2 BLE, HDMI0+ES8388 Audio,
-//   and SoC Thermal/Fan/DVFS/RTC hardware controls directly in the macOS Aqua top menu bar.
+//   Exposes live RK3588S Wi-Fi (802.11ac 80 MHz), Bluetooth 4.2 BLE, 1-Click CoreAudio
+//   HDMI0/ES8388 Output Switcher + Mute Toggle, and SoC Thermal/Fan/DVFS/RTC telemetry
+//   directly in the macOS Aqua top menu bar.
 #import <Cocoa/Cocoa.h>
+#import <CoreAudio/CoreAudio.h>
 #import <CoreFoundation/CoreFoundation.h>
 #include <fcntl.h>
 #include <signal.h>
@@ -64,6 +66,93 @@ static void launchDetached(const char *path, const char *arg1, const char *arg2)
   }
 }
 
+// ---- CoreAudio Live Device Discovery, 1-Click Output Switch & Mute ----
+static AudioDeviceID getDefaultOutputDevice(void) {
+  AudioDeviceID dev = kAudioObjectUnknown;
+  UInt32 sz = sizeof(dev);
+  AudioObjectPropertyAddress pa = {
+    kAudioHardwarePropertyDefaultOutputDevice,
+    kAudioObjectPropertyScopeGlobal,
+    kAudioObjectPropertyElementMain
+  };
+  (void)AudioObjectGetPropertyData(kAudioObjectSystemObject, &pa, 0, nullptr, &sz, &dev);
+  return dev;
+}
+
+static void setDefaultOutputDevice(AudioDeviceID dev) {
+  if (dev == kAudioObjectUnknown) return;
+  UInt32 sz = sizeof(dev);
+  AudioObjectPropertyAddress paOut = {
+    kAudioHardwarePropertyDefaultOutputDevice,
+    kAudioObjectPropertyScopeGlobal,
+    kAudioObjectPropertyElementMain
+  };
+  AudioObjectPropertyAddress paSys = {
+    kAudioHardwarePropertyDefaultSystemOutputDevice,
+    kAudioObjectPropertyScopeGlobal,
+    kAudioObjectPropertyElementMain
+  };
+  (void)AudioObjectSetPropertyData(kAudioObjectSystemObject, &paOut, 0, nullptr, sz, &dev);
+  (void)AudioObjectSetPropertyData(kAudioObjectSystemObject, &paSys, 0, nullptr, sz, &dev);
+}
+
+static AudioDeviceID findAudioDeviceByUid(const char *targetUid) {
+  AudioObjectPropertyAddress pa = {
+    kAudioHardwarePropertyDevices,
+    kAudioObjectPropertyScopeGlobal,
+    kAudioObjectPropertyElementMain
+  };
+  UInt32 sz = 0;
+  if (AudioObjectGetPropertyDataSize(kAudioObjectSystemObject, &pa, 0, nullptr, &sz) != noErr || sz == 0)
+    return kAudioObjectUnknown;
+  UInt32 cnt = sz / sizeof(AudioDeviceID);
+  if (cnt > 16) cnt = 16;
+  AudioDeviceID devs[16];
+  sz = cnt * sizeof(AudioDeviceID);
+  if (AudioObjectGetPropertyData(kAudioObjectSystemObject, &pa, 0, nullptr, &sz, devs) != noErr)
+    return kAudioObjectUnknown;
+  for (UInt32 i = 0; i < cnt; ++i) {
+    CFStringRef uid = nullptr;
+    UInt32 usz = sizeof(uid);
+    AudioObjectPropertyAddress ua = {
+      kAudioDevicePropertyDeviceUID,
+      kAudioObjectPropertyScopeGlobal,
+      kAudioObjectPropertyElementMain
+    };
+    if (AudioObjectGetPropertyData(devs[i], &ua, 0, nullptr, &usz, &uid) == noErr && uid) {
+      char buf[128] = {};
+      CFStringGetCString(uid, buf, sizeof(buf), kCFStringEncodingUTF8);
+      CFRelease(uid);
+      if (strcmp(buf, targetUid) == 0) return devs[i];
+    }
+  }
+  return kAudioObjectUnknown;
+}
+
+static bool getDeviceMuted(AudioDeviceID dev) {
+  if (dev == kAudioObjectUnknown) return false;
+  UInt32 muted = 0;
+  UInt32 sz = sizeof(muted);
+  AudioObjectPropertyAddress pa = {
+    kAudioDevicePropertyMute,
+    kAudioDevicePropertyScopeOutput,
+    kAudioObjectPropertyElementMain
+  };
+  if (AudioObjectGetPropertyData(dev, &pa, 0, nullptr, &sz, &muted) == noErr) return muted != 0;
+  return false;
+}
+
+static void setDeviceMuted(AudioDeviceID dev, bool muted) {
+  if (dev == kAudioObjectUnknown) return;
+  UInt32 v = muted ? 1u : 0u;
+  AudioObjectPropertyAddress pa = {
+    kAudioDevicePropertyMute,
+    kAudioDevicePropertyScopeOutput,
+    kAudioObjectPropertyElementMain
+  };
+  (void)AudioObjectSetPropertyData(dev, &pa, 0, nullptr, sizeof(v), &v);
+}
+
 @interface FireflyStatusBarController : NSObject
 @property(nonatomic, strong) id statusItem;
 @property(nonatomic, strong) id menu;
@@ -71,6 +160,9 @@ static void launchDetached(const char *path, const char *arg1, const char *arg2)
 @property(nonatomic, strong) id miWifiSub;
 @property(nonatomic, strong) id miBtHdr;
 @property(nonatomic, strong) id miAudioHdr;
+@property(nonatomic, strong) id miAudioHdmi;
+@property(nonatomic, strong) id miAudioAnalog;
+@property(nonatomic, strong) id miAudioMute;
 @property(nonatomic, strong) id miHwHdr;
 @property(nonatomic, strong) id miRtcHdr;
 @property(nonatomic, copy)   NSString *lastSsid;
@@ -99,12 +191,15 @@ static void launchDetached(const char *path, const char *arg1, const char *arg2)
   if (!_statusItem) return NO;
 
   _menu = [[clsMenu alloc] initWithTitle:@"Firefly RK3588S"];
-  _miWifiHdr  = [self makeItem:@"Wi-Fi: Checking..." action:nil];
-  _miWifiSub  = [self makeItem:@"  IP: -- | RX/TX: --" action:nil];
-  _miBtHdr    = [self makeItem:@"Bluetooth 4.2: Checking..." action:nil];
-  _miAudioHdr = [self makeItem:@"Audio: ES8388 3.5mm + HDMI0 Digital (48 kHz)" action:nil];
-  _miHwHdr    = [self makeItem:@"SoC: -- °C | Fan: -- | Power: -- mW" action:nil];
-  _miRtcHdr   = [self makeItem:@"RTC (HYM8563): --" action:nil];
+  _miWifiHdr     = [self makeItem:@"Wi-Fi: Checking..." action:nil];
+  _miWifiSub     = [self makeItem:@"  IP: -- | RX/TX: --" action:nil];
+  _miBtHdr       = [self makeItem:@"Bluetooth 4.2: Checking..." action:nil];
+  _miAudioHdr    = [self makeItem:@"Audio Output (48 kHz CoreAudio):" action:nil];
+  _miAudioHdmi   = [self makeItem:@"  HDMI0 Digital Audio (I2S5)" action:@selector(onSelectHdmiAudio:)];
+  _miAudioAnalog = [self makeItem:@"  3.5mm Headphone / Line Out (ES8388)" action:@selector(onSelectAnalogAudio:)];
+  _miAudioMute   = [self makeItem:@"  Mute Audio Output" action:@selector(onToggleMute:)];
+  _miHwHdr       = [self makeItem:@"SoC: -- °C | Fan: -- | Power: -- mW" action:nil];
+  _miRtcHdr      = [self makeItem:@"RTC (HYM8563): --" action:nil];
 
   [_menu addItem:_miWifiHdr];
   [_menu addItem:_miWifiSub];
@@ -119,6 +214,9 @@ static void launchDetached(const char *path, const char *arg1, const char *arg2)
   [_menu addItem:[clsMi performSelector:@selector(separatorItem)]];
 
   [_menu addItem:_miAudioHdr];
+  [_menu addItem:_miAudioHdmi];
+  [_menu addItem:_miAudioAnalog];
+  [_menu addItem:_miAudioMute];
   [_menu addItem:[self makeItem:@"Open Sound Settings..." action:@selector(onOpenSoundSettings:)]];
   [_menu addItem:[self makeItem:@"Open Network Settings..." action:@selector(onOpenNetSettings:)]];
   [_menu addItem:[clsMi performSelector:@selector(separatorItem)]];
@@ -133,6 +231,23 @@ static void launchDetached(const char *path, const char *arg1, const char *arg2)
   return YES;
 }
 
+- (void)refreshAudioMenu {
+  AudioDeviceID curOut    = getDefaultOutputDevice();
+  AudioDeviceID hdmiDev   = findAudioDeviceByUid("FireflyRK3588SHdmi_UID");
+  AudioDeviceID analogDev = findAudioDeviceByUid("FireflyRK3588SAudio_UID");
+  bool hdmiSel   = (hdmiDev != kAudioObjectUnknown && curOut == hdmiDev);
+  bool analogSel = (analogDev != kAudioObjectUnknown && curOut == analogDev);
+  bool muted     = getDeviceMuted(curOut);
+
+  [(NSMenuItem *)_miAudioHdmi setState:(hdmiSel ? 1 : 0)];
+  [(NSMenuItem *)_miAudioHdmi setEnabled:(hdmiDev != kAudioObjectUnknown)];
+  [(NSMenuItem *)_miAudioAnalog setState:(analogSel ? 1 : 0)];
+  [(NSMenuItem *)_miAudioAnalog setEnabled:(analogDev != kAudioObjectUnknown)];
+  [(NSMenuItem *)_miAudioMute setState:(muted ? 1 : 0)];
+  [_miAudioHdr setTitle:[NSString stringWithFormat:@"Audio Output (48 kHz%s):",
+                         muted ? " | MUTED" : (hdmiSel ? " | HDMI0" : " | 3.5mm")]];
+}
+
 - (void)refreshStatus:(id)timer {
   (void)timer;
   NSString *barTitle = @"Wi-Fi Off";
@@ -144,6 +259,8 @@ static void launchDetached(const char *path, const char *arg1, const char *arg2)
     NSDictionary *sj = [NSJSONSerialization JSONObjectWithData:staData options:0 error:nil];
     if ([sj isKindOfClass:[NSDictionary class]]) {
       NSString *st = [sj[@"state"] isKindOfClass:[NSString class]] ? sj[@"state"] : @"offline";
+      NSString *ssid = [sj[@"ssid"] isKindOfClass:[NSString class]] ? sj[@"ssid"] : @"";
+      if (ssid.length > 0) _lastSsid = ssid;
       if ([st isEqualToString:@"connected"]) {
         NSString *band = sj[@"band"] ?: @"5GHz";
         NSNumber *bw   = sj[@"bw_mhz"] ?: @80;
@@ -155,7 +272,9 @@ static void launchDetached(const char *path, const char *arg1, const char *arg2)
         NSNumber *txk  = sj[@"tx_kbps"] ?: @0;
         NSString *bTag = [band hasPrefix:@"5"] ? @"5G" : @"2.4G";
         barTitle = [NSString stringWithFormat:@"Wi-Fi %@ %@dBm", bTag, rssi];
-        wifiHdr  = [NSString stringWithFormat:@"Wi-Fi: Online (%@ %@MHz ch%@ | %@ dBm)", band, bw, ch, rssi];
+        wifiHdr  = ssid.length > 0
+            ? [NSString stringWithFormat:@"Wi-Fi: %@ (%@ %@MHz ch%@ | %@ dBm)", ssid, band, bw, ch, rssi]
+            : [NSString stringWithFormat:@"Wi-Fi: Online (%@ %@MHz ch%@ | %@ dBm)", band, bw, ch, rssi];
         wifiSub  = [NSString stringWithFormat:@"  %@ %@ | RX %@ / TX %@ kbps", ifn, ip, rxk, txk];
       } else {
         barTitle = [NSString stringWithFormat:@"Wi-Fi (%@)", st];
@@ -181,15 +300,38 @@ static void launchDetached(const char *path, const char *arg1, const char *arg2)
     [_miBtHdr setTitle:@"Bluetooth 4.2: Standby (RTL8821CU)"];
   }
 
+  [self refreshAudioMenu];
+
   NSString *sens = readSysctlStr("debug.firefly_sensors");
   NSString *dvfs = readSysctlStr("debug.firefly_dvfs");
   int socMc = [extractKv(sens, @"soc_mc") intValue];
   NSString *fan = extractKv(sens, @"fan_pwm");
   NSString *rtc = extractKv(sens, @"rtc");
   NSString *pwr = extractKv(dvfs, @"power_mw");
-  [_miHwHdr setTitle:[NSString stringWithFormat:@"SoC %.1f°C | Fan %@ | %@ mW | Mali-G610",
-                      (double)socMc / 1000.0, fan.length ? fan : @"-", pwr.length ? pwr : @"-"]];
+  NSString *b01 = extractKv(dvfs, @"cpub01_mhz");
+  [_miHwHdr setTitle:[NSString stringWithFormat:@"SoC %.1f°C | Fan %@ | %@ mW | Big %@MHz",
+                      (double)socMc / 1000.0, fan.length ? fan : @"-", pwr.length ? pwr : @"-",
+                      b01.length ? b01 : @"-"]];
   [_miRtcHdr setTitle:[NSString stringWithFormat:@"RTC (HYM8563): %@", rtc.length ? rtc : @"-"]];
+}
+
+- (void)onSelectHdmiAudio:(id)sender {
+  (void)sender;
+  setDefaultOutputDevice(findAudioDeviceByUid("FireflyRK3588SHdmi_UID"));
+  [self refreshAudioMenu];
+}
+
+- (void)onSelectAnalogAudio:(id)sender {
+  (void)sender;
+  setDefaultOutputDevice(findAudioDeviceByUid("FireflyRK3588SAudio_UID"));
+  [self refreshAudioMenu];
+}
+
+- (void)onToggleMute:(id)sender {
+  (void)sender;
+  AudioDeviceID curOut = getDefaultOutputDevice();
+  setDeviceMuted(curOut, !getDeviceMuted(curOut));
+  [self refreshAudioMenu];
 }
 
 - (void)onConnectWifi:(id)sender {
@@ -297,13 +439,14 @@ int main(int argc, char **argv) {
       id btn = [ctl.statusItem performSelector:@selector(button)];
       NSString *title = btn ? [btn title] : @"(none)";
       NSInteger items = [(NSMenu *)ctl.menu numberOfItems];
-      printf("FIREFLY_STATUSBAR_OK title='%s' menu_items=%ld wifi='%s' bt='%s' hw='%s' rtc='%s'\n",
+      printf("FIREFLY_STATUSBAR_OK title='%s' menu_items=%ld wifi='%s' bt='%s' audio='%s' hw='%s' rtc='%s'\n",
              title.UTF8String, (long)items,
              [(NSMenuItem *)ctl.miWifiHdr title].UTF8String,
              [(NSMenuItem *)ctl.miBtHdr title].UTF8String,
+             [(NSMenuItem *)ctl.miAudioHdr title].UTF8String,
              [(NSMenuItem *)ctl.miHwHdr title].UTF8String,
              [(NSMenuItem *)ctl.miRtcHdr title].UTF8String);
-      return (items >= 10) ? 0 : 2;
+      return (items >= 15) ? 0 : 2;
     }
 
     [NSTimer scheduledTimerWithTimeInterval:3.0 target:ctl selector:@selector(refreshStatus:) userInfo:nil repeats:YES];

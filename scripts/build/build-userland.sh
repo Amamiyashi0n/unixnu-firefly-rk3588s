@@ -104,7 +104,7 @@ build_one() {
       build_mm_app "$name" -I"$SDK_PATH/usr/include/libxml2"
       ;;
     # Group C: arm64e Aqua apps with CoreAudio + pthread
-    FireflySignalLab|FireflyAudioStudio)
+    FireflySignalLab|FireflyAudioStudio|FireflyStatusBar)
       build_mm_app "$name" -lpthread -framework CoreAudio
       ;;
     # Group D: arm64e Aqua app with pthread
@@ -118,7 +118,7 @@ build_one() {
     FireflyQuantumStudio|FireflyLatticeStudio|FireflyDynamicsStudio|FireflySpatialStudio|\
     FireflySemanticStudio|FireflyScriptStudio|FireflyRenderStudio|FireflyNeuralForge|\
     FireflyVaultHub|FireflyReportStudio|FireflyBenchLab|FireflyControlDeck|\
-    FireflyMediaForge|FireflyVision|FireflyMonitor|FireflyWireless|FireflyStatusBar)
+    FireflyMediaForge|FireflyVision|FireflyMonitor|FireflyWireless)
       build_mm_app "$name"
       ;;
     # Group E2: arm64e CoreAudio HAL AudioServerPlugIn bundle

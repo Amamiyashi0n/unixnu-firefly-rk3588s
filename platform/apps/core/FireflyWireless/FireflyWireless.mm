@@ -1246,29 +1246,43 @@ static bool loadLiveStaStatusIntoState(WirelessDashboardState *st) {
   _pskField = pf;
   [self addSubview:pf];
 
-  NSButton *btnConn = [[clsBtn alloc] initWithFrame:NSMakeRect(rightX + 10.0, 36.0 + 10.0, 128.0, 26.0)];
+  NSButton *btnConn = [[clsBtn alloc] initWithFrame:NSMakeRect(rightX + 10.0, 36.0 + 10.0, 112.0, 26.0)];
   btnConn.title = @"Connect & Save";
   btnConn.bezelStyle = NSBezelStyleRounded;
   btnConn.target = self;
   btnConn.action = @selector(onConnectClicked:);
   [self addSubview:btnConn];
 
-  NSButton *btnDisc = [[clsBtn alloc] initWithFrame:NSMakeRect(rightX + 144.0, 36.0 + 10.0, 96.0, 26.0)];
+  NSButton *btnDisc = [[clsBtn alloc] initWithFrame:NSMakeRect(rightX + 126.0, 36.0 + 10.0, 84.0, 26.0)];
   btnDisc.title = @"Disconnect";
   btnDisc.bezelStyle = NSBezelStyleRounded;
   btnDisc.target = self;
   btnDisc.action = @selector(onDisconnectClicked:);
   [self addSubview:btnDisc];
 
-  NSTextField *lbl = [[clsTf alloc] initWithFrame:NSMakeRect(rightX + 248.0, 36.0 + 12.0, rightW - 258.0, 20.0)];
+  NSButton *btnBle = [[clsBtn alloc] initWithFrame:NSMakeRect(rightX + 214.0, 36.0 + 10.0, 74.0, 26.0)];
+  btnBle.title = @"Scan BLE";
+  btnBle.bezelStyle = NSBezelStyleRounded;
+  btnBle.target = self;
+  btnBle.action = @selector(onScanBleClicked:);
+  [self addSubview:btnBle];
+
+  NSButton *btnAps = [[clsBtn alloc] initWithFrame:NSMakeRect(rightX + 292.0, 36.0 + 10.0, 74.0, 26.0)];
+  btnAps.title = @"Scan APs";
+  btnAps.bezelStyle = NSBezelStyleRounded;
+  btnAps.target = self;
+  btnAps.action = @selector(onScanApsClicked:);
+  [self addSubview:btnAps];
+
+  NSTextField *lbl = [[clsTf alloc] initWithFrame:NSMakeRect(rightX + 372.0, 36.0 + 12.0, rightW - 382.0, 20.0)];
   lbl.editable = NO;
   lbl.bordered = NO;
   lbl.drawsBackground = NO;
   lbl.textColor = [NSColor colorWithDeviceRed:0.74 green:0.95 blue:0.86 alpha:1.0];
-  lbl.font = [NSFont monospacedSystemFontOfSize:10.0 weight:0.0];
+  lbl.font = [NSFont monospacedSystemFontOfSize:9.8 weight:0.0];
   lbl.stringValue = (_dashState && _dashState->staOnline)
-      ? [NSString stringWithFormat:@"Online: %s (%s)", _dashState->staSsid, _dashState->staIp]
-      : @"Idle — enter SSID/PSK";
+      ? [NSString stringWithFormat:@"Online: %s", _dashState->staIp]
+      : @"Idle — enter SSID";
   _actionStatusLabel = lbl;
   [self addSubview:lbl];
 }
@@ -1320,6 +1334,36 @@ static bool loadLiveStaStatusIntoState(WirelessDashboardState *st) {
   (void)sender;
   [self writeDaemonCmd:@"DISCONNECT" ssid:@"" psk:@""];
   [(NSTextField *)_actionStatusLabel setStringValue:@"Disconnect sent..."];
+}
+- (void)onScanBleClicked:(id)sender {
+  (void)sender;
+  if (!_dashState) return;
+  [(NSTextField *)_actionStatusLabel setStringValue:@"Scanning BLE..."];
+  WirelessDashboardState *stPtr = _dashState;
+  dispatch_async(dispatch_get_global_queue(0, 0), ^{
+    bool ok = runActiveBle42Scan(stPtr, 900u);
+    dispatch_async(dispatch_get_main_queue(), ^{
+      [(NSTextField *)_actionStatusLabel setStringValue:ok
+          ? [NSString stringWithFormat:@"BLE: %u peers", stPtr->blePeerCount]
+          : @"BLE scan failed"];
+      [self setNeedsDisplay:YES];
+    });
+  });
+}
+- (void)onScanApsClicked:(id)sender {
+  (void)sender;
+  if (!_dashState) return;
+  [(NSTextField *)_actionStatusLabel setStringValue:@"Scanning 2.4/5G..."];
+  WirelessDashboardState *stPtr = _dashState;
+  dispatch_async(dispatch_get_global_queue(0, 0), ^{
+    bool ok = runDualBandWifiJsonScan(stPtr, 35u);
+    dispatch_async(dispatch_get_main_queue(), ^{
+      [(NSTextField *)_actionStatusLabel setStringValue:ok
+          ? [NSString stringWithFormat:@"Found %u APs", stPtr->apCount]
+          : @"AP scan busy"];
+      [self setNeedsDisplay:YES];
+    });
+  });
 }
 - (void)drawRect:(NSRect)dirtyRect {
   (void)dirtyRect;

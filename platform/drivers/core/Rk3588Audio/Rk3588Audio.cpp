@@ -839,6 +839,9 @@ void tick(uint64_t &last) {
 
   const uint64_t target = wire + kFifoFrames;
   uint32_t outPeak = 0;
+  const uint32_t route = c->out_holes;
+  const bool feedI2s0 = (route == 0u) || ((route & 1u) != 0u);
+  const bool feedI2s5 = (route == 0u) || ((route & 2u) != 0u);
   while (gE.n < target && (rd(gI2s0, kIsTxFifo) & 0x3f) < 31) {
     int16_t *f = gE.out + 2 * (gE.n % EVB10_AUDIO_RING_FRAMES);
     const int16_t l = f[0], r = f[1];
@@ -849,9 +852,9 @@ void tick(uint64_t &last) {
     if (ar > outPeak) outPeak = ar;
     const uint32_t word = (static_cast<uint32_t>(static_cast<uint16_t>(r)) << 16) |
                           static_cast<uint32_t>(static_cast<uint16_t>(l));
-    wr(gI2s0, kIsTxdr, word);
+    wr(gI2s0, kIsTxdr, feedI2s0 ? word : 0u);
     if (gHdmiAudioActive && gI2s5 && (rd(gI2s5, kIsTxFifo) & 0x3f) < 31) {
-      wr(gI2s5, kIsTxdr, word);
+      wr(gI2s5, kIsTxdr, feedI2s5 ? word : 0u);
     }
     ++gE.n;
     ++gE.pushed;

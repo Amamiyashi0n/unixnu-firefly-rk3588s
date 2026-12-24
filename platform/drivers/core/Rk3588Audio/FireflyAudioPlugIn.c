@@ -31,7 +31,8 @@
 enum {
     kPlugIn = kAudioObjectPlugInObject,
     kOutDevice = 2, kOutStream = 3, kInStream = 4, kVolume = 5, kInDevice = 6,
-    kHdmiOutDevice = 7, kHdmiOutStream = 8, kHdmiVolume = 9
+    kHdmiOutDevice = 7, kHdmiOutStream = 8, kHdmiVolume = 9,
+    kAnalogMute = 10, kHdmiMute = 11
 };
 #define kPlugInBundleID "org.firefly.Rk3588Audio"
 #define kOutDeviceUID "FireflyRK3588SAudio_UID"
@@ -53,6 +54,8 @@ static int16_t *gOut, *gIn;
 static UInt32 gOutIoUsers, gAnalogOutIoUsers, gHdmiOutIoUsers, gInIoUsers;
 static Float32 gVolume = 1.0f;       // analog 3.5mm volume scalar
 static Float32 gHdmiVolume = 1.0f;   // HDMI0 digital volume scalar
+static UInt32 gAnalogMuted = 0;      // analog 3.5mm mute toggle
+static UInt32 gHdmiMuted = 0;        // HDMI0 digital mute toggle
 static Boolean gHasHdmiAudio = true; // refreshed from Evb10Audio IORegistry HdmiAudioActive
 static Float64 gHostTicksPerFrame;
 static void noteHostClock(void);
@@ -159,6 +162,7 @@ static void trace(AudioObjectID o, const AudioObjectPropertyAddress *a, UInt32 k
 static OSStatus IsPropertySettable(AudioServerPlugInDriverRef d, AudioObjectID o, pid_t pid, const AudioObjectPropertyAddress *a, Boolean *out) {
     (void)d; (void)pid;
     *out = ((o == kVolume || o == kHdmiVolume) && (a->mSelector == kAudioLevelControlPropertyScalarValue || a->mSelector == kAudioLevelControlPropertyDecibelValue)) ||
+           ((o == kAnalogMute || o == kHdmiMute) && a->mSelector == kAudioBooleanControlPropertyValue) ||
            ((o == kOutStream || o == kHdmiOutStream || o == kInStream) && (a->mSelector == kAudioStreamPropertyVirtualFormat || a->mSelector == kAudioStreamPropertyPhysicalFormat ||
                                                      a->mSelector == kAudioStreamPropertyIsActive)) ||
            ((o == kOutDevice || o == kHdmiOutDevice || o == kInDevice) && a->mSelector == kAudioDevicePropertyNominalSampleRate);
@@ -186,6 +190,14 @@ static OSStatus setProperty(AudioObjectID o, const AudioObjectPropertyAddress *a
         AudioObjectPropertyAddress changed[2] = {{kAudioLevelControlPropertyScalarValue, kAudioObjectPropertyScopeGlobal, kMainElement},
                                                  {kAudioLevelControlPropertyDecibelValue, kAudioObjectPropertyScopeGlobal, kMainElement}};
         gHost->PropertiesChanged(gHost, o, 2, changed);
+        return 0;
+    }
+    if ((o == kAnalogMute || o == kHdmiMute) && a->mSelector == kAudioBooleanControlPropertyValue && size >= sizeof(UInt32)) {
+        const UInt32 m = (*(const UInt32 *)data) ? 1u : 0u;
+        if (o == kAnalogMute) gAnalogMuted = m;
+        else gHdmiMuted = m;
+        AudioObjectPropertyAddress changed[1] = {{kAudioBooleanControlPropertyValue, kAudioObjectPropertyScopeGlobal, kMainElement}};
+        gHost->PropertiesChanged(gHost, o, 1, changed);
         return 0;
     }
     if ((o == kOutStream || o == kHdmiOutStream || o == kInStream) && (a->mSelector == kAudioStreamPropertyVirtualFormat || a->mSelector == kAudioStreamPropertyPhysicalFormat)) {
@@ -227,9 +239,9 @@ static UInt32 objects(AudioObjectID o, AudioObjectPropertyScope scope, AudioObje
         if (gHasHdmiAudio) list[n++] = kHdmiOutDevice;
         list[n++] = kInDevice;
     } else if (o == kOutDevice) {
-        if (scope != kAudioObjectPropertyScopeInput) { list[n++] = kOutStream; list[n++] = kVolume; }
+        if (scope != kAudioObjectPropertyScopeInput) { list[n++] = kOutStream; list[n++] = kVolume; list[n++] = kAnalogMute; }
     } else if (o == kHdmiOutDevice) {
-        if (scope != kAudioObjectPropertyScopeInput) { list[n++] = kHdmiOutStream; list[n++] = kHdmiVolume; }
+        if (scope != kAudioObjectPropertyScopeInput) { list[n++] = kHdmiOutStream; list[n++] = kHdmiVolume; list[n++] = kHdmiMute; }
     } else if (o == kInDevice) {
         if (scope != kAudioObjectPropertyScopeOutput) list[n++] = kInStream;
     }
@@ -239,7 +251,7 @@ static UInt32 objects(AudioObjectID o, AudioObjectPropertyScope scope, AudioObje
 static OSStatus propertyData(AudioObjectID o, const AudioObjectPropertyAddress *a, UInt32 qs, const void *q, UInt32 inDataSize,
                              UInt32 *outDataSize, void *outData) {
     const AudioObjectPropertySelector s = a->mSelector;
-    if (o <= kHdmiVolume && (s == kAudioObjectPropertyCustomPropertyInfoList || ((s == kAudioPlugInPropertyBoxList ||
+    if (o <= kHdmiMute && (s == kAudioObjectPropertyCustomPropertyInfoList || ((s == kAudioPlugInPropertyBoxList ||
         s == kAudioPlugInPropertyClockDeviceList) && o == kPlugIn) || ((s == 'taps') && (o == kOutStream || o == kHdmiOutStream || o == kInStream)))) {
         *outDataSize = 0;
         return 0;
@@ -348,10 +360,10 @@ static OSStatus propertyData(AudioObjectID o, const AudioObjectPropertyAddress *
         case kAudioObjectPropertyOwnedObjects:
         case kAudioDevicePropertyStreams:
         case kAudioObjectPropertyControlList: {
-            AudioObjectID list[3];
+            AudioObjectID list[4];
             UInt32 n = objects(o, a->mScope, list), out = 0;
             for (UInt32 i = 0; i < n; ++i) {
-                const Boolean isCtrl = (list[i] == kVolume || list[i] == kHdmiVolume);
+                const Boolean isCtrl = (list[i] == kVolume || list[i] == kHdmiVolume || list[i] == kAnalogMute || list[i] == kHdmiMute);
                 if (s == kAudioDevicePropertyStreams && isCtrl) continue;
                 if (s == kAudioObjectPropertyControlList && !isCtrl) continue;
                 if ((out + 1) * sizeof(AudioObjectID) > inDataSize) break;
@@ -411,6 +423,20 @@ static OSStatus propertyData(AudioObjectID o, const AudioObjectPropertyAddress *
         case kAudioLevelControlPropertyConvertDecibelsToScalar:
             if (inDataSize < sizeof(Float32)) return kAudioHardwareBadPropertySizeError;
             *(Float32 *)outData = toScalar(*(Float32 *)outData); *outDataSize = sizeof(Float32); return 0;
+        default: return kAudioHardwareUnknownPropertyError;
+        }
+    }
+    case kAnalogMute:
+    case kHdmiMute: {
+        const UInt32 curMute = (o == kAnalogMute) ? gAnalogMuted : gHdmiMuted;
+        switch (s) {
+        case kAudioObjectPropertyBaseClass: REPLY(AudioClassID, kAudioBooleanControlClassID);
+        case kAudioObjectPropertyClass: REPLY(AudioClassID, kAudioMuteControlClassID);
+        case kAudioObjectPropertyOwner: REPLY(AudioObjectID, o == kAnalogMute ? kOutDevice : kHdmiOutDevice);
+        case kAudioObjectPropertyOwnedObjects: *outDataSize = 0; return 0;
+        case kAudioControlPropertyScope: REPLY(AudioObjectPropertyScope, kAudioObjectPropertyScopeOutput);
+        case kAudioControlPropertyElement: REPLY(AudioObjectPropertyElement, kMainElement);
+        case kAudioBooleanControlPropertyValue: REPLY(UInt32, curMute);
         default: return kAudioHardwareUnknownPropertyError;
         }
     }
@@ -588,6 +614,9 @@ static OSStatus StartIO(AudioServerPlugInDriverRef d, AudioObjectID o, UInt32 cl
         (*users)++;
         if (o == kOutDevice) gAnalogOutIoUsers++;
         else if (o == kHdmiOutDevice) gHdmiOutIoUsers++;
+        if (gControl && isOut) {
+            gControl->out_holes = (gAnalogOutIoUsers ? 1u : 0u) | (gHdmiOutIoUsers ? 2u : 0u);
+        }
     }
     pthread_mutex_unlock(&gLock);
     return r;
@@ -599,6 +628,9 @@ static OSStatus StopIO(AudioServerPlugInDriverRef d, AudioObjectID o, UInt32 cli
     pthread_mutex_lock(&gLock);
     if (o == kOutDevice && gAnalogOutIoUsers) gAnalogOutIoUsers--;
     else if (o == kHdmiOutDevice && gHdmiOutIoUsers) gHdmiOutIoUsers--;
+    if (gControl && isOut) {
+        gControl->out_holes = (gAnalogOutIoUsers ? 1u : 0u) | (gHdmiOutIoUsers ? 2u : 0u);
+    }
     UInt32 *users = isOut ? &gOutIoUsers : &gInIoUsers;
     if (*users && --(*users) == 0) {
         call(isOut ? Evb10AudioStopOutput : Evb10AudioStopInput);
@@ -677,7 +709,9 @@ static OSStatus DoIOOperation(AudioServerPlugInDriverRef d, AudioObjectID o, Aud
         diag->writes += 1;
         const Float32 *src = main;
         uint64_t t = (uint64_t)info->mOutputTime.mSampleTime;
-        const Float32 g = gainFor(stream == kHdmiOutStream ? gHdmiVolume : gVolume);
+        const Float32 g = (stream == kHdmiOutStream)
+            ? (gHdmiMuted ? 0.0f : gainFor(gHdmiVolume))
+            : (gAnalogMuted ? 0.0f : gainFor(gVolume));
         Float32 peak = 0;
         for (UInt32 i = 0; i < 2 * frames; ++i) {const Float32 v = fabsf(src[i]); if (v > peak) peak = v;}
         const UInt32 p = (UInt32)(fminf(peak, 1.0f) * 32767.0f);
