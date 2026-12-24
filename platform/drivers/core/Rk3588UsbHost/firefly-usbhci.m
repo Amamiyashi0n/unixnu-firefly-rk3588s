@@ -372,10 +372,14 @@ static void connectPort1IfReady(IOUSBHostControllerInterface *controller, const 
     }
     gPort1ConnectAttempts++;
     if (!psm.powered) {
-        if (gPort1ConnectAttempts <= 4) {
-            sendPortEvent1(controller, "wake-unpowered");
+        // Kernel port power domain starts in On (PowerOverrideOn) so it never issues PortPowerOn; self-power the SM.
+        if (gPort1ConnectAttempts >= 2 && controller.controllerStateMachine.controllerState != IOUSBHostCIControllerStateOff) {
+            psm.powered = YES;
+            fprintf(stderr, "firefly-usbhci: [%s] self-powered port 1 (portState=%u)\n", reason, (unsigned)psm.portState);
+            fflush(stderr);
+        } else {
+            return;
         }
-        return;
     }
     if (!gPort1ConnectedDone && gDevInfo.vid != 0) {
         if ((!gDevInfo.ready || isAllZeroSerial(gDevInfo.serial)) && gPort1ConnectAttempts < 6) {
@@ -433,6 +437,18 @@ static void handleCommand(IOUSBHostControllerInterface *controller, IOUSBHostCIM
         if (t == IOUSBHostCIMessageTypePortPowerOn) {
             psm.powered = YES;
             [psm respondToCommand:&command status:IOUSBHostCIMessageStatusSuccess error:&err];
+            if (psm.portNumber == 1 && !gPort1ConnectedDone) {
+                readLiveWirelessInfo(&gDevInfo);
+                psm.connected = YES;
+                NSError *lsErr = nil;
+                BOOL lsOk = [psm updateLinkState:IOUSBHostCILinkStateU0
+                                           speed:IOUSBHostCIDeviceSpeedHigh
+                          inhibitLinkStateChange:YES
+                                           error:&lsErr];
+                gPort1ConnectedDone = 1;
+                fprintf(stderr, "firefly-usbhci: [PortPowerOn] port 1 connected inline lsOk=%d status=0x%x\n", lsOk ? 1 : 0, (unsigned)psm.portStatus);
+                fflush(stderr);
+            }
             if (psm.portNumber == 1) {
                 dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 800LL * NSEC_PER_MSEC), controller.queue, ^{
                     connectPort1IfReady(controller, "after-PortPowerOn");
