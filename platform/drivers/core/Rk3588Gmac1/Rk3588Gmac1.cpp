@@ -1042,8 +1042,10 @@ void gmacPollThread(void *, wait_result_t) {
     }
 
     if (!didWork) {
-      IOSleep(2);
-      if (++tick >= 250) {
+      const bool linkUp = gNet.linkUp;
+      IOSleep(linkUp ? 2 : 50);
+      tick += linkUp ? 1u : 25u;
+      if (tick >= 250) {
         tick = 0;
         if (!__atomic_load_n(&gNet.loopbackMode, __ATOMIC_ACQUIRE)) pollPhyLink();
       }

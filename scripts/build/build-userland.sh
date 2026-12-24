@@ -387,12 +387,15 @@ if "desktop/setup.sh" in setup_map:
         "if [ -f /Library/GPUBundles/NativeMaliMetal.bundle/Contents/MacOS/FireflyPlayer ] && [ -d /Applications/FireflyPlayer.app/Contents/MacOS ]; then",
         "  /bin/ln -sf /Library/GPUBundles/NativeMaliMetal.bundle/Contents/MacOS/FireflyPlayer /Applications/FireflyPlayer.app/Contents/MacOS/FireflyPlayer 2>/dev/null || true",
         "fi",
-        "for svc in com.apple.oahd com.apple.oahd-root-helper com.apple.RosettaUpdateService com.apple.iomfb_fdr_loader com.apple.ucupdate.plist com.apple.audiomxd com.apple.remotemanagementd com.apple.accessoryupdaterd com.apple.mdmclient.daemon com.apple.mobile.NRDUpdated com.apple.bridgeOSUpdateProxy com.apple.idleassetsd com.apple.usbctelemetryd com.apple.AssetCache.builtin com.apple.AssetCacheLocatorService com.apple.AssetCacheTetheratorService com.apple.InstallerDiagnostics.installerdiagd com.apple.SoftwareUpdateNotificationManager com.apple.liquiddetectiond com.apple.modelmanagerd com.apple.dprivacyd com.apple.mobileactivationd com.apple.security.cryptexd com.apple.nfcd; do",
+        "for svc in com.apple.oahd com.apple.oahd-root-helper com.apple.RosettaUpdateService com.apple.iomfb_fdr_loader com.apple.ucupdate.plist com.apple.audiomxd com.apple.remotemanagementd com.apple.accessoryupdaterd com.apple.mdmclient.daemon com.apple.mobile.NRDUpdated com.apple.bridgeOSUpdateProxy com.apple.idleassetsd com.apple.usbctelemetryd com.apple.AssetCache.builtin com.apple.AssetCacheLocatorService com.apple.AssetCacheTetheratorService com.apple.InstallerDiagnostics.installerdiagd com.apple.SoftwareUpdateNotificationManager com.apple.liquiddetectiond com.apple.modelmanagerd com.apple.dprivacyd com.apple.mobileactivationd com.apple.security.cryptexd com.apple.nfcd com.apple.scsid com.apple.airportd com.apple.AirPlayXPCHelper com.apple.dasd; do",
         "  /bin/launchctl disable \"system/$svc\" 2>/dev/null || true",
+        "done",
+        "for dom in user/0 user/202 gui/501; do",
+        "  /bin/launchctl disable \"$dom/com.apple.contactsd\" 2>/dev/null || true",
         "done",
         "/bin/launchctl disable gui/501/com.apple.dprivacyd 2>/dev/null || true",
         "/usr/bin/pmset -a powernap 0 2>/dev/null || true",
-        "/bin/rm -f /private/var/vm/sleepimage 2>/dev/null || true",
+        "/bin/rm -f /private/var/vm/sleepimage /private/var/tmp/kernel_panics/*.core.gz /var/db/timed/.dat.nosync* 2>/dev/null || true",
         net_end,
     ])
     net_block = "\n".join(block_lines)
