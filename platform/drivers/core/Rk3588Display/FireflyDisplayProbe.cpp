@@ -70,7 +70,9 @@ extern "C" void firefly_av1d_start(void);
 extern "C" void firefly_wireless_start(void);
 extern "C" void firefly_hid_static_init(void) __asm__("__GLOBAL__sub_I_FireflyHid.cpp");
 extern "C" IOService *firefly_hid_create_and_start(void);
+extern "C" void firefly_hid_dispatch_raw(void *hidObj, const uint8_t *data, size_t len) __asm__("__ZN10FireflyHid14dispatchReportEPKhm");
 
+static IOService *gFireflyHidInst = nullptr;
 static bool hidInitDone = false;
 static void firefly_hid_late_probe(void) {
     if (hidInitDone) return;
@@ -82,7 +84,13 @@ static void firefly_hid_late_probe(void) {
     if (!h) { IOLog(([]() -> const char * { static const char __attribute__((section("__DATA_CONST,__const"))) s[] = "FireflyHid: preModLoad failed\n"; return s; }())); return; }
     firefly_hid_static_init();
     OSMetaClass::postModLoad(h);
-    firefly_hid_create_and_start();
+    gFireflyHidInst = firefly_hid_create_and_start();
+}
+
+extern "C" void firefly_hid_inject_report(const uint8_t *data, size_t len) {
+    if (gFireflyHidInst && data && len > 0 && len <= 64) {
+        firefly_hid_dispatch_raw(gFireflyHidInst, data, len);
+    }
 }
 extern "C" uint32_t native_legacy_surface_planes(OSObject *);
 extern "C" uint64_t native_legacy_surface_raw_stride(OSObject *);

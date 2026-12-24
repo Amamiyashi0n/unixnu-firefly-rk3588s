@@ -494,46 +494,56 @@ OSDefineMetaClassAndStructors(NativeEmmc, IOService)
 // The same class also serves the Data RAM disk (configureRam):
 // a part of boot memory the payload hands over, read and written by plain copies. Same bindings to
 // the original IOBlockStorageDevice, no second subclass to audit.
+typedef int (*FireflyExtBlockIoFn)(void *ctx, uint64_t lba, uint32_t count, void *buf, bool isWrite);
+
 class NativeEmmcBlock : public IOBlockStorageDevice {
   OSDeclareDefaultStructors(NativeEmmcBlock)
 
   NativeEmmc *owner = nullptr;      // our provider; it outlives us
   uint64_t first = 0;               // first card block of the window
   uint64_t blocks = 0;              // length of the window in blocks
+  uint32_t blkBytes = emmc::kBlockBytes;
   char label[32] = {};
   uint8_t *bounce = nullptr;
   IOLock *lock = nullptr;           // the bounce buffer is shared by all requests of this window
   uint8_t *ram = nullptr;           // RAM disk mode: the memory the blocks are, never freed (boot memory)
+  FireflyExtBlockIoFn extIo = nullptr; // External block backend (USB Mass Storage / MicroSD)
+  void *extCtx = nullptr;
   bool online = false;
   bool writable = false;            // card window the host core may write (the Data window of emmc-data-persist=1)
+  bool removable = false;
 
  public:
   bool configure(NativeEmmc *controller, const char *name, uint64_t firstBlock, uint64_t blockCount, bool canWrite = false);
   bool configureRam(const char *name, uint8_t *memory, uint64_t bytes);
+  bool configureExternal(const char *name, uint32_t blockSize, uint64_t blockCount, bool isRemovable, bool canWrite,
+                         FireflyExtBlockIoFn ioFn, void *ctx);
+  void markOffline() { online = false; }
   const char *windowLabel() const { return label; }
   bool start(IOService *provider) override;
   void free() override;
-  IOReturn doEjectMedia() override { return kIOReturnUnsupported; }
+  IOReturn doEjectMedia() override { return removable ? kIOReturnSuccess : kIOReturnUnsupported; }
   IOReturn doFormatMedia(UInt64) override { return kIOReturnNotWritable; }
   UInt32 doGetFormatCapacities(UInt64 *, UInt32) const override { return 0; }
-  char *getVendorString() override { return const_cast<char *>("UniXNU"); }
+  char *getVendorString() override { return const_cast<char *>(extIo ? "Firefly" : "UniXNU"); }
   char *getProductString() override { return label; }
   char *getRevisionString() override { return const_cast<char *>("1.0"); }
   char *getAdditionalDeviceInfoString() override {
-    return const_cast<char *>(ram ? "RAM disk, volatile" : writable ? "RK3588 eMMC, ADMA2 writes" : "RK3588 eMMC, read-only");
+    return const_cast<char *>(extIo ? "External USB/SD Block Storage" : ram ? "RAM disk, volatile" : writable ? "RK3588 eMMC, ADMA2 writes" : "RK3588 eMMC, read-only");
   }
-  IOReturn reportBlockSize(UInt64 *value) override { *value = emmc::kBlockBytes; return kIOReturnSuccess; }
-  IOReturn reportEjectability(bool *value) override { *value = false; return kIOReturnSuccess; }
-  IOReturn reportMaxValidBlock(UInt64 *value) override { *value = blocks - 1; return kIOReturnSuccess; }
+  IOReturn reportBlockSize(UInt64 *value) override { *value = blkBytes; return kIOReturnSuccess; }
+  IOReturn reportEjectability(bool *value) override { *value = removable; return kIOReturnSuccess; }
+  IOReturn reportMaxValidBlock(UInt64 *value) override { *value = blocks ? (blocks - 1) : 0; return kIOReturnSuccess; }
   IOReturn reportMediaState(bool *present, bool *changed) override {
     *present = online;
     if (changed) *changed = false;
     return kIOReturnSuccess;
   }
-  IOReturn reportRemovability(bool *value) override { *value = false; return kIOReturnSuccess; }
+  IOReturn reportRemovability(bool *value) override { *value = removable; return kIOReturnSuccess; }
   IOReturn reportWriteProtection(bool *value) override { *value = !(ram || writable); return kIOReturnSuccess; }
   IOReturn doSynchronizeCache() override {
     if (!online) return kIOReturnNotReady;
+    if (extIo) return kIOReturnSuccess;
     return writable && owner ? owner->flush() : kIOReturnSuccess;
   }
   IOReturn doSynchronize(UInt64, UInt64, IOOptionBits) override { return doSynchronizeCache(); }
@@ -564,9 +574,28 @@ bool NativeEmmcBlock::configureRam(const char *name, uint8_t *memory, uint64_t b
   owner = nullptr;
   first = 0;
   blocks = bytes / emmc::kBlockBytes;
+  blkBytes = emmc::kBlockBytes;
   strlcpy(label, name, sizeof(label));
   ram = memory;
   return true;
+}
+
+bool NativeEmmcBlock::configureExternal(const char *name, uint32_t blockSize, uint64_t blockCount,
+                                        bool isRemovable, bool canWrite, FireflyExtBlockIoFn ioFn, void *ctx) {
+  if (!name || !ioFn || !blockCount || blockSize < 512u || (blockSize & (blockSize - 1u)) != 0 ||
+      blockSize > kChunkBytes || blockCount > UINT64_MAX / blockSize) return false;
+  owner = nullptr;
+  first = 0;
+  blocks = blockCount;
+  blkBytes = blockSize;
+  removable = isRemovable;
+  writable = canWrite;
+  extIo = ioFn;
+  extCtx = ctx;
+  strlcpy(label, name[0] ? name : "Firefly USB Storage", sizeof(label));
+  bounce = static_cast<uint8_t *>(IOMallocData(kChunkBytes));
+  lock = IOLockAlloc();
+  return bounce && lock;
 }
 
 bool NativeEmmcBlock::start(IOService *provider) {
@@ -587,8 +616,38 @@ bool NativeEmmcBlock::start(IOService *provider) {
 IOReturn NativeEmmcBlock::doAsyncReadWrite(IOMemoryDescriptor *buffer, UInt64 block, UInt64 count,
                                            IOStorageAttributes *attributes, IOStorageCompletion *completion) {
   if (!buffer || !completion || !completion->action || !count || block >= blocks || count > blocks - block ||
-      count > UINT64_MAX / emmc::kBlockBytes || buffer->getLength() < count * emmc::kBlockBytes) {
+      count > UINT64_MAX / blkBytes || buffer->getLength() < count * blkBytes) {
     return kIOReturnBadArgument;
+  }
+  if (extIo) {
+    const IODirection dir = buffer->getDirection();
+    const bool write = (dir == kIODirectionOut);
+    if (dir != kIODirectionIn && !(writable && write)) return kIOReturnNotWritable;
+    if (!online) return kIOReturnNotReady;
+    const uint32_t maxBytes = (kChunkBytes > 32768u) ? 32768u : static_cast<uint32_t>(kChunkBytes);
+    const uint32_t maxBlocks = maxBytes / blkBytes;
+    const uint64_t total = count * blkBytes;
+    uint64_t done = 0;
+    IOReturn result = kIOReturnSuccess;
+    IOLockLock(lock);
+    while (done < total) {
+      if (!online) { result = kIOReturnNotReady; break; }
+      const uint64_t remBlocks = (total - done) / blkBytes;
+      const uint32_t chunkBlocks = (remBlocks > maxBlocks) ? maxBlocks : static_cast<uint32_t>(remBlocks);
+      const uint32_t chunkBytes = chunkBlocks * blkBytes;
+      const uint64_t curLba = block + (done / blkBytes);
+      if (write) {
+        if (buffer->readBytes(done, bounce, chunkBytes) != chunkBytes) { result = kIOReturnIOError; break; }
+        if (extIo(extCtx, curLba, chunkBlocks, bounce, true) != 0) { result = kIOReturnIOError; break; }
+      } else {
+        if (extIo(extCtx, curLba, chunkBlocks, bounce, false) != 0) { result = kIOReturnIOError; break; }
+        if (buffer->writeBytes(done, bounce, chunkBytes) != chunkBytes) { result = kIOReturnIOError; break; }
+      }
+      done += chunkBytes;
+    }
+    IOLockUnlock(lock);
+    completion->action(completion->target, completion->parameter, result, done);
+    return kIOReturnSuccess;
   }
   if (ram) {
     // kIODirectionIn: the data goes into the buffer (a read of the device); kIODirectionOut: it comes out of it.
@@ -1956,4 +2015,39 @@ void NativeEmmc::free() {
   if (mapping) { mapping->release(); mapping = nullptr; }
   if (gate) { IOLockFree(gate); gate = nullptr; }
   IOService::free();
+}
+
+extern "C" void *firefly_ext_block_attach(const char *productName, uint32_t blockBytes, uint64_t blockCount,
+                                          bool removable, bool writable, FireflyExtBlockIoFn ioFn, void *ctx) {
+  IOService *provider = IOService::getResourceService();
+  if (!provider) return nullptr;
+  NativeEmmcBlock *blk = OSTypeAlloc(NativeEmmcBlock);
+  if (!blk) return nullptr;
+  if (!blk->init(nullptr) || !blk->configureExternal(productName, blockBytes, blockCount, removable, writable, ioFn, ctx)) {
+    blk->release();
+    return nullptr;
+  }
+  blk->setName(productName && productName[0] ? productName : "FireflyUSBStorage");
+  if (!blk->attach(provider)) {
+    blk->release();
+    return nullptr;
+  }
+  if (!blk->start(provider)) {
+    blk->detach(provider);
+    blk->release();
+    return nullptr;
+  }
+  IOLog("FireflyExtBlock: attached '%s' (%llu x %u B, removable=%d writable=%d)\n",
+        blk->windowLabel(), static_cast<unsigned long long>(blockCount), blockBytes,
+        removable ? 1 : 0, writable ? 1 : 0);
+  return blk;
+}
+
+extern "C" void firefly_ext_block_detach(void *handle) {
+  NativeEmmcBlock *blk = static_cast<NativeEmmcBlock *>(handle);
+  if (!blk) return;
+  IOLog("FireflyExtBlock: detaching '%s'\n", blk->windowLabel());
+  blk->markOffline();
+  blk->terminate(kIOServiceSynchronous);
+  blk->release();
 }

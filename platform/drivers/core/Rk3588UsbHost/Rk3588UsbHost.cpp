@@ -69,6 +69,11 @@ thread_t current_thread(void);
 }
 
 extern "C" size_t firefly_usb_format(char *buf, size_t cap);
+extern "C" void firefly_hid_inject_report(const uint8_t *data, size_t len);
+typedef int (*FireflyExtBlockIoFn)(void *ctx, uint64_t lba, uint32_t count, void *buf, bool isWrite);
+extern "C" void *firefly_ext_block_attach(const char *productName, uint32_t blockBytes, uint64_t blockCount,
+                                          bool removable, bool writable, FireflyExtBlockIoFn ioFn, void *ctx);
+extern "C" void firefly_ext_block_detach(void *handle);
 
 extern "C" int firefly_cdev_mmap_slot(uint32_t slot, int64_t off, int prot);
 extern "C" void firefly_cdev_sync_slot(uint32_t slot);
@@ -90,7 +95,7 @@ const char FF_KCONST kUsbStrSysctl[]   =
     "ctrl_mask=0x%x xhci_ready=%u snpsid=0x%08x hci=0x%x csz=%u ports=%u noop_dma_ok=%u "
     "ehci0_ready=%u ehci0_handoffs=%u ohci0_ready=%u ohci0_rev=0x%x ehci1_companion_safe=%u "
     "ohci1_ready=%u ohci1_ctl=0x%x trb_rtt_ns=%u active_port=%u speed=%u vid=0x%04x pid=0x%04x "
-    "class=0x%02x msc_blocks=%llu msc_block_bytes=%u product=%s";
+    "class=0x%02x msc_blocks=%llu msc_block_bytes=%u ext_disk=%u hid_kbd=%u hid_mouse=%u hid_reports=%llu product=%s";
 
 const uint16_t FF_KCONST kUsb3Gates[13] = {
   512, 519, 567, 568, 569, 570, 594, 613, 616, 617, 686, 1234, 1237
@@ -129,9 +134,13 @@ constexpr uint32_t kOffOutCtx     = 0x19000;
 constexpr uint32_t kOffEp0Ring    = 0x1a000;
 constexpr uint32_t kOffBulkInRing = 0x1b000;
 constexpr uint32_t kOffBulkOutRing= 0x1c000;
+constexpr uint32_t kOffHidKbdRing = 0x1d000;
+constexpr uint32_t kOffHidMouseRing= 0x1e000;
 constexpr uint32_t kOffDataBuf    = 0x20000;
 constexpr uint32_t kOffCbw        = 0x40000;
 constexpr uint32_t kOffCsw        = 0x40100;
+constexpr uint32_t kOffHidKbdBuf  = 0x40200;
+constexpr uint32_t kOffHidMouseBuf= 0x40280;
 
 struct XhciTrb {
   uint32_t p0;
@@ -168,6 +177,7 @@ uint32_t gCapLen = 0, gRunOff = 0, gDbOff = 0;
 uint32_t gHciVer = 0, gSnpsId = 0, gHcs1 = 0, gHcc1 = 0;
 uint32_t gCtxSize = 32, gMaxPorts = 0, gMaxSlots = 0;
 RingState gCmdRing = {}, gEvtRing = {}, gEp0Ring = {}, gBulkInRing = {}, gBulkOutRing = {};
+RingState gHidKbdRing = {}, gHidMouseRing = {};
 
 uint32_t gCtrlMask = 0;
 uint32_t gXhciReady = 0;
@@ -194,9 +204,18 @@ uint32_t gActiveSpeed = 0;
 uint16_t gActiveVid = 0, gActivePid = 0;
 uint8_t  gActiveClass = 0;
 uint8_t  gBulkInDci = 0, gBulkOutDci = 0;
+uint8_t  gHidKbdDci = 0, gHidMouseDci = 0;
+uint16_t gHidKbdMps = 8, gHidMouseMps = 8;
+bool     gHidKbdArmed = false, gHidMouseArmed = false, gHidMouseBootOk = false;
+uint8_t  gHidLastKbd[8] = {}, gHidLastMouseBtn = 0;
+uint64_t gHidReports = 0;
 uint32_t gCbwTag = 1;
 uint64_t gMscBlocks = 0;
 uint32_t gMscBlockSize = 512;
+void    *gUsbBlockHandle = nullptr;
+void    *gTestExtDiskHandle = nullptr;
+uint8_t *gTestExtDiskMem = nullptr;
+constexpr uint64_t kTestExtDiskBlocks = 8192ULL; // 4 MiB removable test disk
 char gProductStr[40] = {};
 
 uint64_t nowNs() {
@@ -550,28 +569,9 @@ void ensureUsb2HostControllersLocked() {
       if ((rd32(gEhci0, op0 + 0x00) & (1u << 1)) == 0) break;
       IODelay(50);
     }
-    wr32(gEhci0, op0 + 0x00, (8u << 16) | 1u);
-    wr32(gEhci0, op0 + 0x40, 1u);
-    uint32_t psc = rd32(gEhci0, op0 + 0x44) & ~0x2au;
-    wr32(gEhci0, op0 + 0x44, psc | (1u << 12));
-    IOSleep(25);
-    psc = rd32(gEhci0, op0 + 0x44);
-    if (psc & 1u) {
-      if (((psc >> 10) & 3u) == 1u) {
-        wr32(gEhci0, op0 + 0x44, (psc & ~0x2au) | (1u << 13));
-        __atomic_fetch_add(&gEhci0Handoffs, 1u, __ATOMIC_RELAXED);
-      } else {
-        wr32(gEhci0, op0 + 0x44, (psc & ~0x2eau) | (1u << 8));
-        IOSleep(55);
-        wr32(gEhci0, op0 + 0x44, rd32(gEhci0, op0 + 0x44) & ~(1u << 8) & ~0x2au);
-        IOSleep(10);
-        psc = rd32(gEhci0, op0 + 0x44);
-        if ((psc & (1u << 2)) == 0) {
-          wr32(gEhci0, op0 + 0x44, (psc & ~0x2au) | (1u << 13));
-          __atomic_fetch_add(&gEhci0Handoffs, 1u, __ATOMIC_RELAXED);
-        }
-      }
-    }
+    // Keep EHCI0 CONFIGFLAG=0 so companion OHCI0 (FireflyHid) retains continuous hot-plug
+    // visibility for USB 1.1/2.0 mice, keyboards & hubs on the USB 2.0 Type-A port!
+    wr32(gEhci0, op0 + 0x40, 0u);
     __atomic_store_n(&gEhci0Ready, 1u, __ATOMIC_RELEASE);
   }
 
@@ -655,6 +655,137 @@ bool botCommand(const uint8_t *cdb, uint8_t cdbLen, void *data, uint32_t dataLen
   return cswSig == 0x53425355u && csw[12] == 0;
 }
 
+int usbMscBlockIo(void *, uint64_t lba, uint32_t count, void *buf, bool isWrite) {
+  if (!gUsbLock || !buf || !count) return -1;
+  IOLockLock(gUsbLock);
+  if (!gMscBlocks || !gActiveSlot || !gBulkInDci || !gBulkOutDci || !gMscBlockSize ||
+      lba >= gMscBlocks || count > gMscBlocks - lba || lba > 0xffffffffULL) {
+    IOLockUnlock(gUsbLock);
+    return -1;
+  }
+  const uint32_t bytes = count * gMscBlockSize;
+  const uint32_t lba32 = static_cast<uint32_t>(lba);
+  uint8_t cdb[10] = {
+    static_cast<uint8_t>(isWrite ? 0x2au : 0x28u), 0,
+    static_cast<uint8_t>(lba32 >> 24), static_cast<uint8_t>(lba32 >> 16),
+    static_cast<uint8_t>(lba32 >> 8),  static_cast<uint8_t>(lba32),
+    0, static_cast<uint8_t>(count >> 8), static_cast<uint8_t>(count), 0
+  };
+  const bool ok = botCommand(cdb, 10, buf, bytes, !isWrite);
+  IOLockUnlock(gUsbLock);
+  return ok ? 0 : -1;
+}
+
+int testExtDiskIo(void *, uint64_t lba, uint32_t count, void *buf, bool isWrite) {
+  if (!gTestExtDiskMem || !buf || !count || lba >= kTestExtDiskBlocks || count > kTestExtDiskBlocks - lba) return -1;
+  uint8_t *slot = gTestExtDiskMem + lba * 512ULL;
+  const size_t bytes = static_cast<size_t>(count) * 512u;
+  if (isWrite) memcpy(slot, buf, bytes);
+  else memcpy(buf, slot, bytes);
+  return 0;
+}
+
+uint32_t encodeXhciIntInterval(uint32_t speed, uint8_t bInterval) {
+  if (speed >= 3u) { // HS/SS: bInterval is 1..16 (exponent = bInterval - 1)
+    uint32_t v = (bInterval >= 1u && bInterval <= 16u) ? static_cast<uint32_t>(bInterval - 1u) : 6u;
+    return v;
+  }
+  // FS/LS: bInterval in ms (1..255) -> 125us frames: floor(log2(bInterval * 8))
+  uint32_t frames = (bInterval ? static_cast<uint32_t>(bInterval) : 8u) * 8u;
+  uint32_t exp = 3u;
+  while (exp < 10u && (1u << (exp + 1u)) <= frames) ++exp;
+  return exp;
+}
+
+void armHidIntInLocked(RingState &ring, uint8_t dci, uint32_t bufOff, uint16_t mps, bool &armed) {
+  if (!gActiveSlot || !dci || armed) return;
+  const uint16_t len = (mps > 64u) ? 64u : (mps ? mps : 8u);
+  memset(gDmaVirt + bufOff, 0, 64);
+  dmaSync(gDmaVirt + bufOff, 64);
+  enqueueTrb(ring, gDmaBus + bufOff, 0, len, (1u << 10) | (1u << 5) | (1u << 2));
+  wr32(gXhci, gDbOff + gActiveSlot * 4u, dci);
+  armed = true;
+}
+
+void handleXhciMouseReport(const uint8_t *raw, uint32_t actual) {
+  uint8_t btns = 0, dx = 0, dy = 0, wheel = 0;
+  if (actual == 7u && raw[0] == 0x01u) {
+    btns = static_cast<uint8_t>(raw[1] & 0x07u);
+    int16_t dx12 = static_cast<int16_t>(raw[2] | ((raw[3] & 0x0fu) << 8));
+    if (dx12 & 0x0800) dx12 = static_cast<int16_t>(dx12 | 0xf000);
+    int16_t dy12 = static_cast<int16_t>((raw[3] >> 4) | (raw[4] << 4));
+    if (dy12 & 0x0800) dy12 = static_cast<int16_t>(dy12 | 0xf000);
+    if (dx12 > 127) dx12 = 127; else if (dx12 < -127) dx12 = -127;
+    if (dy12 > 127) dy12 = 127; else if (dy12 < -127) dy12 = -127;
+    dx = static_cast<uint8_t>(static_cast<int8_t>(dx12));
+    dy = static_cast<uint8_t>(static_cast<int8_t>(dy12));
+    wheel = raw[5];
+  } else if (!gHidMouseBootOk && actual >= 5u && raw[0] >= 1u && raw[0] <= 4u) {
+    btns = static_cast<uint8_t>(raw[1] & 0x07u);
+    dx = raw[2]; dy = raw[3]; wheel = raw[4];
+  } else if (actual >= 3u) {
+    btns = static_cast<uint8_t>(raw[0] & 0x07u);
+    dx = raw[1]; dy = raw[2];
+    wheel = static_cast<uint8_t>((actual >= 4u) ? raw[3] : 0);
+  }
+  if (btns != gHidLastMouseBtn || dx != 0 || dy != 0 || wheel != 0) {
+    gHidLastMouseBtn = btns;
+    uint8_t rep[5] = { 2, btns, dx, dy, wheel };
+    firefly_hid_inject_report(rep, sizeof(rep));
+    ++gHidReports;
+  }
+}
+
+void pollXhciHidEventsLocked() {
+  if (!gActiveSlot || (!gHidKbdDci && !gHidMouseDci)) return;
+  if (gHidKbdDci && !gHidKbdArmed) armHidIntInLocked(gHidKbdRing, gHidKbdDci, kOffHidKbdBuf, gHidKbdMps, gHidKbdArmed);
+  if (gHidMouseDci && !gHidMouseArmed) armHidIntInLocked(gHidMouseRing, gHidMouseDci, kOffHidMouseBuf, gHidMouseMps, gHidMouseArmed);
+  const uint32_t ir0 = gRunOff + 0x20;
+  for (unsigned n = 0; n < 16; ++n) {
+    XhciTrb &ev = gEvtRing.trbs[gEvtRing.idx];
+    dmaSync(&ev, sizeof(XhciTrb));
+    if ((ev.control & 1u) != gEvtRing.cycle) break;
+    XhciTrb cur = ev;
+    if (++gEvtRing.idx >= gEvtRing.cap) {
+      gEvtRing.idx = 0;
+      gEvtRing.cycle ^= 1u;
+    }
+    const uint32_t erdp = gEvtRing.bus + gEvtRing.idx * sizeof(XhciTrb);
+    wr32(gXhci, ir0 + 0x18, erdp | (1u << 3));
+    wr32(gXhci, ir0 + 0x1c, 0);
+    const uint32_t evType = (cur.control >> 10) & 0x3fu;
+    if (evType != 32u) continue;
+    const uint32_t epId = (cur.control >> 16) & 0x1fu;
+    const uint32_t cc   = (cur.status >> 24) & 0xffu;
+    const uint32_t rem  = cur.status & 0xffffffu;
+    if (epId == gHidKbdDci) {
+      gHidKbdArmed = false;
+      const uint16_t ask = (gHidKbdMps > 64u) ? 64u : (gHidKbdMps ? gHidKbdMps : 8u);
+      if ((cc == 1u || cc == 13u) && rem <= ask) {
+        const uint32_t actual = ask - rem;
+        dmaSync(gDmaVirt + kOffHidKbdBuf, 64);
+        const uint8_t *raw = gDmaVirt + kOffHidKbdBuf;
+        if (actual >= 8u && memcmp(raw, gHidLastKbd, 8) != 0) {
+          memcpy(gHidLastKbd, raw, 8);
+          uint8_t rep[9]; rep[0] = 1; memcpy(rep + 1, raw, 8);
+          firefly_hid_inject_report(rep, sizeof(rep));
+          ++gHidReports;
+        }
+      }
+      armHidIntInLocked(gHidKbdRing, gHidKbdDci, kOffHidKbdBuf, gHidKbdMps, gHidKbdArmed);
+    } else if (epId == gHidMouseDci) {
+      gHidMouseArmed = false;
+      const uint16_t ask = (gHidMouseMps > 64u) ? 64u : (gHidMouseMps ? gHidMouseMps : 8u);
+      if ((cc == 1u || cc == 13u) && rem <= ask) {
+        const uint32_t actual = ask - rem;
+        dmaSync(gDmaVirt + kOffHidMouseBuf, 64);
+        handleXhciMouseReport(gDmaVirt + kOffHidMouseBuf, actual);
+      }
+      armHidIntInLocked(gHidMouseRing, gHidMouseDci, kOffHidMouseBuf, gHidMouseMps, gHidMouseArmed);
+    }
+  }
+}
+
 void tryEnumerateXhciPort(uint32_t portIdx) {
   const uint32_t poff = gCapLen + 0x400 + portIdx * 0x10;
   uint32_t psc = rd32(gXhci, poff);
@@ -717,20 +848,34 @@ void tryEnumerateXhciPort(uint32_t portIdx) {
     if (xhciControlIn(slotId, 0x80, 6, 0x0200, 0, total, cfg)) {
       uint8_t cfgVal = cfg[5];
       bool isBot = false;
+      uint8_t curHidProto = 0, curIf = 0;
       uint8_t epInAddr = 0, epOutAddr = 0;
       uint16_t epInMps = 512, epOutMps = 512;
+      uint8_t kbdEpAddr = 0, mouseEpAddr = 0, kbdIf = 0xff, mouseIf = 0xff;
+      uint8_t kbdIntv = 8, mouseIntv = 8;
+      uint16_t kbdMps = 8, mouseMps = 8;
       for (uint16_t pos = 0; pos + 2 <= total; ) {
         const uint8_t bLen = cfg[pos], bType = cfg[pos + 1];
         if (!bLen) break;
         if (bType == 4 && pos + 9 <= total) {
           if (gActiveClass == 0) gActiveClass = cfg[pos + 5];
+          curIf = cfg[pos + 2];
           isBot = (cfg[pos + 5] == 0x08 && cfg[pos + 6] == 0x06 && cfg[pos + 7] == 0x50);
-        } else if (bType == 5 && isBot && pos + 7 <= total) {
-          if ((cfg[pos + 3] & 3u) == 2u) {
-            const uint8_t addr = cfg[pos + 2];
-            const uint16_t mps = static_cast<uint16_t>(cfg[pos + 4] | (cfg[pos + 5] << 8));
+          curHidProto = (cfg[pos + 5] == 0x03 && (cfg[pos + 7] == 0x01 || cfg[pos + 7] == 0x02)) ? cfg[pos + 7] : 0u;
+        } else if (bType == 5 && pos + 7 <= total) {
+          const uint8_t addr = cfg[pos + 2];
+          const uint8_t attr = cfg[pos + 3] & 3u;
+          const uint16_t mps = static_cast<uint16_t>(cfg[pos + 4] | (cfg[pos + 5] << 8));
+          if (isBot && attr == 2u) {
             if (addr & 0x80u) { epInAddr = addr; epInMps = mps; }
             else { epOutAddr = addr; epOutMps = mps; }
+          } else if (curHidProto != 0 && attr == 3u && (addr & 0x80u)) {
+            if (curHidProto == 1u && !kbdEpAddr) {
+              kbdEpAddr = addr; kbdMps = mps ? mps : 8u; kbdIntv = cfg[pos + 6]; kbdIf = curIf;
+            } else if (curHidProto == 2u && !mouseEpAddr) {
+              mouseEpAddr = addr; mouseMps = mps ? mps : 8u; mouseIntv = cfg[pos + 6]; mouseIf = curIf;
+            }
+            curHidProto = 0;
           }
         }
         pos += bLen;
@@ -779,6 +924,46 @@ void tryEnumerateXhciPort(uint32_t portIdx) {
               gMscBlocks = static_cast<uint64_t>(lastLba) + 1ULL;
             }
           }
+        }
+      } else if (kbdEpAddr || mouseEpAddr) {
+        (void)xhciControlIn(slotId, 0x00, 9, cfgVal, 0, 0, nullptr);
+        if (kbdEpAddr && kbdIf != 0xff) {
+          (void)xhciControlIn(slotId, 0x21, 0x0b, 0, kbdIf, 0, nullptr); // SET_PROTOCOL(Boot)
+          (void)xhciControlIn(slotId, 0x21, 0x0a, 0, kbdIf, 0, nullptr); // SET_IDLE(0)
+        }
+        if (mouseEpAddr && mouseIf != 0xff) {
+          gHidMouseBootOk = xhciControlIn(slotId, 0x21, 0x0b, 0, mouseIf, 0, nullptr);
+          (void)xhciControlIn(slotId, 0x21, 0x0a, 0, mouseIf, 0, nullptr);
+        }
+        uint8_t kDci = kbdEpAddr ? static_cast<uint8_t>(((kbdEpAddr & 0xfu) * 2u) + 1u) : 0u;
+        uint8_t mDci = mouseEpAddr ? static_cast<uint8_t>(((mouseEpAddr & 0xfu) * 2u) + 1u) : 0u;
+        uint8_t maxDci = (kDci > mDci) ? kDci : mDci;
+        memset(gDmaVirt + kOffInCtx, 0, 33 * gCtxSize);
+        icc[1] = 1u | (kDci ? (1u << kDci) : 0u) | (mDci ? (1u << mDci) : 0u);
+        sctx[0] = (static_cast<uint32_t>(maxDci) << 27) | (speed << 20);
+        sctx[1] = (portIdx + 1u) << 16;
+        if (kDci) {
+          initProducerRing(gHidKbdRing, kOffHidKbdRing, 64);
+          auto *ep = reinterpret_cast<uint32_t *>(gDmaVirt + kOffInCtx + (kDci + 1u) * gCtxSize);
+          ep[0] = encodeXhciIntInterval(speed, kbdIntv) << 16;
+          ep[1] = (3u << 1) | (7u << 3) | (static_cast<uint32_t>(kbdMps) << 16);
+          ep[2] = gHidKbdRing.bus | 1u;
+          ep[4] = static_cast<uint32_t>(kbdMps) | (static_cast<uint32_t>(kbdMps) << 16);
+        }
+        if (mDci) {
+          initProducerRing(gHidMouseRing, kOffHidMouseRing, 64);
+          auto *ep = reinterpret_cast<uint32_t *>(gDmaVirt + kOffInCtx + (mDci + 1u) * gCtxSize);
+          ep[0] = encodeXhciIntInterval(speed, mouseIntv) << 16;
+          ep[1] = (3u << 1) | (7u << 3) | (static_cast<uint32_t>(mouseMps) << 16);
+          ep[2] = gHidMouseRing.bus | 1u;
+          ep[4] = static_cast<uint32_t>(mouseMps) | (static_cast<uint32_t>(mouseMps) << 16);
+        }
+        dmaSync(gDmaVirt + kOffInCtx, 33 * gCtxSize);
+        if (submitCmd(gDmaBus + kOffInCtx, 0, (12u << 10) | (slotId << 24), evt)) {
+          gHidKbdDci = kDci; gHidKbdMps = kbdMps; gHidKbdArmed = false;
+          gHidMouseDci = mDci; gHidMouseMps = mouseMps; gHidMouseArmed = false;
+          bzero(gHidLastKbd, sizeof(gHidLastKbd)); gHidLastMouseBtn = 0;
+          strlcpy(gProductStr, "USB-HID", sizeof(gProductStr));
         }
       }
     }
@@ -936,6 +1121,34 @@ int usbCtrlIoctl(dev_t, unsigned long cmd, char *data, int, struct proc *) {
     req->trbs_per_sec = static_cast<uint32_t>((static_cast<uint64_t>(done) * 1000000000ULL) / dtNs);
     return (done == iters) ? 0 : 5;
   }
+  if (cmd == FIREFLY_USB_IOC_TEST_EXT_DISK) {
+    uint32_t *op = reinterpret_cast<uint32_t *>(data);
+    if (*op != 0u) {
+      if (!gTestExtDiskHandle) {
+        if (!gTestExtDiskMem) {
+          gTestExtDiskMem = static_cast<uint8_t *>(IOMallocData(kTestExtDiskBlocks * 512u));
+          if (gTestExtDiskMem) bzero(gTestExtDiskMem, kTestExtDiskBlocks * 512u);
+        }
+        if (!gTestExtDiskMem) return 12;
+        gTestExtDiskHandle = firefly_ext_block_attach("Firefly ExtTestDisk", 512u, kTestExtDiskBlocks,
+                                                      true, true, testExtDiskIo, nullptr);
+      }
+      *op = gTestExtDiskHandle ? 1u : 0u;
+      return gTestExtDiskHandle ? 0 : 5;
+    } else {
+      if (gTestExtDiskHandle) {
+        void *h = gTestExtDiskHandle;
+        gTestExtDiskHandle = nullptr;
+        firefly_ext_block_detach(h);
+      }
+      if (gTestExtDiskMem) {
+        IOFreeData(gTestExtDiskMem, kTestExtDiskBlocks * 512u);
+        gTestExtDiskMem = nullptr;
+      }
+      *op = 0u;
+      return 0;
+    }
+  }
   return 25;
 }
 
@@ -966,25 +1179,72 @@ void usbHostWorkerMain(void *, wait_result_t) {
   printf(kUsbStrReady, gCtrlMask, gXhciReady, gSnpsId, gHciVer, gNoopDmaPasses,
          gEhci0Ready, gOhci0Ready, gOhci0Rev, (gEhci1CfgFlag == 0u ? 1u : 0u), gOhci1Ready, gOhci1Control);
 
+  uint32_t portCheckMs = 500;
   for (;;) {
+    void *toAttachBlocks = nullptr;
+    uint64_t attachCnt = 0;
+    uint32_t attachBlkSz = 512;
+    char attachName[40] = {};
+    void *toDetachHandle = nullptr;
+    bool hidActive = false;
+
     if (__atomic_load_n(&gXhciReady, __ATOMIC_ACQUIRE)) {
       IOLockLock(gUsbLock);
       if (gActiveSlot) {
-        const uint32_t poff = gCapLen + 0x400 + (gActivePort - 1u) * 0x10;
-        if ((rd32(gXhci, poff) & 1u) == 0) {
-          printf(kUsbStrDisc, gActivePort);
-          gActiveSlot = 0; gActivePort = 0; gActiveVid = 0; gActivePid = 0; gMscBlocks = 0;
-          strlcpy(gProductStr, kUsbStrNone, sizeof(gProductStr));
+        if (gHidKbdDci || gHidMouseDci) {
+          pollXhciHidEventsLocked();
+          hidActive = true;
         }
-      } else {
+        if (portCheckMs >= 250) {
+          portCheckMs = 0;
+          const uint32_t poff = gCapLen + 0x400 + (gActivePort - 1u) * 0x10;
+          if ((rd32(gXhci, poff) & 1u) == 0) {
+            printf(kUsbStrDisc, gActivePort);
+            gActiveSlot = 0; gActivePort = 0; gActiveVid = 0; gActivePid = 0; gMscBlocks = 0;
+            gBulkInDci = 0; gBulkOutDci = 0;
+            gHidKbdDci = 0; gHidMouseDci = 0; gHidKbdArmed = false; gHidMouseArmed = false;
+            hidActive = false;
+            strlcpy(gProductStr, kUsbStrNone, sizeof(gProductStr));
+            if (gUsbBlockHandle) {
+              toDetachHandle = gUsbBlockHandle;
+              gUsbBlockHandle = nullptr;
+            }
+          }
+        }
+      } else if (portCheckMs >= 500) {
+        portCheckMs = 0;
         for (uint32_t p = 0; p < gMaxPorts; ++p) {
           tryEnumerateXhciPort(p);
           if (gActiveSlot) break;
         }
+        if (gMscBlocks > 0 && !gUsbBlockHandle) {
+          attachCnt = gMscBlocks;
+          attachBlkSz = gMscBlockSize;
+          strlcpy(attachName, gProductStr[0] ? gProductStr : "Firefly USB Storage", sizeof(attachName));
+          toAttachBlocks = reinterpret_cast<void *>(1);
+        }
+        if (gHidKbdDci || gHidMouseDci) {
+          pollXhciHidEventsLocked();
+          hidActive = true;
+        }
       }
       IOLockUnlock(gUsbLock);
     }
-    IOSleep(500);
+    // Always attach/detach IOBlockStorageDevice OUTSIDE gUsbLock to avoid lock recursion during partition probing
+    if (toDetachHandle) {
+      firefly_ext_block_detach(toDetachHandle);
+    }
+    if (toAttachBlocks) {
+      void *h = firefly_ext_block_attach(attachName, attachBlkSz, attachCnt, true, true, usbMscBlockIo, nullptr);
+      IOLockLock(gUsbLock);
+      if (gActiveSlot && gMscBlocks > 0) gUsbBlockHandle = h;
+      else toDetachHandle = h;
+      IOLockUnlock(gUsbLock);
+      if (toDetachHandle) firefly_ext_block_detach(toDetachHandle);
+    }
+    const uint32_t dt = hidActive ? 8u : 250u;
+    IOSleep(dt);
+    portCheckMs += dt;
   }
 }
 
@@ -1029,7 +1289,10 @@ extern "C" size_t firefly_usb_format(char *buf, size_t cap) {
       gEhci1CfgFlag == 0 ? 1u : 0u,
       gOhci1Ready, gOhci1Control, gLastTrbAvgNs,
       gActivePort, gActiveSpeed, gActiveVid, gActivePid, gActiveClass,
-      static_cast<unsigned long long>(gMscBlocks), gMscBlockSize, gProductStr);
+      static_cast<unsigned long long>(gMscBlocks), gMscBlockSize,
+      (gUsbBlockHandle || gTestExtDiskHandle) ? 1u : 0u,
+      gHidKbdDci, gHidMouseDci, static_cast<unsigned long long>(gHidReports),
+      gProductStr);
   if (n < 0) return 0;
   return static_cast<size_t>(n) < cap ? static_cast<size_t>(n) : (cap - 1);
 }

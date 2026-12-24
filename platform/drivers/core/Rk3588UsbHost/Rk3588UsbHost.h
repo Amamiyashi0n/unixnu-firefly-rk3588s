@@ -52,8 +52,9 @@ typedef struct FireflyUsbTrbBenchReq {
   uint32_t trbs_per_sec;
 } FireflyUsbTrbBenchReq;
 
-#define FIREFLY_USB_IOC_INFO      _IOR('U', 1, FireflyUsbInfo)
-#define FIREFLY_USB_IOC_TRB_BENCH _IOWR('U', 2, FireflyUsbTrbBenchReq)
+#define FIREFLY_USB_IOC_INFO          _IOR('U', 1, FireflyUsbInfo)
+#define FIREFLY_USB_IOC_TRB_BENCH     _IOWR('U', 2, FireflyUsbTrbBenchReq)
+#define FIREFLY_USB_IOC_TEST_EXT_DISK _IOWR('U', 3, uint32_t)
 
 void firefly_usb_host_start(void);
 void firefly_usb_register_dev(void);

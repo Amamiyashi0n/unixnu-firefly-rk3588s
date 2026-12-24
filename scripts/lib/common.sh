@@ -18,9 +18,9 @@ FIREFLY_CLT_BIN="${FIREFLY_CLT_BIN:-/opt/unixnu-linux/CommandLineTools/usr/bin}"
 FIREFLY_SDK_STUBS="$REPO_ROOT/build/sequoia-metal/sdk-stubs"
 
 # Frozen Prelinked Kernel Invariants (Probe 287 Native Hardware/Display IORegistry + PWM11 Fan Control + Independent HDMI0/Analog Audio Route: 0 B g_io_map growth)
-FROZEN_KERNEL_REL="build/sequoia-xnu/arm64-fileset/24H241-soft-pauth-apfs-v288.macho"
-FROZEN_KERNEL_ORIG_SHA256="e46e7b1e4d82c2b80efa7b4240adcc1068e3e8600042919e8fa9c4fc06c0dfd9"
-FROZEN_KERNEL_TRANSLATED_SHA256="47d82272a9923dad18e93d38aa26fc8b08c1e1c4018629a0c7f1add7a23956df"
+FROZEN_KERNEL_REL="build/sequoia-xnu/arm64-fileset/24H241-soft-pauth-apfs-v289.macho"
+FROZEN_KERNEL_ORIG_SHA256="22d6aac88647f044e8c0c29d95e281f63accdd07aeeff1f57680635ebf1cd83a"
+FROZEN_KERNEL_TRANSLATED_SHA256="483dfcda40dadc8e3f7e56d5611544caf0a5057892ef11de70c468559672b5b2"
 FROZEN_ADT_BYTES=14860
 
 AGENT_FILES=(
