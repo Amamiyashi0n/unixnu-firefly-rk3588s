@@ -73,7 +73,8 @@ constexpr TempPoint kTempTable[] = {
 
 volatile int gTempMilli[7] = {};
 volatile int gTempMaxMilli = 0;
-volatile uint32_t gFanDuty = 0;  // 0..255
+volatile uint32_t gFanDuty = 0;      // 0..255
+volatile int32_t gFanOverride = -1;  // -1 = Auto thermal curve, 0..255 = manual override (with >=75C safety guard)
 volatile bool gTsadcReady = false;
 volatile bool gSaradcReady = false;
 volatile uint32_t gSaradcMv[8] = {};
@@ -347,6 +348,15 @@ uint32_t targetFanDutyForTemp(int maxMilli) {
   return 255;
 }
 
+uint32_t effectiveFanDuty() {
+  const uint32_t autoDuty = targetFanDutyForTemp(gTempMaxMilli);
+  const int32_t ov = gFanOverride;
+  if (ov < 0) return autoDuty;
+  uint32_t manual = (ov > 255) ? 255u : static_cast<uint32_t>(ov);
+  if (gTempMaxMilli >= 75000 && manual < autoDuty) return autoDuty;
+  return manual;
+}
+
 bool ensureI2c2Locked() {
   if (!ensureCoreMapped()) return false;
   if ((rd(gCru, 0x828) >> 9) & 1u) wr(gCru, 0x828, 1u << (9 + 16));
@@ -592,7 +602,7 @@ void sensorsWorkerMain(void *, wait_result_t) {
 
   if (tsOk) sampleTemperatures();
   if (sarOk) sampleSaradc();
-  if (pwmOk) setFanDuty(targetFanDutyForTemp(gTempMaxMilli));
+  if (pwmOk) setFanDuty(effectiveFanDuty());
 
   IOLockLock(gI2c2Lock);
   const bool i2cOk = ensureI2c2Locked();
@@ -614,7 +624,7 @@ void sensorsWorkerMain(void *, wait_result_t) {
     IOSleep(5000);
     if (tsOk) sampleTemperatures();
     if (sarOk) sampleSaradc();
-    if (pwmOk) setFanDuty(targetFanDutyForTemp(gTempMaxMilli));
+    if (pwmOk) setFanDuty(effectiveFanDuty());
     toggleHeartbeatLed();
     IOLockLock(gI2c2Lock);
     if (i2cOk) {
@@ -645,11 +655,11 @@ extern "C" size_t firefly_sensors_format(char *buf, size_t cap) {
   int n = snprintf(
       buf, cap,
       "tsadc_ready=%d soc_mc=%d cpu_big0_mc=%d cpu_big1_mc=%d cpu_little_mc=%d center_mc=%d gpu_mc=%d npu_mc=%d max_mc=%d "
-      "fan_pwm=%u/255 rtc=%s npu_rail_mv=%u npu_rail_en=%u saradc_ready=%d saradc_mv=[%u,%u,%u,%u,%u,%u,%u,%u] recovery_btn=%u leds=pwr:1,hb:%u otp_ready=%d chip=0x%04x%c rev=0x%02x lkg_ma=[%u,%u,%u,%u,%u,%u] ddr=%s(ch=0x%x,%ub)",
+      "fan_pwm=%u/255 fan_mode=%s rtc=%s npu_rail_mv=%u npu_rail_en=%u saradc_ready=%d saradc_mv=[%u,%u,%u,%u,%u,%u,%u,%u] recovery_btn=%u leds=pwr:1,hb:%u otp_ready=%d chip=0x%04x%c rev=0x%02x lkg_ma=[%u,%u,%u,%u,%u,%u] ddr=%s(ch=0x%x,%ub)",
       gTsadcReady ? 1 : 0,
       gTempMilli[0], gTempMilli[1], gTempMilli[2], gTempMilli[3],
       gTempMilli[4], gTempMilli[5], gTempMilli[6], gTempMaxMilli,
-      gFanDuty, rtcCopy, gNpuRailMv, gNpuRailEn,
+      gFanDuty, (gFanOverride < 0) ? "auto" : "manual", rtcCopy, gNpuRailMv, gNpuRailEn,
       gSaradcReady ? 1 : 0,
       gSaradcMv[0], gSaradcMv[1], gSaradcMv[2], gSaradcMv[3],
       gSaradcMv[4], gSaradcMv[5], gSaradcMv[6], gSaradcMv[7],
@@ -668,6 +678,17 @@ extern "C" void firefly_sensors_start(void) {
     thread_set_thread_name(t, "rk3588-sensors");
     thread_deallocate(t);
   }
+}
+
+extern "C" void firefly_sensors_set_fan_override(int32_t duty) {
+  if (duty < 0) gFanOverride = -1;
+  else if (duty > 255) gFanOverride = 255;
+  else gFanOverride = duty;
+  if (gPwmReady) setFanDuty(effectiveFanDuty());
+}
+
+extern "C" int32_t firefly_sensors_get_fan_override(void) {
+  return gFanOverride;
 }
 
 extern "C" bool firefly_sensors_i2c2_read(uint8_t chip, uint8_t reg, uint8_t *out, unsigned count) {

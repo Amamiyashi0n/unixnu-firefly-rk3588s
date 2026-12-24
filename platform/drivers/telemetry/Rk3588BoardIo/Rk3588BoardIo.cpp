@@ -62,6 +62,8 @@ extern "C" size_t firefly_boardio_format(char *buf, size_t cap);
 
 extern "C" int firefly_cdev_mmap_slot(uint32_t slot, int64_t off, int prot);
 extern "C" void firefly_cdev_sync_slot(uint32_t slot);
+extern "C" void firefly_sensors_set_fan_override(int32_t duty);
+extern "C" int32_t firefly_sensors_get_fan_override(void);
 
 namespace {
 
@@ -262,6 +264,17 @@ int biIoctl(dev_t, unsigned long cmd, char *data, int, struct proc *) {
   if (cmd == FIREFLY_BOARDIO_IOC_INFO) {
     sampleLiveBoardTelemetry();
     *reinterpret_cast<FireflyBoardIoInfo *>(data) = gInfo;
+    IOLockUnlock(gLock);
+    return 0;
+  }
+  if (cmd == FIREFLY_BOARDIO_IOC_SET_FAN) {
+    const int32_t duty = *reinterpret_cast<const int32_t *>(data);
+    firefly_sensors_set_fan_override(duty);
+    IOLockUnlock(gLock);
+    return 0;
+  }
+  if (cmd == FIREFLY_BOARDIO_IOC_GET_FAN) {
+    *reinterpret_cast<int32_t *>(data) = firefly_sensors_get_fan_override();
     IOLockUnlock(gLock);
     return 0;
   }

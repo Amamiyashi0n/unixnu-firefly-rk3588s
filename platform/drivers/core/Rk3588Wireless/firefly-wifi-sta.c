@@ -2064,6 +2064,7 @@ static bool parse_dhcp_ip_pkt(const uint8_t *ip, size_t len, uint32_t expect_xid
 typedef const void *SCDynamicStoreRef_t;
 typedef SCDynamicStoreRef_t (*fn_SCDynamicStoreCreate)(CFAllocatorRef, CFStringRef, void *, void *);
 typedef Boolean (*fn_SCDynamicStoreSetValue)(SCDynamicStoreRef_t, CFStringRef, CFPropertyListRef);
+typedef CFPropertyListRef (*fn_SCDynamicStoreCopyValue)(SCDynamicStoreRef_t, CFStringRef);
 
 static int attach_configd_bootstrap(void) {
   for (int tries = 0; tries < 40; ++tries) {
@@ -2291,6 +2292,7 @@ static void configure_wifi_utun_and_dns(WifiStaCtx *s) {
   if (h) {
     fn_SCDynamicStoreCreate fn_create = (fn_SCDynamicStoreCreate)dlsym(h, "SCDynamicStoreCreate");
     fn_SCDynamicStoreSetValue fn_set  = (fn_SCDynamicStoreSetValue)dlsym(h, "SCDynamicStoreSetValue");
+    fn_SCDynamicStoreCopyValue fn_copy = (fn_SCDynamicStoreCopyValue)dlsym(h, "SCDynamicStoreCopyValue");
     if (fn_create && fn_set) {
       SCDynamicStoreRef_t sc = fn_create(NULL, CFSTR("org.unixnu.firefly.wifi"), NULL, NULL);
       if (sc) {
@@ -2366,11 +2368,77 @@ static void configure_wifi_utun_and_dns(WifiStaCtx *s) {
         if (cf_ik)              (void)fn_set(sc, cf_ik, ip_dict);
         if (if_dict) {
           (void)fn_set(sc, CFSTR("Setup:/Network/Service/" FIREFLY_WIFI_SVC_UUID "/Interface"), if_dict);
-          (void)fn_set(sc, CFSTR("Setup:/Network/Service/org.unixnu.firefly.wifi/Interface"), if_dict);
         }
         if (svc_dict) {
           (void)fn_set(sc, CFSTR("Setup:/Network/Service/" FIREFLY_WIFI_SVC_UUID), svc_dict);
-          (void)fn_set(sc, CFSTR("Setup:/Network/Service/org.unixnu.firefly.wifi"), svc_dict);
+        }
+        // Populate Setup:/Network/Service/<UUID>/{IPv4,IPv6,Proxies} & Setup:/Network/Global/IPv4
+        // so system_profiler SPNetworkDataType, networksetup & System Settings -> Network all
+        // natively recognize "Firefly Wi-Fi" at Service Order 0 with live DHCP/DNS telemetry.
+        const void *cm4k[1] = { CFSTR("ConfigMethod") };
+        const void *cm4v[1] = { CFSTR("DHCP") };
+        CFDictionaryRef setup_v4 = CFDictionaryCreate(kCFAllocatorDefault, cm4k, cm4v, 1,
+                                                      &kCFTypeDictionaryKeyCallBacks,
+                                                      &kCFTypeDictionaryValueCallBacks);
+        const void *cm6v[1] = { CFSTR("Automatic") };
+        CFDictionaryRef setup_v6 = CFDictionaryCreate(kCFAllocatorDefault, cm4k, cm6v, 1,
+                                                      &kCFTypeDictionaryKeyCallBacks,
+                                                      &kCFTypeDictionaryValueCallBacks);
+        int one = 1;
+        CFNumberRef cf_one = CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &one);
+        const void *exc_items[2] = { CFSTR("*.local"), CFSTR("169.254/16") };
+        CFArrayRef exc_arr = CFArrayCreate(kCFAllocatorDefault, exc_items, 2, &kCFTypeArrayCallBacks);
+        const void *pxk[2] = { CFSTR("FTPPassive"), CFSTR("ExceptionsList") };
+        const void *pxv[2] = { cf_one, exc_arr };
+        CFDictionaryRef setup_px = CFDictionaryCreate(kCFAllocatorDefault, pxk, pxv, 2,
+                                                      &kCFTypeDictionaryKeyCallBacks,
+                                                      &kCFTypeDictionaryValueCallBacks);
+        if (setup_v4) {
+          (void)fn_set(sc, CFSTR("Setup:/Network/Service/" FIREFLY_WIFI_SVC_UUID "/IPv4"), setup_v4);
+          CFRelease(setup_v4);
+        }
+        if (setup_v6) {
+          (void)fn_set(sc, CFSTR("Setup:/Network/Service/" FIREFLY_WIFI_SVC_UUID "/IPv6"), setup_v6);
+          CFRelease(setup_v6);
+        }
+        if (setup_px) {
+          (void)fn_set(sc, CFSTR("Setup:/Network/Service/" FIREFLY_WIFI_SVC_UUID "/Proxies"), setup_px);
+          CFRelease(setup_px);
+        }
+        if (exc_arr) CFRelease(exc_arr);
+        if (cf_one)  CFRelease(cf_one);
+
+        CFMutableArrayRef order = CFArrayCreateMutable(kCFAllocatorDefault, 8, &kCFTypeArrayCallBacks);
+        if (order) {
+          CFStringRef our_uuid = CFSTR(FIREFLY_WIFI_SVC_UUID);
+          CFArrayAppendValue(order, our_uuid);
+          if (fn_copy) {
+            CFPropertyListRef cur_g = fn_copy(sc, CFSTR("Setup:/Network/Global/IPv4"));
+            if (cur_g && CFGetTypeID(cur_g) == CFDictionaryGetTypeID()) {
+              CFArrayRef prev = (CFArrayRef)CFDictionaryGetValue((CFDictionaryRef)cur_g, CFSTR("ServiceOrder"));
+              if (prev && CFGetTypeID(prev) == CFArrayGetTypeID()) {
+                CFIndex cnt = CFArrayGetCount(prev);
+                for (CFIndex idx = 0; idx < cnt; ++idx) {
+                  CFTypeRef item = CFArrayGetValueAtIndex(prev, idx);
+                  if (item && CFGetTypeID(item) == CFStringGetTypeID() &&
+                      CFStringCompare((CFStringRef)item, our_uuid, 0) != kCFCompareEqualTo) {
+                    CFArrayAppendValue(order, item);
+                  }
+                }
+              }
+            }
+            if (cur_g) CFRelease(cur_g);
+          }
+          const void *sok[1] = { CFSTR("ServiceOrder") };
+          const void *sov[1] = { order };
+          CFDictionaryRef g4_setup = CFDictionaryCreate(kCFAllocatorDefault, sok, sov, 1,
+                                                        &kCFTypeDictionaryKeyCallBacks,
+                                                        &kCFTypeDictionaryValueCallBacks);
+          if (g4_setup) {
+            (void)fn_set(sc, CFSTR("Setup:/Network/Global/IPv4"), g4_setup);
+            CFRelease(g4_setup);
+          }
+          CFRelease(order);
         }
         if (cf_lk)     CFRelease(cf_lk);
         if (cf_ik)     CFRelease(cf_ik);

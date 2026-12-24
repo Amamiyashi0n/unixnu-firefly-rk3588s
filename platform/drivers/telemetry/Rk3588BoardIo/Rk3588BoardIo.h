@@ -46,8 +46,10 @@ typedef struct FireflyBoardIoBenchReq {
   uint32_t crc32;
 } FireflyBoardIoBenchReq;
 
-#define FIREFLY_BOARDIO_IOC_INFO  _IOR('B', 1, FireflyBoardIoInfo)
-#define FIREFLY_BOARDIO_IOC_BENCH _IOWR('B', 2, FireflyBoardIoBenchReq)
+#define FIREFLY_BOARDIO_IOC_INFO    _IOR('B', 1, FireflyBoardIoInfo)
+#define FIREFLY_BOARDIO_IOC_BENCH   _IOWR('B', 2, FireflyBoardIoBenchReq)
+#define FIREFLY_BOARDIO_IOC_SET_FAN _IOW('B', 3, int32_t)
+#define FIREFLY_BOARDIO_IOC_GET_FAN _IOR('B', 4, int32_t)
 
 void firefly_boardio_start(void);
 void firefly_boardio_register_dev(void);

@@ -1,21 +1,25 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// FireflyStatusBar.mm: Native macOS Sequoia 15.8.3 (arm64e PAC) Menu Bar Status Agent
+// FireflyStatusBar.mm: Native macOS Sequoia 15.8.3 (arm64e PAC) Control-Center Menu Bar Agent
 //   (/Applications/FireflyStatusBar.app, LaunchAgent org.unixnu.firefly.statusbar).
-//   Exposes live RK3588S Wi-Fi (802.11ac 80 MHz), Bluetooth 4.2 BLE, 1-Click CoreAudio
-//   HDMI0/ES8388 Output Switcher + Mute Toggle, and SoC Thermal/Fan/DVFS/RTC telemetry
-//   directly in the macOS Aqua top menu bar.
+//   Provides live RK3588S Wi-Fi (802.11ac 80 MHz + Nearby AP Submenu), Non-Disruptive
+//   Bluetooth 4.2 BLE Submenu, Embedded CoreAudio Output/Mic Volume Sliders + 1-Click
+//   HDMI0/3.5mm Output Switcher + Mute, and Live Hardware PWM11 Cooling Fan Control.
 #import <Cocoa/Cocoa.h>
 #import <CoreAudio/CoreAudio.h>
 #import <CoreFoundation/CoreFoundation.h>
 #include <fcntl.h>
+#include <math.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/stat.h>
 #include <sys/sysctl.h>
 #include <sys/wait.h>
 #include <unistd.h>
+
+#include "../../../drivers/telemetry/Rk3588BoardIo/Rk3588BoardIo.h"
 
 static NSString *readSysctlStr(const char *name) {
   char buf[512];
@@ -66,17 +70,43 @@ static void launchDetached(const char *path, const char *arg1, const char *arg2)
   }
 }
 
-// ---- CoreAudio Live Device Discovery, 1-Click Output Switch & Mute ----
-static AudioDeviceID getDefaultOutputDevice(void) {
+// ---- Hardware PWM11 Cooling Fan Control (/dev/rkboardio) ----
+static int32_t getFanOverride(void) {
+  int fd = open("/dev/rkboardio", O_RDWR);
+  if (fd < 0) return -1;
+  int32_t ov = -1;
+  (void)ioctl(fd, FIREFLY_BOARDIO_IOC_GET_FAN, &ov);
+  close(fd);
+  return ov;
+}
+
+static bool setFanOverride(int32_t duty) {
+  int fd = open("/dev/rkboardio", O_RDWR);
+  if (fd < 0) return false;
+  int rc = ioctl(fd, FIREFLY_BOARDIO_IOC_SET_FAN, &duty);
+  close(fd);
+  return rc == 0;
+}
+
+// ---- CoreAudio Live Device Discovery, Output/Input Switch, Volume & Mute ----
+static AudioDeviceID getDefaultDevice(AudioObjectPropertySelector sel) {
   AudioDeviceID dev = kAudioObjectUnknown;
   UInt32 sz = sizeof(dev);
   AudioObjectPropertyAddress pa = {
-    kAudioHardwarePropertyDefaultOutputDevice,
+    sel,
     kAudioObjectPropertyScopeGlobal,
     kAudioObjectPropertyElementMain
   };
   (void)AudioObjectGetPropertyData(kAudioObjectSystemObject, &pa, 0, nullptr, &sz, &dev);
   return dev;
+}
+
+static AudioDeviceID getDefaultOutputDevice(void) {
+  return getDefaultDevice(kAudioHardwarePropertyDefaultOutputDevice);
+}
+
+static AudioDeviceID getDefaultInputDevice(void) {
+  return getDefaultDevice(kAudioHardwarePropertyDefaultInputDevice);
 }
 
 static void setDefaultOutputDevice(AudioDeviceID dev) {
@@ -129,25 +159,52 @@ static AudioDeviceID findAudioDeviceByUid(const char *targetUid) {
   return kAudioObjectUnknown;
 }
 
-static bool getDeviceMuted(AudioDeviceID dev) {
+static Float32 getDeviceVolume(AudioDeviceID dev, AudioObjectPropertyScope scope) {
+  if (dev == kAudioObjectUnknown) return 1.0f;
+  Float32 vol = 1.0f;
+  UInt32 sz = sizeof(vol);
+  AudioObjectPropertyAddress pa = {
+    kAudioDevicePropertyVolumeScalar,
+    scope,
+    kAudioObjectPropertyElementMain
+  };
+  if (AudioObjectGetPropertyData(dev, &pa, 0, nullptr, &sz, &vol) == noErr) {
+    return vol < 0.0f ? 0.0f : vol > 1.0f ? 1.0f : vol;
+  }
+  return 1.0f;
+}
+
+static void setDeviceVolume(AudioDeviceID dev, AudioObjectPropertyScope scope, Float32 vol) {
+  if (dev == kAudioObjectUnknown) return;
+  if (vol < 0.0f) vol = 0.0f;
+  if (vol > 1.0f) vol = 1.0f;
+  AudioObjectPropertyAddress pa = {
+    kAudioDevicePropertyVolumeScalar,
+    scope,
+    kAudioObjectPropertyElementMain
+  };
+  (void)AudioObjectSetPropertyData(dev, &pa, 0, nullptr, sizeof(vol), &vol);
+}
+
+static bool getDeviceMuted(AudioDeviceID dev, AudioObjectPropertyScope scope) {
   if (dev == kAudioObjectUnknown) return false;
   UInt32 muted = 0;
   UInt32 sz = sizeof(muted);
   AudioObjectPropertyAddress pa = {
     kAudioDevicePropertyMute,
-    kAudioDevicePropertyScopeOutput,
+    scope,
     kAudioObjectPropertyElementMain
   };
   if (AudioObjectGetPropertyData(dev, &pa, 0, nullptr, &sz, &muted) == noErr) return muted != 0;
   return false;
 }
 
-static void setDeviceMuted(AudioDeviceID dev, bool muted) {
+static void setDeviceMuted(AudioDeviceID dev, AudioObjectPropertyScope scope, bool muted) {
   if (dev == kAudioObjectUnknown) return;
   UInt32 v = muted ? 1u : 0u;
   AudioObjectPropertyAddress pa = {
     kAudioDevicePropertyMute,
-    kAudioDevicePropertyScopeOutput,
+    scope,
     kAudioObjectPropertyElementMain
   };
   (void)AudioObjectSetPropertyData(dev, &pa, 0, nullptr, sizeof(v), &v);
@@ -158,15 +215,33 @@ static void setDeviceMuted(AudioDeviceID dev, bool muted) {
 @property(nonatomic, strong) id menu;
 @property(nonatomic, strong) id miWifiHdr;
 @property(nonatomic, strong) id miWifiSub;
+@property(nonatomic, strong) id miNearbyWifi;
+@property(nonatomic, strong) id nearbyWifiMenu;
 @property(nonatomic, strong) id miBtHdr;
+@property(nonatomic, strong) id miNearbyBle;
+@property(nonatomic, strong) id nearbyBleMenu;
 @property(nonatomic, strong) id miAudioHdr;
 @property(nonatomic, strong) id miAudioHdmi;
 @property(nonatomic, strong) id miAudioAnalog;
 @property(nonatomic, strong) id miAudioMute;
+@property(nonatomic, strong) id outVolSlider;
+@property(nonatomic, strong) id outVolLabel;
+@property(nonatomic, strong) id inVolSlider;
+@property(nonatomic, strong) id inVolLabel;
+@property(nonatomic, strong) id miMicMute;
+@property(nonatomic, strong) id miFanSub;
+@property(nonatomic, strong) id fanMenu;
+@property(nonatomic, strong) id miFanAuto;
+@property(nonatomic, strong) id miFanQuiet;
+@property(nonatomic, strong) id miFanBal;
+@property(nonatomic, strong) id miFanPerf;
+@property(nonatomic, strong) id miFanMax;
 @property(nonatomic, strong) id miHwHdr;
 @property(nonatomic, strong) id miRtcHdr;
 @property(nonatomic, copy)   NSString *lastSsid;
 @property(nonatomic, copy)   NSString *lastBleSummary;
+@property(nonatomic, assign) BOOL wifiScanning;
+@property(nonatomic, assign) BOOL bleScanning;
 @end
 
 @implementation FireflyStatusBarController
@@ -177,6 +252,75 @@ static void setDeviceMuted(AudioDeviceID dev, bool muted) {
   if (sel) [item setTarget:self];
   else [item setEnabled:NO];
   return item;
+}
+
+- (id)makeSliderItemWithLabel:(NSString *)prefix initial:(double)val action:(SEL)sel
+                     outLabel:(__strong id *)lblOut outSlider:(__strong id *)sldOut {
+  Class clsMi     = NSClassFromString(@"NSMenuItem");
+  Class clsView   = NSClassFromString(@"NSView");
+  Class clsTf     = NSClassFromString(@"NSTextField");
+  Class clsSlider = NSClassFromString(@"NSSlider");
+  if (!clsMi || !clsView || !clsTf || !clsSlider) return nil;
+
+  NSView *v = [[clsView alloc] initWithFrame:NSMakeRect(0, 0, 260, 42)];
+  NSTextField *lbl = [[clsTf alloc] initWithFrame:NSMakeRect(18, 22, 224, 16)];
+  lbl.bezeled = NO;
+  lbl.drawsBackground = NO;
+  lbl.editable = NO;
+  lbl.selectable = NO;
+  lbl.stringValue = [NSString stringWithFormat:@"%@: %d%%", prefix, (int)lround(val * 100.0)];
+  [v addSubview:lbl];
+
+  id slider = [[clsSlider alloc] initWithFrame:NSMakeRect(18, 2, 224, 20)];
+  [slider setMinValue:0.0];
+  [slider setMaxValue:1.0];
+  [slider setDoubleValue:val];
+  [slider setContinuous:YES];
+  [slider setTarget:self];
+  [slider setAction:sel];
+  [v addSubview:slider];
+
+  id mi = [[clsMi alloc] initWithTitle:@"" action:nil keyEquivalent:@""];
+  [mi setView:v];
+  if (lblOut) *lblOut = lbl;
+  if (sldOut) *sldOut = slider;
+  return mi;
+}
+
+- (void)promptConnectForSsid:(NSString *)prefillSsid {
+  Class clsAlert = NSClassFromString(@"NSAlert");
+  Class clsTf    = NSClassFromString(@"NSTextField");
+  Class clsStf   = NSClassFromString(@"NSSecureTextField");
+  Class clsView  = NSClassFromString(@"NSView");
+  if (!clsAlert || !clsTf || !clsStf || !clsView) return;
+
+  [NSApp activateIgnoringOtherApps:YES];
+  id alert = [[clsAlert alloc] init];
+  [alert setMessageText:@"Connect to Wi-Fi Network"];
+  [alert setInformativeText:@"Enter SSID and WPA2 Passphrase (saved to /private/etc/firefly-wifi.conf):"];
+  [alert addButtonWithTitle:@"Connect"];
+  [alert addButtonWithTitle:@"Cancel"];
+
+  NSView *acc = [[clsView alloc] initWithFrame:NSMakeRect(0, 0, 300, 56)];
+  NSTextField *sf = [[clsTf alloc] initWithFrame:NSMakeRect(0, 32, 300, 22)];
+  sf.placeholderString = @"Wi-Fi SSID";
+  NSString *initial = (prefillSsid.length > 0) ? prefillSsid : (_lastSsid ?: @"");
+  if (initial.length > 0) sf.stringValue = initial;
+  NSTextField *pf = [[clsStf alloc] initWithFrame:NSMakeRect(0, 4, 300, 22)];
+  pf.placeholderString = @"Password (leave blank for Open)";
+  [acc addSubview:sf];
+  [acc addSubview:pf];
+  [alert setAccessoryView:acc];
+
+  NSModalResponse resp = (NSModalResponse)[alert runModal];
+  if (resp == 1000 /* NSAlertFirstButtonReturn */) {
+    NSString *ssid = [sf.stringValue stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    NSString *psk  = pf.stringValue ?: @"";
+    if (ssid.length > 0) {
+      _lastSsid = ssid;
+      writeWifiCmdFile(@"CONNECT", ssid, psk);
+    }
+  }
 }
 
 - (BOOL)setupStatusBar {
@@ -193,35 +337,90 @@ static void setDeviceMuted(AudioDeviceID dev, bool muted) {
   _menu = [[clsMenu alloc] initWithTitle:@"Firefly RK3588S"];
   _miWifiHdr     = [self makeItem:@"Wi-Fi: Checking..." action:nil];
   _miWifiSub     = [self makeItem:@"  IP: -- | RX/TX: --" action:nil];
+  _miNearbyWifi  = [self makeItem:@"Nearby Wi-Fi Networks" action:nil];
+  [_miNearbyWifi setEnabled:YES];
+  _nearbyWifiMenu = [[clsMenu alloc] initWithTitle:@"Nearby Wi-Fi Networks"];
+  [_nearbyWifiMenu addItem:[self makeItem:@"Scan Nearby Networks (2.4 / 5 GHz)" action:@selector(onScanWifi:)]];
+  [_nearbyWifiMenu addItem:[clsMi performSelector:@selector(separatorItem)]];
+  [_nearbyWifiMenu addItem:[self makeItem:@"  (Click Scan to discover APs)" action:nil]];
+  [_miNearbyWifi setSubmenu:_nearbyWifiMenu];
+
   _miBtHdr       = [self makeItem:@"Bluetooth 4.2: Checking..." action:nil];
+  _miNearbyBle   = [self makeItem:@"Nearby BLE Devices" action:nil];
+  [_miNearbyBle setEnabled:YES];
+  _nearbyBleMenu = [[clsMenu alloc] initWithTitle:@"Nearby BLE Devices"];
+  [_nearbyBleMenu addItem:[self makeItem:@"Scan Nearby BLE (Non-Disruptive)" action:@selector(onScanBle:)]];
+  [_nearbyBleMenu addItem:[clsMi performSelector:@selector(separatorItem)]];
+  [_nearbyBleMenu addItem:[self makeItem:@"  (Click Scan to list BLE peers)" action:nil]];
+  [_miNearbyBle setSubmenu:_nearbyBleMenu];
+
   _miAudioHdr    = [self makeItem:@"Audio Output (48 kHz CoreAudio):" action:nil];
   _miAudioHdmi   = [self makeItem:@"  HDMI0 Digital Audio (I2S5)" action:@selector(onSelectHdmiAudio:)];
   _miAudioAnalog = [self makeItem:@"  3.5mm Headphone / Line Out (ES8388)" action:@selector(onSelectAnalogAudio:)];
   _miAudioMute   = [self makeItem:@"  Mute Audio Output" action:@selector(onToggleMute:)];
-  _miHwHdr       = [self makeItem:@"SoC: -- °C | Fan: -- | Power: -- mW" action:nil];
-  _miRtcHdr      = [self makeItem:@"RTC (HYM8563): --" action:nil];
+  _miMicMute     = [self makeItem:@"  Mute Built-in Microphone" action:@selector(onToggleMicMute:)];
 
+  id outSliderItem = [self makeSliderItemWithLabel:@"Output Volume" initial:1.0
+                                            action:@selector(onOutVolumeSlider:)
+                                          outLabel:&_outVolLabel outSlider:&_outVolSlider];
+  id inSliderItem  = [self makeSliderItemWithLabel:@"Mic Input Gain" initial:1.0
+                                            action:@selector(onInVolumeSlider:)
+                                          outLabel:&_inVolLabel outSlider:&_inVolSlider];
+
+  _miFanSub   = [self makeItem:@"Cooling Fan (PWM11)" action:nil];
+  [_miFanSub setEnabled:YES];
+  _fanMenu    = [[clsMenu alloc] initWithTitle:@"Cooling Fan"];
+  _miFanAuto  = [self makeItem:@"Auto (Thermal Curve)" action:@selector(onFanPreset:)];
+  [_miFanAuto setTag:-1];
+  _miFanQuiet = [self makeItem:@"Quiet (25%)" action:@selector(onFanPreset:)];
+  [_miFanQuiet setTag:64];
+  _miFanBal   = [self makeItem:@"Balanced (50%)" action:@selector(onFanPreset:)];
+  [_miFanBal setTag:128];
+  _miFanPerf  = [self makeItem:@"Performance (75%)" action:@selector(onFanPreset:)];
+  [_miFanPerf setTag:192];
+  _miFanMax   = [self makeItem:@"Max Cooling (100%)" action:@selector(onFanPreset:)];
+  [_miFanMax setTag:255];
+  [_fanMenu addItem:_miFanAuto];
+  [_fanMenu addItem:[clsMi performSelector:@selector(separatorItem)]];
+  [_fanMenu addItem:_miFanQuiet];
+  [_fanMenu addItem:_miFanBal];
+  [_fanMenu addItem:_miFanPerf];
+  [_fanMenu addItem:_miFanMax];
+  [_miFanSub setSubmenu:_fanMenu];
+
+  _miHwHdr  = [self makeItem:@"SoC: -- °C | Fan: -- | Power: -- mW" action:nil];
+  _miRtcHdr = [self makeItem:@"RTC (HYM8563): --" action:nil];
+
+  // Wi-Fi section
   [_menu addItem:_miWifiHdr];
   [_menu addItem:_miWifiSub];
+  [_menu addItem:_miNearbyWifi];
   [_menu addItem:[self makeItem:@"Connect to Wi-Fi..." action:@selector(onConnectWifi:)]];
   [_menu addItem:[self makeItem:@"Reconnect Wi-Fi" action:@selector(onReconnectWifi:)]];
   [_menu addItem:[self makeItem:@"Disconnect Wi-Fi" action:@selector(onDisconnectWifi:)]];
   [_menu addItem:[self makeItem:@"Open Wireless Control Center..." action:@selector(onOpenWireless:)]];
   [_menu addItem:[clsMi performSelector:@selector(separatorItem)]];
 
+  // Bluetooth section
   [_menu addItem:_miBtHdr];
-  [_menu addItem:[self makeItem:@"Scan Nearby BLE Devices (Non-Disruptive)" action:@selector(onScanBle:)]];
+  [_menu addItem:_miNearbyBle];
   [_menu addItem:[clsMi performSelector:@selector(separatorItem)]];
 
+  // Audio section (Output + Embedded Sliders + Mic)
   [_menu addItem:_miAudioHdr];
+  if (outSliderItem) [_menu addItem:outSliderItem];
   [_menu addItem:_miAudioHdmi];
   [_menu addItem:_miAudioAnalog];
   [_menu addItem:_miAudioMute];
+  if (inSliderItem) [_menu addItem:inSliderItem];
+  [_menu addItem:_miMicMute];
   [_menu addItem:[self makeItem:@"Open Sound Settings..." action:@selector(onOpenSoundSettings:)]];
   [_menu addItem:[self makeItem:@"Open Network Settings..." action:@selector(onOpenNetSettings:)]];
   [_menu addItem:[clsMi performSelector:@selector(separatorItem)]];
 
+  // Thermal, Fan & Hardware section
   [_menu addItem:_miHwHdr];
+  [_menu addItem:_miFanSub];
   [_menu addItem:_miRtcHdr];
   [_menu addItem:[self makeItem:@"Open System Monitor..." action:@selector(onOpenMonitor:)]];
   [_menu addItem:[self makeItem:@"Open Control Deck..." action:@selector(onOpenControlDeck:)]];
@@ -233,19 +432,55 @@ static void setDeviceMuted(AudioDeviceID dev, bool muted) {
 
 - (void)refreshAudioMenu {
   AudioDeviceID curOut    = getDefaultOutputDevice();
+  AudioDeviceID curIn     = getDefaultInputDevice();
   AudioDeviceID hdmiDev   = findAudioDeviceByUid("FireflyRK3588SHdmi_UID");
   AudioDeviceID analogDev = findAudioDeviceByUid("FireflyRK3588SAudio_UID");
+  if (curIn == kAudioObjectUnknown) curIn = findAudioDeviceByUid("FireflyRK3588SMic_UID");
+
   bool hdmiSel   = (hdmiDev != kAudioObjectUnknown && curOut == hdmiDev);
   bool analogSel = (analogDev != kAudioObjectUnknown && curOut == analogDev);
-  bool muted     = getDeviceMuted(curOut);
+  bool outMuted  = getDeviceMuted(curOut, kAudioObjectPropertyScopeOutput);
+  Float32 outVol = getDeviceVolume(curOut, kAudioObjectPropertyScopeOutput);
+  bool inMuted   = getDeviceMuted(curIn, kAudioObjectPropertyScopeInput);
+  Float32 inVol  = getDeviceVolume(curIn, kAudioObjectPropertyScopeInput);
 
   [(NSMenuItem *)_miAudioHdmi setState:(hdmiSel ? 1 : 0)];
   [(NSMenuItem *)_miAudioHdmi setEnabled:(hdmiDev != kAudioObjectUnknown)];
   [(NSMenuItem *)_miAudioAnalog setState:(analogSel ? 1 : 0)];
   [(NSMenuItem *)_miAudioAnalog setEnabled:(analogDev != kAudioObjectUnknown)];
-  [(NSMenuItem *)_miAudioMute setState:(muted ? 1 : 0)];
-  [_miAudioHdr setTitle:[NSString stringWithFormat:@"Audio Output (48 kHz%s):",
-                         muted ? " | MUTED" : (hdmiSel ? " | HDMI0" : " | 3.5mm")]];
+  [(NSMenuItem *)_miAudioMute setState:(outMuted ? 1 : 0)];
+  [(NSMenuItem *)_miMicMute setState:(inMuted ? 1 : 0)];
+
+  if (_outVolSlider) [_outVolSlider setDoubleValue:outVol];
+  if (_outVolLabel) {
+    [(NSTextField *)_outVolLabel setStringValue:[NSString stringWithFormat:@"Output Volume (%s): %d%%%s",
+                                                 hdmiSel ? "HDMI0" : "3.5mm",
+                                                 (int)lround(outVol * 100.0),
+                                                 outMuted ? " [Muted]" : ""]];
+  }
+  if (_inVolSlider) [_inVolSlider setDoubleValue:inVol];
+  if (_inVolLabel) {
+    [(NSTextField *)_inVolLabel setStringValue:[NSString stringWithFormat:@"Mic Input Gain: %d%%%s",
+                                                (int)lround(inVol * 100.0),
+                                                inMuted ? " [Muted]" : ""]];
+  }
+  [_miAudioHdr setTitle:[NSString stringWithFormat:@"Audio (%s · %d%%%s):",
+                         hdmiSel ? "HDMI0 48kHz" : "3.5mm 48kHz",
+                         (int)lround(outVol * 100.0),
+                         outMuted ? " · MUTED" : ""]];
+}
+
+- (void)refreshFanMenuWithPwmStr:(NSString *)fanPwmStr {
+  int32_t ov = getFanOverride();
+  int duty = [fanPwmStr intValue];
+  int pct = (duty > 0) ? (int)lround((double)duty * 100.0 / 255.0) : 0;
+  [_miFanSub setTitle:[NSString stringWithFormat:@"Cooling Fan (%s · %d%%)",
+                       (ov < 0) ? "Auto" : "Manual", pct]];
+  [(NSMenuItem *)_miFanAuto  setState:(ov < 0 ? 1 : 0)];
+  [(NSMenuItem *)_miFanQuiet setState:(ov == 64 ? 1 : 0)];
+  [(NSMenuItem *)_miFanBal   setState:(ov == 128 ? 1 : 0)];
+  [(NSMenuItem *)_miFanPerf  setState:(ov == 192 ? 1 : 0)];
+  [(NSMenuItem *)_miFanMax   setState:(ov == 255 ? 1 : 0)];
 }
 
 - (void)refreshStatus:(id)timer {
@@ -313,8 +548,10 @@ static void setDeviceMuted(AudioDeviceID dev, bool muted) {
                       (double)socMc / 1000.0, fan.length ? fan : @"-", pwr.length ? pwr : @"-",
                       b01.length ? b01 : @"-"]];
   [_miRtcHdr setTitle:[NSString stringWithFormat:@"RTC (HYM8563): %@", rtc.length ? rtc : @"-"]];
+  [self refreshFanMenuWithPwmStr:fan];
 }
 
+// ---- Actions ----
 - (void)onSelectHdmiAudio:(id)sender {
   (void)sender;
   setDefaultOutputDevice(findAudioDeviceByUid("FireflyRK3588SHdmi_UID"));
@@ -327,47 +564,120 @@ static void setDeviceMuted(AudioDeviceID dev, bool muted) {
   [self refreshAudioMenu];
 }
 
+- (void)onOutVolumeSlider:(id)sender {
+  Float32 vol = (Float32)[sender doubleValue];
+  AudioDeviceID curOut = getDefaultOutputDevice();
+  setDeviceVolume(curOut, kAudioObjectPropertyScopeOutput, vol);
+  if (vol > 0.01f && getDeviceMuted(curOut, kAudioObjectPropertyScopeOutput)) {
+    setDeviceMuted(curOut, kAudioObjectPropertyScopeOutput, false);
+  }
+  [self refreshAudioMenu];
+}
+
+- (void)onInVolumeSlider:(id)sender {
+  Float32 vol = (Float32)[sender doubleValue];
+  AudioDeviceID curIn = getDefaultInputDevice();
+  if (curIn == kAudioObjectUnknown) curIn = findAudioDeviceByUid("FireflyRK3588SMic_UID");
+  setDeviceVolume(curIn, kAudioObjectPropertyScopeInput, vol);
+  if (vol > 0.01f && getDeviceMuted(curIn, kAudioObjectPropertyScopeInput)) {
+    setDeviceMuted(curIn, kAudioObjectPropertyScopeInput, false);
+  }
+  [self refreshAudioMenu];
+}
+
 - (void)onToggleMute:(id)sender {
   (void)sender;
   AudioDeviceID curOut = getDefaultOutputDevice();
-  setDeviceMuted(curOut, !getDeviceMuted(curOut));
+  setDeviceMuted(curOut, kAudioObjectPropertyScopeOutput, !getDeviceMuted(curOut, kAudioObjectPropertyScopeOutput));
   [self refreshAudioMenu];
+}
+
+- (void)onToggleMicMute:(id)sender {
+  (void)sender;
+  AudioDeviceID curIn = getDefaultInputDevice();
+  if (curIn == kAudioObjectUnknown) curIn = findAudioDeviceByUid("FireflyRK3588SMic_UID");
+  setDeviceMuted(curIn, kAudioObjectPropertyScopeInput, !getDeviceMuted(curIn, kAudioObjectPropertyScopeInput));
+  [self refreshAudioMenu];
+}
+
+- (void)onFanPreset:(id)sender {
+  int32_t duty = (int32_t)[(NSMenuItem *)sender tag];
+  (void)setFanOverride(duty);
+  [self refreshStatus:nil];
 }
 
 - (void)onConnectWifi:(id)sender {
   (void)sender;
-  Class clsAlert = NSClassFromString(@"NSAlert");
-  Class clsTf    = NSClassFromString(@"NSTextField");
-  Class clsStf   = NSClassFromString(@"NSSecureTextField");
-  Class clsView  = NSClassFromString(@"NSView");
-  if (!clsAlert || !clsTf || !clsStf || !clsView) return;
+  [self promptConnectForSsid:nil];
+}
 
-  [NSApp activateIgnoringOtherApps:YES];
-  id alert = [[clsAlert alloc] init];
-  [alert setMessageText:@"Connect to Wi-Fi Network"];
-  [alert setInformativeText:@"Enter SSID and WPA2 Passphrase (saved to /private/etc/firefly-wifi.conf):"];
-  [alert addButtonWithTitle:@"Connect"];
-  [alert addButtonWithTitle:@"Cancel"];
-
-  NSView *acc = [[clsView alloc] initWithFrame:NSMakeRect(0, 0, 300, 56)];
-  NSTextField *sf = [[clsTf alloc] initWithFrame:NSMakeRect(0, 32, 300, 22)];
-  sf.placeholderString = @"Wi-Fi SSID";
-  if (_lastSsid.length > 0) sf.stringValue = _lastSsid;
-  NSTextField *pf = [[clsStf alloc] initWithFrame:NSMakeRect(0, 4, 300, 22)];
-  pf.placeholderString = @"Password (leave blank for Open)";
-  [acc addSubview:sf];
-  [acc addSubview:pf];
-  [alert setAccessoryView:acc];
-
-  NSModalResponse resp = (NSModalResponse)[alert runModal];
-  if (resp == 1000 /* NSAlertFirstButtonReturn */) {
-    NSString *ssid = [sf.stringValue stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
-    NSString *psk  = pf.stringValue ?: @"";
-    if (ssid.length > 0) {
-      _lastSsid = ssid;
-      writeWifiCmdFile(@"CONNECT", ssid, psk);
-    }
+- (void)onSelectScannedSsid:(id)sender {
+  NSString *ssid = [(NSMenuItem *)sender representedObject];
+  if ([ssid isKindOfClass:[NSString class]] && ssid.length > 0) {
+    [self promptConnectForSsid:ssid];
   }
+}
+
+- (void)onScanWifi:(id)sender {
+  (void)sender;
+  if (_wifiScanning) return;
+  _wifiScanning = YES;
+  Class clsMi = NSClassFromString(@"NSMenuItem");
+  [_nearbyWifiMenu removeAllItems];
+  [_nearbyWifiMenu addItem:[self makeItem:@"Scanning 2.4 / 5 GHz channels..." action:nil]];
+
+  dispatch_async(dispatch_get_global_queue(0, 0), ^{
+    NSMutableData *jsonBuf = [NSMutableData data];
+    FILE *fp = popen("/usr/local/bin/firefly-wifi-scan --json --dwell=55 2>/dev/null", "r");
+    if (fp) {
+      char chunk[1024];
+      size_t n;
+      while ((n = fread(chunk, 1, sizeof(chunk), fp)) > 0) {
+        [jsonBuf appendBytes:chunk length:n];
+      }
+      (void)pclose(fp);
+    }
+    NSMutableArray *rows = [NSMutableArray array];
+    if (jsonBuf.length > 0) {
+      id parsed = [NSJSONSerialization JSONObjectWithData:jsonBuf options:0 error:nil];
+      NSArray *aps = [parsed isKindOfClass:[NSDictionary class]] ? parsed[@"aps"] : nil;
+      if ([aps isKindOfClass:[NSArray class]]) {
+        NSMutableSet *seen = [NSMutableSet set];
+        for (id item in aps) {
+          if (![item isKindOfClass:[NSDictionary class]]) continue;
+          NSString *ssid = [item[@"ssid"] isKindOfClass:[NSString class]] ? item[@"ssid"] : @"";
+          if (ssid.length == 0 || [seen containsObject:ssid]) continue;
+          [seen addObject:ssid];
+          [rows addObject:item];
+          if (rows.count >= 16) break;
+        }
+      }
+    }
+    dispatch_async(dispatch_get_main_queue(), ^{
+      _wifiScanning = NO;
+      [_nearbyWifiMenu removeAllItems];
+      [_nearbyWifiMenu addItem:[self makeItem:@"Scan Nearby Networks (2.4 / 5 GHz)" action:@selector(onScanWifi:)]];
+      [_nearbyWifiMenu addItem:[clsMi performSelector:@selector(separatorItem)]];
+      if (rows.count == 0) {
+        [_nearbyWifiMenu addItem:[self makeItem:@"  (No SSIDs found — try again)" action:nil]];
+      } else {
+        for (NSDictionary *ap in rows) {
+          NSString *ssid = ap[@"ssid"] ?: @"";
+          NSString *band = ap[@"band"] ?: @"5G";
+          NSNumber *ch   = ap[@"ch"] ?: @0;
+          NSNumber *rssi = ap[@"rssi"] ?: @(-90);
+          NSString *sec  = ap[@"sec"] ?: @"WPA2";
+          NSString *lbl  = [NSString stringWithFormat:@"%@  [%@ ch%@ · %@ dBm · %@]",
+                            ssid, band, ch, rssi, sec];
+          id mi = [self makeItem:lbl action:@selector(onSelectScannedSsid:)];
+          [mi setRepresentedObject:ssid];
+          if (_lastSsid.length > 0 && [ssid isEqualToString:_lastSsid]) [(NSMenuItem *)mi setState:1];
+          [_nearbyWifiMenu addItem:mi];
+        }
+      }
+      [self refreshStatus:nil];
+    });
+  });
 }
 
 - (void)onReconnectWifi:(id)sender {
@@ -387,33 +697,56 @@ static void setDeviceMuted(AudioDeviceID dev, bool muted) {
 
 - (void)onScanBle:(id)sender {
   (void)sender;
+  if (_bleScanning) return;
+  _bleScanning = YES;
+  Class clsMi = NSClassFromString(@"NSMenuItem");
   _lastBleSummary = @"Bluetooth 4.2: Scanning nearby BLE...";
   [_miBtHdr setTitle:_lastBleSummary];
+  [_nearbyBleMenu removeAllItems];
+  [_nearbyBleMenu addItem:[self makeItem:@"Scanning BLE (Wi-Fi stays online)..." action:nil]];
+
   dispatch_async(dispatch_get_global_queue(0, 0), ^{
     FILE *fp = popen("/usr/local/bin/firefly-wireless-bench --bt-only 2>/dev/null", "r");
     NSString *summary = @"Bluetooth 4.2: Ready";
+    NSMutableArray *peers = [NSMutableArray array];
     if (fp) {
       char line[256];
       while (fgets(line, sizeof(line), fp)) {
-        if (strstr(line, "ota_adv_reports=")) {
-          NSString *s = [[NSString stringWithUTF8String:line]
-                         stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        NSString *s = [[NSString stringWithUTF8String:line]
+                       stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        if (!s) continue;
+        if ([s containsString:@"ota_adv_reports="]) {
           summary = [@"BT 4.2 BLE: " stringByAppendingString:s];
-          break;
+        } else if ([s hasPrefix:@"peer["] && peers.count < 16) {
+          NSRange colon = [s rangeOfString:@": "];
+          if (colon.location != NSNotFound) {
+            [peers addObject:[s substringFromIndex:colon.location + 2]];
+          }
         }
       }
       (void)pclose(fp);
     }
     dispatch_async(dispatch_get_main_queue(), ^{
+      _bleScanning = NO;
       _lastBleSummary = summary;
+      [_nearbyBleMenu removeAllItems];
+      [_nearbyBleMenu addItem:[self makeItem:@"Scan Nearby BLE (Non-Disruptive)" action:@selector(onScanBle:)]];
+      [_nearbyBleMenu addItem:[clsMi performSelector:@selector(separatorItem)]];
+      if (peers.count == 0) {
+        [_nearbyBleMenu addItem:[self makeItem:@"  (No BLE peers captured)" action:nil]];
+      } else {
+        for (NSString *p in peers) {
+          [_nearbyBleMenu addItem:[self makeItem:p action:nil]];
+        }
+      }
       [self refreshStatus:nil];
     });
   });
 }
 
-- (void)onOpenWireless:(id)sender { (void)sender; launchDetached("/usr/bin/open", "/Applications/FireflyWireless.app", nullptr); }
-- (void)onOpenMonitor:(id)sender  { (void)sender; launchDetached("/usr/bin/open", "/Applications/FireflyMonitor.app", nullptr); }
-- (void)onOpenControlDeck:(id)sender { (void)sender; launchDetached("/usr/bin/open", "/Applications/FireflyControlDeck.app", nullptr); }
+- (void)onOpenWireless:(id)sender      { (void)sender; launchDetached("/usr/bin/open", "/Applications/FireflyWireless.app", nullptr); }
+- (void)onOpenMonitor:(id)sender       { (void)sender; launchDetached("/usr/bin/open", "/Applications/FireflyMonitor.app", nullptr); }
+- (void)onOpenControlDeck:(id)sender   { (void)sender; launchDetached("/usr/bin/open", "/Applications/FireflyControlDeck.app", nullptr); }
 - (void)onOpenSoundSettings:(id)sender { (void)sender; launchDetached("/usr/bin/open", "x-apple.systempreferences:com.apple.Sound-Settings.extension", nullptr); }
 - (void)onOpenNetSettings:(id)sender   { (void)sender; launchDetached("/usr/bin/open", "x-apple.systempreferences:com.apple.Network-Settings.extension", nullptr); }
 
@@ -439,14 +772,16 @@ int main(int argc, char **argv) {
       id btn = [ctl.statusItem performSelector:@selector(button)];
       NSString *title = btn ? [btn title] : @"(none)";
       NSInteger items = [(NSMenu *)ctl.menu numberOfItems];
-      printf("FIREFLY_STATUSBAR_OK title='%s' menu_items=%ld wifi='%s' bt='%s' audio='%s' hw='%s' rtc='%s'\n",
+      printf("FIREFLY_STATUSBAR_OK title='%s' menu_items=%ld out_slider=%d in_slider=%d fan_sub='%s' wifi='%s' bt='%s' audio='%s' hw='%s' rtc='%s'\n",
              title.UTF8String, (long)items,
+             ctl.outVolSlider ? 1 : 0, ctl.inVolSlider ? 1 : 0,
+             [(NSMenuItem *)ctl.miFanSub title].UTF8String,
              [(NSMenuItem *)ctl.miWifiHdr title].UTF8String,
              [(NSMenuItem *)ctl.miBtHdr title].UTF8String,
              [(NSMenuItem *)ctl.miAudioHdr title].UTF8String,
              [(NSMenuItem *)ctl.miHwHdr title].UTF8String,
              [(NSMenuItem *)ctl.miRtcHdr title].UTF8String);
-      return (items >= 15) ? 0 : 2;
+      return (items >= 20 && ctl.outVolSlider && ctl.inVolSlider) ? 0 : 2;
     }
 
     [NSTimer scheduledTimerWithTimeInterval:3.0 target:ctl selector:@selector(refreshStatus:) userInfo:nil repeats:YES];
