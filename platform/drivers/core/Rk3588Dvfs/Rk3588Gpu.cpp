@@ -244,7 +244,7 @@ constexpr unsigned kNone = ~0u;
 constexpr unsigned kBootMhz = 750;
 constexpr uint32_t kBootUv = 750000;
 constexpr uint64_t kGpuCoefficient = 2982;   // uW / MHz / V^2, rk3588s.dtsi gpu node
-constexpr unsigned kSampleMs = 1, kIdleSampleMs = 8, kWindowMs = 25, kDownWindows = 3, kIdleAfterMs = 1000, kMaxFailures = 5;
+constexpr unsigned kSampleMs = 5, kIdleSampleMs = 8, kWindowMs = 25, kDownWindows = 3, kIdleAfterMs = 1000, kMaxFailures = 5;
 constexpr unsigned kHispeedPermille = 400, kTargetPermille = 300;
 constexpr uint64_t kStatsNs = 10000000000ull;
 

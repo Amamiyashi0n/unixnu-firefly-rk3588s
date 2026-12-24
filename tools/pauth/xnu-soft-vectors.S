@@ -612,7 +612,7 @@ L_el0_check_pac:
     movz w3, #0x03e0
     movk w3, #0xdac1, lsl #16
     cmp w2, w3
-    b.ne L_el0_check_full
+    b.ne L_el0_check_lrcpc2
     ubfx w2, w0, #10, #5
     cmp w2, #16
     b.lo L_el0_skip4
@@ -875,15 +875,17 @@ L_el0_check_dit:
     movk w3, #0xd503, lsl #16
     cmp w0, w3
     b.eq L_el0_skip4
+    b L_el0_check_pacga
 
-    /* Fast case 6: ARMv8.4 FEAT_LRCPC2 (STLUR/LDAPUR/LDAPURS B/H/W/X) via AT S1E0{R,W} + hardware ldar/stlr */
+L_el0_check_lrcpc2:
+    /* Fast case 4 (promoted before ldraa/DIT): ARMv8.4 FEAT_LRCPC2 (STLUR/LDAPUR/LDAPURS B/H/W/X) via AT S1E0{R,W} + hardware ldar/stlr */
     movz w3, #0x0c00
     movk w3, #0x3f20, lsl #16
     and w2, w0, w3
     movz w3, #0x0000
     movk w3, #0x1900, lsl #16
     cmp w2, w3
-    b.ne L_el0_check_pacga
+    b.ne L_el0_check_full
     lsr w10, w0, #30            /* sz: 0=B, 1=H, 2=W, 3=X */
     ubfx w11, w0, #22, #2       /* opc: 0=STLUR, 1=LDAPUR, 2=LDAPURS64, 3=LDAPURS32 */
     cmp w11, #2
