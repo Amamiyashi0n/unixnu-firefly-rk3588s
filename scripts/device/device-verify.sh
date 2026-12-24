@@ -66,7 +66,6 @@ export PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
 FAILS=0
 WIRELESS_DONE=0
 reclaim_mem() {
-  /usr/bin/killall -TERM firefly-wifi-sta 2>/dev/null || true
   /usr/bin/killall -9 firefly-wifi-scan firefly-wireless-bench FireflyWireless FireflyMonitor FireflyPlayer FireflyVision FireflyAudioStudio FireflyMediaForge FireflyControlDeck FireflyEdgeServer FireflyBenchLab FireflyReportStudio FireflyVaultHub FireflyNeuralForge FireflySignalLab FireflyRenderStudio FireflyScriptStudio FireflySemanticStudio FireflyGicTmr64Studio FireflyPinNoc64Studio FireflyCruPll64Studio FireflyPhpAud64Studio FireflyUsbSys64Studio FireflyMipiVi64Studio FireflyPvtmCodecStudio FireflyGpuAudStudio FireflyVopUsbStudio FireflyVoDphyStudio FireflySramStudio FireflyEmmcStudio FireflyGicStudio FireflyPmuStudio FireflyIommuStudio FireflyKernelStudio FireflyFabricStudio FireflySiliconStudio FireflyMaritimeStudio FireflyDispatchStudio FireflyBroadcastStudio FireflyCinemaStudio FireflyLithoStudio FireflyCortexStudio FireflyGridStudio FireflyRoboticsStudio FireflyAeroStudio FireflyOceanStudio FireflyAstroStudio FireflyClimateStudio FireflyMaterialsStudio FireflyBioChemStudio FireflyOrbitStudio FireflySeismicStudio FireflyAcousticStudio FireflyPlasmaStudio FireflyPhotonicsStudio FireflyQuantumStudio FireflyLatticeStudio FireflyDynamicsStudio FireflySpatialStudio VTDecoderXPCService WallpaperVideoExtension StocksWidget PodcastsWidget WorldClockWidget CalendarWidgetExtension ScreenSaverEngine LegacyScreenSaver BackgroundShortcutRunner photoanalysisd 2>/dev/null || true
   /bin/rm -f /Users/unixnu/Library/Preferences/ByHost/com.apple.loginwindow.* 2>/dev/null || true
   sleep 1
@@ -144,11 +143,25 @@ run_one() {
 }
 (while true; do /bin/ps -ax | /usr/bin/grep -v grep | /usr/bin/grep -q '/Finder.app/' && { hid_tickle; /usr/bin/caffeinate -u -t 2 >/dev/null 2>&1 || true; }; /bin/sleep 15; done) </dev/null >/dev/null 2>&1 &
 TICKLE_PID=$!
-trap '/bin/kill -9 "$TICKLE_PID" 2>/dev/null || true' EXIT
+restore_wifista() {
+  /bin/kill -9 "$TICKLE_PID" 2>/dev/null || true
+  if [ -f /private/etc/firefly-wifi.conf ] && [ -f /Library/LaunchDaemons/org.unixnu.firefly.wifista.plist ]; then
+    /bin/launchctl bootstrap system /Library/LaunchDaemons/org.unixnu.firefly.wifista.plist >/dev/null 2>&1 || true
+  fi
+}
+trap restore_wifista EXIT
+# Pause KeepAlive Wi-Fi STA daemon cleanly so NET_STACK (utun0 SLIRP) and wireless/BT benches
+# get exclusive access to default route and /dev/rkwireless; restore_wifista brings it back on EXIT.
+if /bin/launchctl print system/org.unixnu.firefly.wifista >/dev/null 2>&1; then
+  /bin/launchctl bootout system/org.unixnu.firefly.wifista >/dev/null 2>&1 || true
+fi
+/usr/bin/killall -TERM firefly-wifi-sta 2>/dev/null || true
+sleep 1
+/bin/rm -f /private/var/run/firefly-wifi-sta.json 2>/dev/null || true
 reclaim_mem
 for _ in $(seq 1 30); do /usr/sbin/sysctl debug.firefly_wireless 2>/dev/null | /usr/bin/grep -q 'ready=1' && /bin/ps -ax | /usr/bin/grep -E -q 'SecurityAgent|Finder' && break; sleep 1; done
 if ! /bin/ps -ax | /usr/bin/grep -v grep | /usr/bin/grep -q '/Finder.app/'; then sleep 12; fi
-for _ in 1 2 3 4 5 6 7 8 9 10; do /sbin/ping -c 1 -t 1 10.241.0.1 >/dev/null 2>&1 && /sbin/ping -c 1 -t 2 1.1.1.1 >/dev/null 2>&1 && break; sleep 1; done
+for _ in 1 2 3 4 5 6 7 8 9 10 11 12; do /usr/bin/grep -q '10.241.0.1' /private/var/run/firefly-netd.dns 2>/dev/null && /sbin/ping -c 1 -t 1 10.241.0.1 >/dev/null 2>&1 && /sbin/ping -c 1 -t 2 1.1.1.1 >/dev/null 2>&1 && break; sleep 1; done
 run_one NET_STACK /usr/local/bin/firefly-net-bench --uid501
 run_one WIRELESS_APP /usr/local/bin/firefly-wireless --benchmark
 run_one WIFI_SCAN /usr/local/bin/firefly-wifi-scan --uid501 --benchmark --dwell=85

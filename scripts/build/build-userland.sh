@@ -349,6 +349,15 @@ if "desktop/setup.sh" in setup_map:
     s_txt = s_bytes.decode("utf-8").replace(
         "/bin/cp -f /Library/GPUBundles/NativeMaliMetal.bundle/Contents/MacOS/firefly-adbd",
         "/bin/cp -X -f /Library/GPUBundles/NativeMaliMetal.bundle/Contents/MacOS/firefly-adbd"
+    ).replace(
+        "/usr/bin/pmset -a displaysleep 0 sleep 0 2>/dev/null || true",
+        "/usr/bin/pmset -g 2>/dev/null | /usr/bin/grep -q 'displaysleep[[:space:]]*0' || /usr/bin/pmset -a displaysleep 0 sleep 0 2>/dev/null || true"
+    ).replace(
+        "/bin/launchctl disable system/com.apple.chronod gui/501/com.apple.chronod 2>/dev/null || true\n",
+        ""
+    ).replace(
+        "/bin/launchctl disable system/com.apple.ReportCrash.Root gui/501/com.apple.ReportCrash gui/501/com.apple.mediaanalysisd gui/501/com.apple.mediaanalysisd-access gui/501/com.apple.photoanalysisd gui/501/com.apple.parsec-fbf gui/501/com.apple.siriactionsd gui/501/com.apple.assistantd gui/501/com.apple.siriknowledged 2>/dev/null || true\n",
+        ""
     )
     net_marker = "# --- FIREFLY_PROBE_220_NET_STACK ---"
     net_end = "# --- END_FIREFLY_PROBE_220_NET_STACK ---"
@@ -393,8 +402,10 @@ if "desktop/setup.sh" in setup_map:
         "for dom in user/0 user/202 gui/501; do",
         "  /bin/launchctl disable \"$dom/com.apple.contactsd\" 2>/dev/null || true",
         "done",
-        "/bin/launchctl disable gui/501/com.apple.dprivacyd 2>/dev/null || true",
-        "/usr/bin/pmset -a powernap 0 2>/dev/null || true",
+        "for gsvc in com.apple.dprivacyd com.apple.SoftwareUpdateNotificationManager com.apple.chronod com.apple.siriknowledged com.apple.networkserviceproxy com.apple.assistantd com.apple.corespeechd com.apple.siriinferenced com.apple.siriactionsd com.apple.BiomeAgent; do",
+        "  /bin/launchctl disable \"gui/501/$gsvc\" 2>/dev/null || true",
+        "done",
+        "/usr/bin/pmset -g 2>/dev/null | /usr/bin/grep -q 'powernap[[:space:]]*0' || /usr/bin/pmset -a powernap 0 2>/dev/null || true",
         "/bin/rm -f /private/var/vm/sleepimage /private/var/tmp/kernel_panics/*.core.gz /var/db/timed/.dat.nosync* 2>/dev/null || true",
         net_end,
     ])

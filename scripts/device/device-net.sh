@@ -41,6 +41,13 @@ start_gw() {
       grep -q "Connected to firefly-netd" "$LOG_FILE" 2>/dev/null && break
       sleep 0.5
     done
+    # Verify device-side firefly-netd actually accepted the forwarded TCP session (link_up:1).
+    for _ in $(seq 1 8); do
+      if timeout 4 adb -s "$FIREFLY_ADB_SERIAL" shell 'grep -q "\"link_up\":1" /private/var/run/firefly-netd.json 2>/dev/null' >/dev/null 2>&1; then
+        break
+      fi
+      sleep 0.5
+    done
     sleep 0.5
     if is_running; then
       echo "[net] Started zero-sudo host SLIRP gateway (PID $(cat "$PID_FILE"), port $NET_PORT)"
