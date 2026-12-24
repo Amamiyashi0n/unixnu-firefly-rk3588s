@@ -58,6 +58,10 @@ extern "C" size_t firefly_pciesata_format(char *buf, size_t cap);
 
 extern "C" int firefly_cdev_mmap_slot(uint32_t slot, int64_t off, int prot);
 extern "C" void firefly_cdev_sync_slot(uint32_t slot);
+typedef int (*FireflyExtBlockIoFn)(void *ctx, uint64_t lba, uint32_t count, void *buf, bool isWrite);
+extern "C" void *firefly_ext_block_attach(const char *productName, uint32_t blockBytes, uint64_t blockCount,
+                                          bool removable, bool writable, FireflyExtBlockIoFn ioFn, void *ctx);
+extern "C" void firefly_ext_block_detach(void *handle);
 
 namespace {
 
@@ -109,6 +113,8 @@ uint32_t gPort0Fb    = 0;
 uint32_t gFisDmaOk   = 0;
 uint32_t gTotalRuns  = 0;
 uint32_t gLastUs     = 0;
+uint64_t gSataBlocks = 0;
+void    *gSataBlkHandle = nullptr;
 
 vm_offset_t mapKernelPhys(IOPhysicalAddress phys, IOByteCount len, IOOptionBits mode) {
   IOMemoryDescriptor *md = IOMemoryDescriptor::withPhysicalAddress(phys, len, kIODirectionInOut);
@@ -264,6 +270,84 @@ bool ensureInitLocked() {
   return gReady != 0u;
 }
 
+bool ahciIssueCmdLocked(uint8_t ataCmd, uint64_t lba, uint16_t secCnt, uint32_t bytes, bool isWrite) {
+  if (!gSata0 || !gDmaVirt || bytes > 32768u) return false;
+  if ((rd32(gSata0, 0x0128u) & 0x0fu) != 3u) return false; // PxSSTS.DET != Device Present + PHY comm
+  uint32_t pcmd = rd32(gSata0, 0x0118u);
+  if ((pcmd & (1u << 0)) == 0u) {
+    wr32(gSata0, 0x0118u, pcmd | (1u << 0)); // Start PxCMD.ST
+    for (unsigned w = 0u; w < 200u && !(rd32(gSata0, 0x0118u) & (1u << 15)); ++w) IODelay(10);
+  }
+  volatile uint32_t *hdr = reinterpret_cast<volatile uint32_t *>(gDmaVirt);
+  volatile uint32_t *ct  = reinterpret_cast<volatile uint32_t *>(gDmaVirt + 0x2000u);
+  hdr[0] = (bytes ? (1u << 16) : 0u) | (isWrite ? (1u << 6) : 0u) | 5u;
+  hdr[1] = 0u;
+  hdr[2] = kDmaPhysBase + 0x2000u;
+  hdr[3] = 0u;
+  ct[0] = (static_cast<uint32_t>(ataCmd) << 16) | 0x8027u;
+  ct[1] = (0x40u << 24) | static_cast<uint32_t>(lba & 0x00ffffffu);
+  ct[2] = static_cast<uint32_t>((lba >> 24) & 0x00ffffffu);
+  ct[3] = secCnt;
+  ct[4] = 0u;
+  ct[0x80u >> 2] = kDmaPhysBase + 0x8000u;
+  ct[0x84u >> 2] = 0u;
+  ct[0x88u >> 2] = 0u;
+  ct[0x8cu >> 2] = bytes ? (bytes - 1u) : 0u;
+  dsb();
+  wr32(gSata0, 0x0110u, 0xffffffffu);
+  wr32(gSata0, 0x0138u, 1u); // PxCI slot 0
+  for (unsigned t = 0u; t < 2000u; ++t) {
+    if ((rd32(gSata0, 0x0138u) & 1u) == 0u) return (rd32(gSata0, 0x0110u) & (1u << 30)) == 0u;
+    if (rd32(gSata0, 0x0110u) & (1u << 30)) return false;
+    IODelay(25);
+  }
+  return false;
+}
+
+int sataBlockIo(void *, uint64_t lba, uint32_t count, void *buf, bool isWrite) {
+  if (!gLock || !buf) return 5;
+  uint8_t *p = static_cast<uint8_t *>(buf);
+  IOLockLock(gLock);
+  while (count > 0u) {
+    uint32_t step = (count > 64u) ? 64u : count;
+    uint32_t bytes = step * 512u;
+    if (isWrite) memcpy(gDmaVirt + 0x8000u, p, bytes);
+    dsb();
+    if (!ahciIssueCmdLocked(isWrite ? 0x35u : 0x25u, lba, static_cast<uint16_t>(step), bytes, isWrite)) {
+      IOLockUnlock(gLock);
+      return 5;
+    }
+    if (!isWrite) memcpy(p, gDmaVirt + 0x8000u, bytes);
+    lba += step;
+    p += bytes;
+    count -= step;
+  }
+  IOLockUnlock(gLock);
+  return 0;
+}
+
+void sataProbeMountIfPresent() {
+  if (!gLock) return;
+  uint64_t blocks = 0ULL;
+  IOLockLock(gLock);
+  if (gReady && !gSataBlkHandle && ((rd32(gSata0, 0x0128u) & 0x0fu) == 3u)) {
+    if (ahciIssueCmdLocked(0xecu, 0ULL, 0u, 512u, false)) {
+      const uint16_t *id = reinterpret_cast<const uint16_t *>(gDmaVirt + 0x8000u);
+      blocks = static_cast<uint64_t>(id[100]) | (static_cast<uint64_t>(id[101]) << 16) |
+               (static_cast<uint64_t>(id[102]) << 32) | (static_cast<uint64_t>(id[103]) << 48);
+      if (blocks == 0ULL) blocks = static_cast<uint64_t>(id[60]) | (static_cast<uint64_t>(id[61]) << 16);
+      gSataBlocks = blocks;
+    }
+  }
+  IOLockUnlock(gLock);
+  if (blocks > 0ULL) {
+    void *h = firefly_ext_block_attach("Firefly SATA0", 512u, blocks, false, true, sataBlockIo, nullptr);
+    IOLockLock(gLock);
+    gSataBlkHandle = h;
+    IOLockUnlock(gLock);
+  }
+}
+
 int psOpenClose(dev_t, int, int, struct proc *) { return 0; }
 int psRead(dev_t, struct uio *uio, int) {
   if (!uio || !gLock) return 22;
@@ -341,6 +425,7 @@ int psIoctl(dev_t, unsigned long cmd, char *data, int, struct proc *) {
     info->total_runs          = gTotalRuns;
     info->last_bench_us       = gLastUs;
     IOLockUnlock(gLock);
+    sataProbeMountIfPresent();
     return 0;
   }
   if (cmd == FIREFLY_PCIESATA_IOC_BENCH) {

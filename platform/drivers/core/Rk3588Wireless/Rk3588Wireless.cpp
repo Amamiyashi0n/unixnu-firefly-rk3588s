@@ -589,14 +589,17 @@ __attribute__((noinline)) int ehciRxDeqLocked(uint64_t ubuf, uint32_t maxLen, ui
   if ((qHead->token & 0x80u) == 0u) {
     retired = true;
   } else if (timeoutMs > 0u) {
-    const uint32_t fastTicks = (timeoutMs < 2u ? timeoutMs : 2u) * 200u;
-    for (uint32_t t = 0; t < fastTicks && gRxStreamActive; ++t) {
-      IODelay(5);
-      __asm__ volatile("dsb ld" ::: "memory");
-      if ((qHead->token & 0x80u) == 0u) { retired = true; break; }
+    // Only spin briefly (120 us) for short burst-drain polls (timeoutMs <= 4);
+    // longer idle polls sleep directly in 1 ms steps while EHCI's 7 qTDs stay live in HW.
+    if (timeoutMs <= 4u) {
+      for (uint32_t t = 0u; t < 24u && gRxStreamActive; ++t) {
+        IODelay(5);
+        __asm__ volatile("dsb ld" ::: "memory");
+        if ((qHead->token & 0x80u) == 0u) { retired = true; break; }
+      }
     }
-    if (!retired && timeoutMs > 2u) {
-      for (uint32_t m = 2u; m < timeoutMs && gRxStreamActive; ++m) {
+    if (!retired) {
+      for (uint32_t m = 0u; m < timeoutMs && gRxStreamActive; ++m) {
         IOSleep(1);
         __asm__ volatile("dsb ld" ::: "memory");
         if ((qHead->token & 0x80u) == 0u) { retired = true; break; }

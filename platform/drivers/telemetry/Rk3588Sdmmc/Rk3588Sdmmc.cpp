@@ -6,6 +6,7 @@
 #include <IOKit/IOLocks.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <kern/clock.h>
+#include <kern/thread.h>
 #include <pexpert/pexpert.h>
 #include <stdint.h>
 #include <string.h>
@@ -60,6 +61,10 @@ extern "C" size_t firefly_sdmmc_format(char *buf, size_t cap);
 
 extern "C" int firefly_cdev_mmap_slot(uint32_t slot, int64_t off, int prot);
 extern "C" void firefly_cdev_sync_slot(uint32_t slot);
+typedef int (*FireflyExtBlockIoFn)(void *ctx, uint64_t lba, uint32_t count, void *buf, bool isWrite);
+extern "C" void *firefly_ext_block_attach(const char *productName, uint32_t blockBytes, uint64_t blockCount,
+                                          bool removable, bool writable, FireflyExtBlockIoFn ioFn, void *ctx);
+extern "C" void firefly_ext_block_detach(void *handle);
 
 namespace {
 
@@ -68,7 +73,7 @@ const char FF_KCONST kLogInit[]   =
     "rk3588-sdmmc: DWC_MSHC @ 0xfe2c0000 verid=0x%08x hcon=0x%08x card=%u clk_upd=%u fifo=%u idmac=%u\n";
 const char FF_KCONST kSysctlFmt[] =
     "ready=%u verid=0x%08x hcon=0x%08x fifo_words=%u card_present=%u clk_upd=%u fifo_ok=%u idmac_ok=%u "
-    "dma=0x%08x tests=%u fifo_mbs=%u mism=%u";
+    "dma=0x%08x tests=%u fifo_mbs=%u mism=%u card_sdhc=%u card_blocks=%llu card_mounted=%u";
 
 constexpr uint64_t kSysGrfPhys    = 0xfd58c000ULL;
 constexpr uint64_t kCruPhys       = 0xfd7c0000ULL;
@@ -85,7 +90,14 @@ constexpr uint32_t kPWREN   = 0x004u;
 constexpr uint32_t kCLKDIV  = 0x008u;
 constexpr uint32_t kCLKENA  = 0x010u;
 constexpr uint32_t kCTYPE   = 0x018u;
+constexpr uint32_t kBLKSIZ  = 0x01cu;
+constexpr uint32_t kBYTCNT  = 0x020u;
+constexpr uint32_t kCMDARG  = 0x028u;
 constexpr uint32_t kCMD     = 0x02cu;
+constexpr uint32_t kRESP0   = 0x030u;
+constexpr uint32_t kRESP1   = 0x034u;
+constexpr uint32_t kRESP2   = 0x038u;
+constexpr uint32_t kRESP3   = 0x03cu;
 constexpr uint32_t kRINTSTS = 0x044u;
 constexpr uint32_t kSTATUS  = 0x048u;
 constexpr uint32_t kFIFOTH  = 0x04cu;
@@ -126,6 +138,11 @@ uint32_t gIdmacOk    = 0;
 uint32_t gTotalTests = 0;
 uint32_t gLastMbs    = 0;
 uint32_t gLastMism   = 0;
+uint32_t gCardSdhc   = 0;
+uint32_t gCardRca    = 0;
+uint64_t gCardBlocks = 0;
+void    *gSdBlkHandle = nullptr;
+bool     gPollStarted = false;
 
 vm_offset_t mapKernelPhys(IOPhysicalAddress phys, IOByteCount len, IOOptionBits mode) {
   IOMemoryDescriptor *md = IOMemoryDescriptor::withPhysicalAddress(phys, len, kIODirectionInOut);
@@ -304,6 +321,194 @@ bool ensureInitLocked() {
   return gReady != 0u;
 }
 
+// ---- Real SD/SDHC/SDXC Card Identification & PIO Block Engine (IOBlockStorageDevice) ----
+bool sdSendCmdLocked(uint32_t idx, uint32_t arg, uint32_t flags, uint32_t resp[4], uint32_t timeoutMs) {
+  for (uint32_t w = 0u; w < 2000u && (rd32(gMmc, kSTATUS) & (1u << 9)); ++w) IODelay(10);
+  wr32(gMmc, kRINTSTS, 0xffffffffu);
+  wr32(gMmc, kCMDARG, arg);
+  wr32(gMmc, kCMD, (1u << 31) | (1u << 29) | flags | (idx & 0x3fu));
+  for (uint32_t t = 0u; t < timeoutMs * 20u; ++t) {
+    const uint32_t st = rd32(gMmc, kRINTSTS);
+    if (st & 0xbfc2u) return false;
+    if (st & (1u << 2)) {
+      if (resp) {
+        resp[0] = rd32(gMmc, kRESP0);
+        resp[1] = rd32(gMmc, kRESP1);
+        resp[2] = rd32(gMmc, kRESP2);
+        resp[3] = rd32(gMmc, kRESP3);
+      }
+      wr32(gMmc, kRINTSTS, (1u << 2));
+      return true;
+    }
+    if (t < 40u) IODelay(25);
+    else IODelay(50);
+  }
+  return false;
+}
+
+bool sdInitCardLocked(uint64_t *outBlocks, uint32_t *outSdhc) {
+  wr32(gMmc, kBMOD, 0u);
+  wr32(gMmc, kCTRL, (rd32(gMmc, kCTRL) & ~(1u << 25)) | (1u << 1));
+  for (unsigned w = 0; w < 500u && (rd32(gMmc, kCTRL) & (1u << 1)); ++w) IODelay(2);
+  wr32(gMmc, kCTYPE, 0u); // 1-bit bus for identification
+  wr32(gMmc, kCLKENA, 0u);
+  (void)ciuUpdateClock();
+  wr32(gMmc, kCLKDIV, 63u); // ~397 kHz from 50 MHz CCLK_SD
+  wr32(gMmc, kCLKENA, 1u);
+  if (!ciuUpdateClock()) return false;
+  IOSleep(5);
+
+  uint32_t r[4] = {};
+  if (!sdSendCmdLocked(0u, 0u, (1u << 15), nullptr, 20u)) return false;
+  IOSleep(2);
+  const bool v2 = sdSendCmdLocked(8u, 0x000001aau, (1u << 6) | (1u << 8), r, 20u) && ((r[0] & 0xfffu) == 0x1aau);
+
+  bool ready = false;
+  uint32_t ocr = 0u;
+  for (int i = 0; i < 80; ++i) {
+    if (!sdSendCmdLocked(55u, 0u, (1u << 6) | (1u << 8), r, 20u)) return false;
+    if (!sdSendCmdLocked(41u, v2 ? 0x40ff8000u : 0x00ff8000u, (1u << 6), r, 20u)) return false;
+    ocr = r[0];
+    if (ocr & (1u << 31)) { ready = true; break; }
+    IOSleep(10);
+  }
+  if (!ready) return false;
+  const uint32_t sdhc = (ocr & (1u << 30)) ? 1u : 0u;
+
+  if (!sdSendCmdLocked(2u, 0u, (1u << 6) | (1u << 7) | (1u << 8), r, 30u)) return false;
+  if (!sdSendCmdLocked(3u, 0u, (1u << 6) | (1u << 8), r, 30u)) return false;
+  const uint32_t rca = r[0] & 0xffff0000u;
+  if (!sdSendCmdLocked(9u, rca, (1u << 6) | (1u << 7) | (1u << 8), r, 30u)) return false;
+
+  uint64_t blocks = 0ULL;
+  const uint32_t csdStruct = (r[3] >> 30) & 3u;
+  if (csdStruct == 1u) {
+    const uint32_t cSize = ((r[2] & 0x3fu) << 16) | ((r[1] >> 16) & 0xffffu);
+    blocks = static_cast<uint64_t>(cSize + 1u) * 1024ULL;
+  } else {
+    const uint32_t rdBlLen = (r[2] >> 16) & 0xfu;
+    const uint32_t cSize   = ((r[2] & 0x3ffu) << 2) | ((r[1] >> 30) & 0x3u);
+    const uint32_t cMult   = (r[1] >> 15) & 0x7u;
+    blocks = (static_cast<uint64_t>(cSize + 1u) << (cMult + 2u + rdBlLen)) / 512ULL;
+  }
+  if (blocks == 0ULL) return false;
+  if (!sdSendCmdLocked(7u, rca, (1u << 6) | (1u << 8), r, 30u)) return false;
+  if (!sdhc) (void)sdSendCmdLocked(16u, 512u, (1u << 6) | (1u << 8), r, 20u);
+
+  // Ramp SD clock to 25 MHz Default Speed for clean universal compatibility
+  wr32(gMmc, kCLKENA, 0u);
+  (void)ciuUpdateClock();
+  wr32(gMmc, kCLKDIV, 1u);
+  wr32(gMmc, kCLKENA, 1u | (1u << 16));
+  (void)ciuUpdateClock();
+
+  gCardRca    = rca;
+  gCardSdhc   = sdhc;
+  gCardBlocks = blocks;
+  if (outBlocks) *outBlocks = blocks;
+  if (outSdhc) *outSdhc = sdhc;
+  return true;
+}
+
+int sdTransferBlockLocked(uint64_t lba, void *buf, bool isWrite) {
+  if (!gReady || !gCardBlocks || lba >= gCardBlocks || !buf) return 5;
+  wr32(gMmc, kBMOD, 0u);
+  wr32(gMmc, kCTRL, (rd32(gMmc, kCTRL) & ~(1u << 25)) | (1u << 1));
+  for (unsigned w = 0; w < 500u && (rd32(gMmc, kCTRL) & (1u << 1)); ++w) IODelay(2);
+  wr32(gMmc, kBLKSIZ, 512u);
+  wr32(gMmc, kBYTCNT, 512u);
+  wr32(gMmc, kRINTSTS, 0xffffffffu);
+
+  const uint32_t sdAddr = gCardSdhc ? static_cast<uint32_t>(lba) : static_cast<uint32_t>(lba * 512ULL);
+  uint32_t *words = static_cast<uint32_t *>(buf);
+  if (isWrite) {
+    wr32(gMmc, kCMDARG, sdAddr);
+    wr32(gMmc, kCMD, (1u << 31) | (1u << 29) | (1u << 10) | (1u << 9) | (1u << 8) | (1u << 6) | 24u);
+    uint32_t pushed = 0u;
+    for (uint32_t spin = 0u; spin < 400000u; ++spin) {
+      const uint32_t st = rd32(gMmc, kSTATUS);
+      const uint32_t ri = rd32(gMmc, kRINTSTS);
+      if (ri & 0xbfc2u) return 5;
+      while (pushed < 128u && ((rd32(gMmc, kSTATUS) & (1u << 3)) == 0u)) {
+        wr32(gMmc, kDATA, words[pushed++]);
+      }
+      if (pushed == 128u && (ri & (1u << 3)) && (st & (1u << 9)) == 0u) return 0;
+      IODelay(5);
+    }
+    return 60;
+  } else {
+    wr32(gMmc, kCMDARG, sdAddr);
+    wr32(gMmc, kCMD, (1u << 31) | (1u << 29) | (1u << 9) | (1u << 8) | (1u << 6) | 17u);
+    uint32_t got = 0u;
+    for (uint32_t spin = 0u; spin < 400000u; ++spin) {
+      const uint32_t ri = rd32(gMmc, kRINTSTS);
+      if (ri & 0xbfc2u) return 5;
+      while (got < 128u && (((rd32(gMmc, kSTATUS) >> 17) & 0x1fffu) > 0u)) {
+        words[got++] = rd32(gMmc, kDATA);
+      }
+      if (got == 128u && (ri & (1u << 3))) return 0;
+      IODelay(5);
+    }
+    return 60;
+  }
+}
+
+int sdBlockIo(void *, uint64_t lba, uint32_t count, void *buf, bool isWrite) {
+  if (!gLock || !buf) return 5;
+  uint8_t *p = static_cast<uint8_t *>(buf);
+  IOLockLock(gLock);
+  for (uint32_t i = 0u; i < count; ++i) {
+    int rc = sdTransferBlockLocked(lba + i, p + static_cast<size_t>(i) * 512u, isWrite);
+    if (rc != 0) {
+      IOLockUnlock(gLock);
+      return rc;
+    }
+  }
+  IOLockUnlock(gLock);
+  return 0;
+}
+
+void sdHotplugThread(void *, wait_result_t) {
+  for (;;) {
+    IOSleep(2000);
+    if (!gLock) continue;
+    void *toDetach = nullptr;
+    uint64_t toAttachBlocks = 0ULL;
+    IOLockLock(gLock);
+    if (!gGpio0) gGpio0 = reinterpret_cast<volatile uint32_t *>(mapKernelPhys(kGpio0Phys, 0x4000, kIOMapInhibitCache));
+    const uint32_t pa4 = gGpio0 ? ((rd32(gGpio0, 0x0070u) >> 4) & 1u) : 1u;
+    gGpio0Pa4 = pa4;
+    if (gReady && gMmc) gCdetect = rd32(gMmc, kCDETECT) & 1u;
+    const uint32_t present = (pa4 == 0u || (gReady && gCdetect == 0u)) ? 1u : 0u;
+    gCardPres = present;
+    if (present && !gSdBlkHandle) {
+      if (ensureInitLocked()) {
+        uint64_t blks = 0ULL;
+        uint32_t sdhc = 0u;
+        if (sdInitCardLocked(&blks, &sdhc) && blks > 0ULL) {
+          toAttachBlocks = blks;
+        }
+      }
+    } else if (!present && gSdBlkHandle) {
+      toDetach = gSdBlkHandle;
+      gSdBlkHandle = nullptr;
+      gCardBlocks = 0ULL;
+      gCardSdhc = 0u;
+      gCardRca = 0u;
+    }
+    IOLockUnlock(gLock);
+    if (toDetach) firefly_ext_block_detach(toDetach);
+    if (toAttachBlocks > 0ULL) {
+      void *h = firefly_ext_block_attach("Firefly MicroSD", 512u, toAttachBlocks, true, true, sdBlockIo, nullptr);
+      IOLockLock(gLock);
+      if (gCardPres && gCardBlocks == toAttachBlocks) gSdBlkHandle = h;
+      else toDetach = h;
+      IOLockUnlock(gLock);
+      if (toDetach) firefly_ext_block_detach(toDetach);
+    }
+  }
+}
+
 int sdOpenClose(dev_t, int, int, struct proc *) { return 0; }
 int sdRead(dev_t, struct uio *uio, int) {
   if (!uio || !gLock) return 22;
@@ -389,6 +594,10 @@ int sdIoctl(dev_t, unsigned long cmd, char *data, int, struct proc *) {
   }
   if (cmd == FIREFLY_SDMMC_IOC_BENCH) {
     auto *req = reinterpret_cast<FireflySdmmcBenchReq *>(data);
+    if (gSdBlkHandle) {
+      IOLockUnlock(gLock);
+      return 16; // EBUSY: avoid touching FIFO while MicroSD card is mounted
+    }
     uint32_t iters = req->iters ? req->iters : 128u;
     if (iters > 512u) iters = 512u;
     uint32_t words = 0u;
@@ -432,14 +641,22 @@ extern "C" void firefly_sdmmc_register_dev(void) {
 }
 
 extern "C" void firefly_sdmmc_start(void) {
- if (!gLock) gLock = IOLockAlloc();
+  if (!gLock) gLock = IOLockAlloc();
+  if (!gPollStarted) {
+    gPollStarted = true;
+    thread_t th = nullptr;
+    if (kernel_thread_start(sdHotplugThread, nullptr, &th) == KERN_SUCCESS && th) {
+      thread_deallocate(th);
+    }
+  }
 }
 
 extern "C" size_t firefly_sdmmc_format(char *buf, size_t cap) {
   if (!buf || cap < 64) return 0;
   int n = snprintf(buf, cap, kSysctlFmt,
       gReady, gVerId, gHcon, gFifoWords, gCardPres, gClkUpdOk, gFifoOk, gIdmacOk,
-      kDmaPhysBase, gTotalTests, gLastMbs, gLastMism);
+      kDmaPhysBase, gTotalTests, gLastMbs, gLastMism,
+      gCardSdhc, static_cast<unsigned long long>(gCardBlocks), gSdBlkHandle ? 1u : 0u);
   if (n < 0) return 0;
   return static_cast<size_t>(n) < cap ? static_cast<size_t>(n) : (cap - 1);
 }

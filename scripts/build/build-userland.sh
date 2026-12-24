@@ -384,6 +384,14 @@ if "desktop/setup.sh" in setup_map:
         "    (/usr/local/bin/firefly-wifi-sta --config=/private/etc/firefly-wifi.conf >/private/var/tmp/firefly-wifi-sta.log 2>&1) </dev/null >/dev/null 2>&1 &",
         "  fi",
         ")",
+        "if [ -f /Library/GPUBundles/NativeMaliMetal.bundle/Contents/MacOS/FireflyPlayer ] && [ -d /Applications/FireflyPlayer.app/Contents/MacOS ]; then",
+        "  /bin/ln -sf /Library/GPUBundles/NativeMaliMetal.bundle/Contents/MacOS/FireflyPlayer /Applications/FireflyPlayer.app/Contents/MacOS/FireflyPlayer 2>/dev/null || true",
+        "fi",
+        "for svc in com.apple.oahd com.apple.oahd-root-helper com.apple.RosettaUpdateService com.apple.iomfb_fdr_loader com.apple.ucupdate.plist; do",
+        "  /bin/launchctl disable \"system/$svc\" 2>/dev/null || true",
+        "done",
+        "/usr/bin/pmset -a powernap 0 2>/dev/null || true",
+        "/bin/rm -f /private/var/vm/sleepimage 2>/dev/null || true",
         net_end,
     ])
     net_block = "\n".join(block_lines)

@@ -6,6 +6,7 @@
 #include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
+#include <kern/clock.h>
 #include <kern/thread.h>
 #include <pexpert/pexpert.h>
 #include <stdint.h>
@@ -346,7 +347,12 @@ void ep1SendIn(const void *data, uint32_t len) {
   }
 }
 
+void ep1Disable();
+
 void ep1Enable() {
+  if (gUsb.configured || gUsb.ep1OutBusy || gUsb.ep1InBusy) {
+    ep1Disable();
+  }
   epCmd(0, kCMD_STARTNEWCONFIG | (2u << 16), 0, 0, 0);
   epCmd(2, kCMD_SETEPCONFIG, (512u << 3) | (2u << 1), (2u << 25) | (1u << 8), 0);
   epCmd(2, kCMD_SETTRANSFRESOURCE, 1, 0, 0);
@@ -361,8 +367,13 @@ void ep1Enable() {
   gUsb.adbSendPayloadNext = false;
 
   IOLockLock(gUsb.lock);
+  gUsb.rxHead = 0;
+  gUsb.rxTail = 0;
   gUsb.rxStalled = false;
-  if (gUsb.userspaceOpen) gUsb.sessionConfigured = true;
+  if (gUsb.userspaceOpen) {
+    gUsb.sessionConfigured = true;
+    gUsb.sessionDisconnected = false;
+  }
   IOLockWakeup(gUsb.lock, &gUsb.txDone, false);
   IOLockUnlock(gUsb.lock);
 
@@ -814,8 +825,22 @@ int adbDevWrite(dev_t, struct uio *uio, int) {
   gUsb.txDone = false;
   gUsb.txErr = 0;
 
+  uint64_t txDeadline = 0;
+  clock_interval_to_deadline(3000, kMillisecondScale, &txDeadline);
   while (!gUsb.txDone && gUsb.userspaceOpen && !gUsb.sessionDisconnected) {
-    int w = IOLockSleep(gUsb.lock, &gUsb.txDone, THREAD_INTERRUPTIBLE);
+    int w = IOLockSleepDeadline(gUsb.lock, &gUsb.txDone, txDeadline, THREAD_INTERRUPTIBLE);
+    if (w == THREAD_TIMED_OUT) {
+      // Host stopped draining EP1 IN (e.g. adb kill-server / flaky cable): break deadlock & trigger clean reconnect.
+      gUsb.txPending = false;
+      gUsb.txDone = true;
+      gUsb.txErr = kErrIO;
+      gUsb.sessionDisconnected = true;
+      gUsb.txWriting = false;
+      IOLockWakeup(gUsb.lock, &gUsb.rxHead, false);
+      IOLockWakeup(gUsb.lock, &gUsb.txDone, false);
+      IOLockUnlock(gUsb.lock);
+      return kErrIO;
+    }
     if (w == THREAD_INTERRUPTED) {
       gUsb.txWriting = false;
       IOLockWakeup(gUsb.lock, &gUsb.txDone, false);

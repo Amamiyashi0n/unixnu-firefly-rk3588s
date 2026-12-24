@@ -4127,8 +4127,12 @@ int main(int argc, char **argv) {
 
     if (s.rx_stream_on && tx_thr_started) {
       // Full-Duplex Streaming Mode: TX runs concurrently in tx_worker_thread; RX pulls continuously with ZERO IAAD!
-      uint32_t rx_n = rtw_poll_rx_once(&s, 20u, cb_data_plane, NULL);
-      if (rx_n > 0u) {
+      // Adaptive idle wait avoids wasting CPU on quiet links while 7 HW qTDs buffer incoming bursts asynchronously.
+      bool hot = (now_us() - s.last_active_us) < 250000ULL;
+      uint32_t prev_ip = s.rx_ip_pkts;
+      uint32_t rx_n = rtw_poll_rx_once(&s, hot ? 20u : 50u, cb_data_plane, NULL);
+      if (rx_n >= 2u || s.rx_ip_pkts != prev_ip) {
+        s.last_active_us = now_us();
         for (int r = 0; r < 63 && !g_stop && !s.need_reconnect; ++r) {
           if (rtw_poll_rx_once(&s, 4u, cb_data_plane, NULL) == 0u) break;
         }
