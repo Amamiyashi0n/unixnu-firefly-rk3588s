@@ -37,9 +37,11 @@
 typedef const void *SCDynamicStoreRef_t;
 typedef SCDynamicStoreRef_t (*fn_SCDynamicStoreCreate)(CFAllocatorRef, CFStringRef, void *, void *);
 typedef Boolean (*fn_SCDynamicStoreSetValue)(SCDynamicStoreRef_t, CFStringRef, CFPropertyListRef);
+typedef Boolean (*fn_SCDynamicStoreRemoveValue)(SCDynamicStoreRef_t, CFStringRef);
 
 static SCDynamicStoreRef_t g_sc_store = NULL;
 static fn_SCDynamicStoreSetValue g_sc_set = NULL;
+static fn_SCDynamicStoreRemoveValue g_sc_rm = NULL;
 
 static int attach_configd_bootstrap(void) {
     for (int tries = 0; tries < 30; tries++) {
@@ -130,14 +132,33 @@ static int wifi_sta_is_connected(void) {
     return strstr(buf, "\"state\":\"connected\"") != NULL;
 }
 
+static void ensure_sc_store(void) {
+    if (g_sc_store) return;
+    void *h = dlopen("/System/Library/Frameworks/SystemConfiguration.framework/SystemConfiguration", RTLD_LAZY);
+    if (!h) return;
+    fn_SCDynamicStoreCreate fn_create = (fn_SCDynamicStoreCreate)dlsym(h, "SCDynamicStoreCreate");
+    g_sc_set = (fn_SCDynamicStoreSetValue)dlsym(h, "SCDynamicStoreSetValue");
+    g_sc_rm  = (fn_SCDynamicStoreRemoveValue)dlsym(h, "SCDynamicStoreRemoveValue");
+    if (fn_create && g_sc_set) {
+        g_sc_store = fn_create(NULL, CFSTR("org.unixnu.firefly.netd"), NULL, NULL);
+    }
+}
+
 static void configure_routes_and_dns(const char *ifname, int *sc_ok_out) {
     char cmd[512];
     snprintf(cmd, sizeof(cmd),
              "/sbin/ifconfig %s inet %s %s netmask 255.255.255.252 mtu %d up >/dev/null 2>&1",
              ifname, NETD_LOCAL_IP, NETD_GW_IP, NETD_MTU);
     system(cmd);
-    /* Never clobber default route, resolv.conf, or global SCDynamicStore when Firefly Wi-Fi is online */
+    /* Never clobber default route, resolv.conf, or global SCDynamicStore when Firefly Wi-Fi is online;
+       also drop any stale unreachable utun0 DNS entry so scutil --dns stays clean. */
     if (wifi_sta_is_connected()) {
+        ensure_sc_store();
+        if (g_sc_store && g_sc_rm) {
+            (void)g_sc_rm(g_sc_store, CFSTR("State:/Network/Service/org.unixnu.firefly.utun/DNS"));
+            (void)g_sc_rm(g_sc_store, CFSTR("Setup:/Network/Service/org.unixnu.firefly.utun/DNS"));
+            (void)g_sc_rm(g_sc_store, CFSTR("State:/Network/Service/org.unixnu.firefly.utun/IPv4"));
+        }
         *sc_ok_out = 1;
         return;
     }
@@ -151,16 +172,7 @@ static void configure_routes_and_dns(const char *ifname, int *sc_ok_out) {
         rename("/private/var/run/resolv.conf.tmp", "/private/var/run/resolv.conf");
     }
 
-    if (!g_sc_store) {
-        void *h = dlopen("/System/Library/Frameworks/SystemConfiguration.framework/SystemConfiguration", RTLD_LAZY);
-        if (h) {
-            fn_SCDynamicStoreCreate fn_create = (fn_SCDynamicStoreCreate)dlsym(h, "SCDynamicStoreCreate");
-            g_sc_set = (fn_SCDynamicStoreSetValue)dlsym(h, "SCDynamicStoreSetValue");
-            if (fn_create && g_sc_set) {
-                g_sc_store = fn_create(NULL, CFSTR("org.unixnu.firefly.netd"), NULL, NULL);
-            }
-        }
-    }
+    ensure_sc_store();
 
     int sc_ok = 0;
     if (g_sc_store && g_sc_set) {
@@ -266,6 +278,7 @@ int main(int argc, char **argv) {
 
     int sc_ok = 0;
     configure_routes_and_dns(ifname, &sc_ok);
+    int yielded_to_wifi = wifi_sta_is_connected();
 
     uint8_t *rx_buf = (uint8_t *)malloc(RING_CAP);
     uint8_t *tx_buf = (uint8_t *)malloc(RING_CAP);
@@ -429,9 +442,23 @@ int main(int argc, char **argv) {
         }
 
         time_t now = time(NULL);
-        if (now - last_dns_chk >= 8) {
+        if (now - last_dns_chk >= 4) {
             last_dns_chk = now;
-            if (!sc_ok) configure_routes_and_dns(ifname, &sc_ok);
+            int wifi_up = wifi_sta_is_connected();
+            if (wifi_up && !yielded_to_wifi) {
+                yielded_to_wifi = 1;
+                ensure_sc_store();
+                if (g_sc_store && g_sc_rm) {
+                    (void)g_sc_rm(g_sc_store, CFSTR("State:/Network/Service/org.unixnu.firefly.utun/DNS"));
+                    (void)g_sc_rm(g_sc_store, CFSTR("Setup:/Network/Service/org.unixnu.firefly.utun/DNS"));
+                    (void)g_sc_rm(g_sc_store, CFSTR("State:/Network/Service/org.unixnu.firefly.utun/IPv4"));
+                }
+            } else if (!wifi_up && yielded_to_wifi) {
+                yielded_to_wifi = 0;
+                configure_routes_and_dns(ifname, &sc_ok);
+            } else if (!sc_ok) {
+                configure_routes_and_dns(ifname, &sc_ok);
+            }
         }
         if (dirty && now != last_stat) {
             last_stat = now;

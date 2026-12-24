@@ -387,7 +387,7 @@ if "desktop/setup.sh" in setup_map:
         "if [ -f /Library/GPUBundles/NativeMaliMetal.bundle/Contents/MacOS/FireflyPlayer ] && [ -d /Applications/FireflyPlayer.app/Contents/MacOS ]; then",
         "  /bin/ln -sf /Library/GPUBundles/NativeMaliMetal.bundle/Contents/MacOS/FireflyPlayer /Applications/FireflyPlayer.app/Contents/MacOS/FireflyPlayer 2>/dev/null || true",
         "fi",
-        "for svc in com.apple.oahd com.apple.oahd-root-helper com.apple.RosettaUpdateService com.apple.iomfb_fdr_loader com.apple.ucupdate.plist; do",
+        "for svc in com.apple.oahd com.apple.oahd-root-helper com.apple.RosettaUpdateService com.apple.iomfb_fdr_loader com.apple.ucupdate.plist com.apple.audiomxd com.apple.remotemanagementd com.apple.accessoryupdaterd com.apple.mdmclient.daemon com.apple.mobile.NRDUpdated com.apple.bridgeOSUpdateProxy com.apple.idleassetsd com.apple.usbctelemetryd com.apple.AssetCache.builtin com.apple.AssetCacheLocatorService com.apple.AssetCacheTetheratorService com.apple.InstallerDiagnostics.installerdiagd com.apple.SoftwareUpdateNotificationManager; do",
         "  /bin/launchctl disable \"system/$svc\" 2>/dev/null || true",
         "done",
         "/usr/bin/pmset -a powernap 0 2>/dev/null || true",

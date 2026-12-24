@@ -658,6 +658,23 @@ void native_legacy_display_late_probe(void) {
             if (OSData *ed = OSData::withBytes(&eCores, 4)) { cpusNode->setProperty("e-core-count", ed); ed->release(); }
             cpusNode->release();
         }
+        // Populate IODeviceTree:/memory so SPMemoryReporter reports actual hardware LPDDR4 type & vendor.
+        if (IORegistryEntry *memNode = IORegistryEntry::fromPath("/memory", gIODTPlane)) {
+            if (OSData *dt = OSData::withBytes("LPDDR4", 7))          { memNode->setProperty("dram-type", dt); dt->release(); }
+            if (OSData *dv = OSData::withBytes("Rockchip 64-bit", 16)){ memNode->setProperty("dram-vendor", dv); dv->release(); }
+            memNode->release();
+        } else if (IORegistryEntry *dtRoot = IORegistryEntry::fromPath("/", gIODTPlane)) {
+            if (IOService *mn = new IOService) {
+                if (mn->init()) {
+                    mn->setName("memory", gIODTPlane);
+                    if (OSData *dt = OSData::withBytes("LPDDR4", 7))          { mn->setProperty("dram-type", dt); dt->release(); }
+                    if (OSData *dv = OSData::withBytes("Rockchip 64-bit", 16)){ mn->setProperty("dram-vendor", dv); dv->release(); }
+                    (void)mn->attachToParent(dtRoot, gIODTPlane);
+                }
+                mn->release();
+            }
+            dtRoot->release();
+        }
         IOService *agxSvc = nullptr;
         if (OSIterator *it = plat->getChildIterator(gIOServicePlane)) {
             while (IORegistryEntry *ch = OSDynamicCast(IORegistryEntry, it->getNextObject())) {
