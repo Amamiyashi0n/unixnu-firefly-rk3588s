@@ -60,9 +60,14 @@
      - 新增并实机编译签名原生 WebKit 浏览器 **`/Applications/FireflyBrowser.app`**（源码 `platform/apps/core/FireflyBrowser/`，链接系统自带 `WebKit.framework 20621.3.11.11.3` / Safari 18.6 引擎，支持标签页、地址/搜索栏、快捷键与持久化 Cookie），实测 `BROWSER_SELFTEST status=1 title=Success`（`READY 313 ms`）。
      - 在 `desktop/setup.sh` 中持久化时区 **`Asia/Shanghai`**、启用 **`SCIM` 简体中文拼音输入法**、禁用 `gui/501/com.apple.homed` 与 `system/com.apple.deviceinterfaced`（`0` 非零 `gui/501` 项），清理旧 `.ips`/`.shutdown_stall` 与 `/private/var/tmp/` 25 MB 临时残留；验证 `screencapture -x`（UID 501）`1920x1080` 与 `dynamic_pager` / `vm.compressor_mode=4` 原生按需 Swap 正常；待机功耗 **`99 mW`**（`WallpaperVideoExtension 0.0% / 9.7 MB`、`firefly-usbhci 0.0% / 1.3 MB`）。
      - 诚实保留的架构/苹果私有栈边界：苹果官方 `Safari.app` App Cryptex（不在 `inputs/` 中，已由 `FireflyBrowser.app` 覆盖浏览需求）、原生 `IO80211Family`/`CoreWLAN` 与 `IOBluetoothHostControllerUSBTransport`（预链接内核不含）、S3 休眠/持久 NVRAM、Rosetta 2、SEP/FileVault/Apple ID/Touch ID/OTA、待插接实测外设（U 盘/MicroSD/SATA/`en0` 网线/摄像头）。
+   - **Probe 340（解冻升级内核 `v306`：`hw.nperflevels=2` 4P/4E 拓扑 + 清理重复 15 GiB `SharedSupport.dmg`）**：
+     - 核验 `inputs/macos-15.8.3/SharedSupport.dmg` 内含的 `d0016a40184caa9a22a8c0bfb155556c288fb28d.zip`（`15,642,867,282 B`）与 `inputs/macos-15.8.3/ota/` 下副本字节数完全一致后清理 `SharedSupport.dmg`，宿主机释放 **`15 GiB`**（`inputs/` `30G -> 15G`）。
+     - 新增 `patches/0002-xnu-rk3588s-perflevels.patch`（`bsd/kern/kern_mib.c`）：在不改动 `__AMP__ == 0` / `sched-slowcpus=240` 调度器前提下，对外暴露 RK3588S 真实大小核拓扑：`hw.nperflevels=2`、`perflevel0` = `Performance`（4× A76, 64K L1I/L1D, 512K L2, `cpusperl2=1`, 3M L3 `cpusperl3=8`）、`perflevel1` = `Efficiency`（4× A55, 32K L1I/L1D, 128K L2, `cpusperl2=1`, 3M L3 `cpusperl3=8`）。重编 `v306`（`orig_sha=359d778e...`, `translated_sha=980809a5...`, `310,342` PAuth sites, 段布局与 `v305` 完全一致），经零手动 `dw_wdt` 复位捕获 `=>` 刷入并更新 `scripts/lib/common.sh` 冻结指针。
+     - 冷启动验收通过：`hw.nperflevels: 2`（4P+4E 缓存几何全对）、`SPDisplaysDataType`（`Metal: Supported`, `1920x1080@60Hz`）、`SPUSBDataType`（`Realtek 802.11ac NIC`, `0x0bda:0xc820`）、`screencapture`（`1920x1080` PNG）、`FireflyBrowser --self-test`（`status=1 title=Success`, `READY 214 ms`）、`verify --quick`（`0` USB 错误、`0` 降频、TRNG FIPS-140-2 OK）。
+     - 显示框架客观边界：`CGDisplayIsBuiltin(1)=1`、`CGDisplayIsAsleep(1)=1` 由苹果 `IOMobileFramebufferLegacy` / `WindowServer` 决定，因此 `SPDisplaysDataType` 仍展示 `Color LCD` / `Internal` / `Display Asleep: Yes`（保留原版 `NativeLegacyDisplay.late.o` 确保稳定性）。
    - 后续可按需继续排查 `WindowServer` 负载或探索轻量 BLE HID（HOGP）键鼠直连。
 3. **存储与构建收敛评估**：
-   - 按 `.agent/consolidation-plan.md` 评估 `inputs/macos-15.8.3/` 中 `ota/` 与 `SharedSupport.dmg`（各 15 GiB）是否仅保留一份或冷备至外部存储。
+   - `inputs/macos-15.8.3/SharedSupport.dmg`（15 GiB 重复副本）已清理；后续按 `.agent/consolidation-plan.md` 按需评估其余大体积目录。
 
 ---
 

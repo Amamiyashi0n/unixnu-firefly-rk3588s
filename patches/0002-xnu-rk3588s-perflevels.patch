@@ -1,0 +1,65 @@
+diff --git a/bsd/kern/kern_mib.c b/bsd/kern/kern_mib.c
+index c521960..3dc2372 100644
+--- a/bsd/kern/kern_mib.c
++++ b/bsd/kern/kern_mib.c
+@@ -304,6 +304,60 @@ sysctl_hw_generic(__unused struct sysctl_oid *oidp, void *arg1,
+ 	 * does not exist in this system.
+ 	 */
+ 	int perflevel = (int)arg1;
++#if defined(FIREFLY_MACOS_16K) && defined(ARM64_BOARD_CONFIG_BCM2837)
++	/*
++	 * RK3588S exposes 4x Cortex-A76 (P) + 4x Cortex-A55 (E) with 3 MiB shared DSU L3.
++	 * BCM2837 builds with __AMP__ == 0 (sched-slowcpus=240 handles core placement),
++	 * so report both perflevels here without altering cluster_type/pset invariants.
++	 */
++	{
++		const unsigned int ff_doquad = (unsigned int)arg2 & CTLHW_RETQUAD;
++		const unsigned int ff_arg2 = (unsigned int)arg2 & ~CTLHW_RETQUAD;
++		if (ff_arg2 == HW_NPERFLEVELS) {
++			val = 2;
++			return SYSCTL_RETURN(req, val);
++		}
++		if (ff_arg2 & CTLHW_PERFLEVEL) {
++			if (perflevel < 0 || perflevel >= 2) {
++				return ENOENT;
++			}
++			const bool is_p = (perflevel == 0);
++			switch (ff_arg2) {
++			case HW_PERFLEVEL_PHYSICALCPU:
++			case HW_PERFLEVEL_PHYSICALCPUMAX:
++			case HW_PERFLEVEL_LOGICALCPU:
++			case HW_PERFLEVEL_LOGICALCPUMAX:
++				val = 4;
++				return SYSCTL_RETURN(req, val);
++			case HW_PERFLEVEL_L1ICACHESIZE:
++			case HW_PERFLEVEL_L1DCACHESIZE:
++				val = is_p ? 65536 : 32768;
++				qval = val;
++				return ff_doquad ? SYSCTL_RETURN(req, qval) : SYSCTL_RETURN(req, val);
++			case HW_PERFLEVEL_L2CACHESIZE:
++				val = is_p ? 524288 : 131072;
++				qval = val;
++				return ff_doquad ? SYSCTL_RETURN(req, qval) : SYSCTL_RETURN(req, val);
++			case HW_PERFLEVEL_CPUSPERL2:
++				val = 1;
++				return SYSCTL_RETURN(req, val);
++			case HW_PERFLEVEL_L3CACHESIZE:
++				val = 3145728;
++				qval = val;
++				return ff_doquad ? SYSCTL_RETURN(req, qval) : SYSCTL_RETURN(req, val);
++			case HW_PERFLEVEL_CPUSPERL3:
++				val = 8;
++				return SYSCTL_RETURN(req, val);
++			case HW_PERFLEVEL_NAME: {
++				const char *nm = is_p ? "Performance" : "Efficiency";
++				return SYSCTL_OUT(req, nm, strlen(nm) + 1);
++			}
++			default:
++				break;
++			}
++		}
++	}
++#endif
+ 	int n_perflevels = __builtin_popcount(ml_get_cpu_types());
+ 
+ 	if (arg2 & CTLHW_PERFLEVEL) {
