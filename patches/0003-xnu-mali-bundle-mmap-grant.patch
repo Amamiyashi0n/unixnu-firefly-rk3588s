@@ -1,0 +1,176 @@
+diff --git a/bsd/kern/kern_mman.c b/bsd/kern/kern_mman.c
+index b23eb09..9fdc084 100644
+--- a/bsd/kern/kern_mman.c
++++ b/bsd/kern/kern_mman.c
+@@ -127,6 +127,12 @@
+ #include <IOKit/IOBSD.h>
+ 
+ #include <vm/vm_kern_xnu.h>
++#include <vm/vm_iokit.h>
++#include <vm/vm_memory_entry_xnu.h>
++#include <vm/vm_protos.h>
++#include <mach/mach_host.h>
++#include <ptrauth.h>
++#include <device/device_port.h>
+ #include <vm/vm_map_xnu.h>
+ #include <vm/vm_pager_xnu.h>
+ #include <vm/vm_sanitize_internal.h>
+@@ -587,10 +593,127 @@ mmap(proc_t p, struct mmap_args *uap, user_addr_t *retval)
+ 		 * XXX hack to handle use of /dev/zero to map anon memory (ala
+ 		 * SunOS).
+ 		 */
+-		if (vp->v_type == VCHR || vp->v_type == VSTR) {
++		if (vp->v_type == VSTR) {
+ 			(void)vnode_put(vp);
+ 			error = ENODEV;
+ 			goto bad;
++		} else if (vp->v_type == VCHR) {
++			const char *rk_vn = vnode_getname(vp);
++			int is_rk_cdev = (rk_vn != NULL && rk_vn[0] == 'r' && rk_vn[1] == 'k');
++			if (rk_vn != NULL) {
++				vnode_putname(rk_vn);
++			}
++			if (!is_rk_cdev) {
++				(void)vnode_put(vp);
++				error = ENODEV;
++				goto bad;
++			}
++			if (user_size == 0) {
++				(void)vnode_put(vp);
++				error = 0;
++				goto bad;
++			}
++			if ((prot & VM_PROT_EXECUTE) != 0) {
++				(void)vnode_put(vp);
++				error = EACCES;
++				goto bad;
++			}
++			maxprot = VM_PROT_NONE;
++			if (fp->fp_glob->fg_flag & FREAD) {
++				maxprot |= VM_PROT_READ;
++			} else if (prot & PROT_READ) {
++				(void)vnode_put(vp);
++				error = EACCES;
++				goto bad;
++			}
++			if ((flags & MAP_SHARED) != 0) {
++				if (fp->fp_glob->fg_flag & FWRITE) {
++					maxprot |= VM_PROT_WRITE;
++				} else if ((prot & PROT_WRITE) != 0) {
++					(void)vnode_put(vp);
++					error = EACCES;
++					goto bad;
++				}
++			} else if ((prot & PROT_WRITE) != 0) {
++				(void)vnode_put(vp);
++				error = EACCES;
++				goto bad;
++			}
++			dev_t rdev = vnode_specrdev(vp);
++			int maj = major(rdev);
++			if (maj < 0 || maj >= nchrdev) {
++				(void)vnode_put(vp);
++				error = ENODEV;
++				goto bad;
++			}
++			uintptr_t raw_dmmap = 0;
++			memcpy(&raw_dmmap, &cdevsw[maj].d_mmap, sizeof(raw_dmmap));
++			uintptr_t raw_fn = (uintptr_t)ptrauth_strip((void *)raw_dmmap, ptrauth_key_function_pointer);
++			extern const char firefly_enodev_sym[] __asm("_enodev");
++			uintptr_t eno_fn = (uintptr_t)firefly_enodev_sym;
++			if (raw_dmmap == 0 || raw_fn == 0 || raw_fn == eno_fn) {
++				(void)vnode_put(vp);
++				error = ENODEV;
++				goto bad;
++			}
++			typedef int (*firefly_cdev_dmmap_t)(dev_t, int64_t, int);
++			firefly_cdev_dmmap_t dmmap_fn = NULL;
++			memcpy(&dmmap_fn, &raw_dmmap, sizeof(dmmap_fn));
++			vm_map_offset_t base_pos = vm_map_trunc_page(file_pos, user_mask);
++			vm_map_size_t map_size = vm_map_round_page(user_size + (file_pos & user_mask), PAGE_MASK);
++			uint32_t npages = (uint32_t)(map_size >> PAGE_SHIFT);
++			if (npages == 0 || npages > 64) {
++				(void)vnode_put(vp);
++				error = EINVAL;
++				goto bad;
++			}
++			ppnum_t cdev_pages[64];
++			for (uint32_t pi = 0; pi < npages; pi++) {
++				int ppn = dmmap_fn(rdev, (int64_t)(base_pos + ((vm_map_offset_t)pi << PAGE_SHIFT)), prot);
++				if (ppn <= 0) {
++					(void)vnode_put(vp);
++					error = (prot & PROT_WRITE) ? EACCES : ENODEV;
++					goto bad;
++				}
++				cdev_pages[pi] = (ppnum_t)ppn;
++			}
++			vmk_flags.vmkf_no_copy_on_read = 1;
++			if (flags & MAP_FIXED) {
++				vmk_flags.vmf_fixed = true;
++				vmk_flags.vmf_overwrite = true;
++			}
++			if (flags & MAP_NOCACHE) {
++				vmk_flags.vmf_no_cache = true;
++			}
++			int pgr_flags = VM_WIMG_WCOMB;
++			memory_object_t dev_pgr = device_pager_setup((memory_object_t)NULL, 0, (vm_size_t)map_size, pgr_flags);
++			if (dev_pgr == MEMORY_OBJECT_NULL) {
++				(void)vnode_put(vp);
++				error = ENOMEM;
++				goto bad;
++			}
++			kern_return_t cdev_kr = KERN_SUCCESS;
++			for (uint32_t pi = 0; pi < npages; pi++) {
++				cdev_kr = device_pager_populate_object(dev_pgr, (memory_object_offset_t)pi << PAGE_SHIFT, cdev_pages[pi], PAGE_SIZE);
++				if (cdev_kr != KERN_SUCCESS) break;
++			}
++			ipc_port_t mem_entry = IPC_PORT_NULL;
++			if (cdev_kr == KERN_SUCCESS) {
++				cdev_kr = mach_memory_object_memory_entry_64((host_t)1, FALSE, (vm_size_t)map_size, maxprot, dev_pgr, &mem_entry);
++			}
++			if (cdev_kr == KERN_SUCCESS) {
++				result = mach_vm_map_kernel(user_map, vm_sanitize_wrap_addr_ref(&user_addr), map_size, 0, vmk_flags, mem_entry, 0, FALSE, prot, maxprot, (flags & MAP_SHARED) ? VM_INHERIT_SHARE : VM_INHERIT_DEFAULT);
++				if ((result == KERN_NO_SPACE) && ((flags & MAP_FIXED) == 0) && user_addr && (num_retries++ == 0)) {
++					user_addr = vm_map_page_size(user_map);
++					result = mach_vm_map_kernel(user_map, vm_sanitize_wrap_addr_ref(&user_addr), map_size, 0, vmk_flags, mem_entry, 0, FALSE, prot, maxprot, (flags & MAP_SHARED) ? VM_INHERIT_SHARE : VM_INHERIT_DEFAULT);
++				}
++				mach_memory_entry_port_release(mem_entry);
++			} else {
++				result = cdev_kr;
++			}
++			memory_object_deallocate(dev_pgr);
++			(void)vnode_put(vp);
++			goto cdev_mmap_done;
+ 		} else {
+ 			/*
+ 			 * Ensure that file and memory protections are
+@@ -655,6 +778,20 @@ mmap(proc_t p, struct mmap_args *uap, user_addr_t *retval)
+ #if CONFIG_MACF
+ 			error = mac_file_check_mmap(vfs_context_ucred(ctx),
+ 			    fp->fp_glob, prot, flags, file_pos, &maxprot);
++			if (error && (prot & PROT_EXEC)) {
++				/*
++				 * Allow tightly-sandboxed system helpers (e.g. com.apple.WebKit.GPU)
++				 * to map the trusted Mali-G610 Metal GPU plugin bundle.
++				 */
++				char ff_path[256];
++				int ff_len = sizeof(ff_path);
++				if (vn_getpath(vp, ff_path, &ff_len) == 0 &&
++				    (strncmp(ff_path, "/Library/GPUBundles/NativeMaliMetal.bundle/", 43) == 0 ||
++				     strncmp(ff_path, "/System/Volumes/Data/Library/GPUBundles/NativeMaliMetal.bundle/", 63) == 0)) {
++					error = 0;
++					maxprot |= VM_PROT_EXECUTE;
++				}
++			}
+ 			if (error) {
+ 				(void)vnode_put(vp);
+ 				goto bad;
+@@ -948,7 +1085,7 @@ map_file_retry:
+ 	if (!mapanon) {
+ 		(void)vnode_put(vp);
+ 	}
+-
++cdev_mmap_done:
+ 	switch (result) {
+ 	case KERN_SUCCESS:
+ 		*retval = user_addr + (file_pos & user_mask);

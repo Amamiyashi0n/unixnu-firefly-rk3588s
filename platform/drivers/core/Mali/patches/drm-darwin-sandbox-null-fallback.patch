@@ -1,0 +1,57 @@
+--- refs/MaliMetal/darwin-drm/drm_darwin.c	2026-11-23 21:55:44.009149991 +0800
++++ build/sequoia-metal/darwin-drm-macos/drm_darwin.c	2026-12-25 16:41:25.684376441 +0800
+@@ -48,6 +48,8 @@
+ static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;   /* the tables below; never held across an IOKit call or a wait */
+ static io_connect_t g_conn;
+ static struct mali_dev_info g_info;
++#define DRM_DARWIN_SENTINEL_FD 0x10000000
++
+ static dev_t g_null_dev;
+ static ino_t g_null_ino;
+ 
+@@ -183,11 +185,28 @@
+       errno = ENODEV;
+       return -1;
+    }
+-   return open("/dev/null", O_RDWR | O_CLOEXEC);
++   int fd = open("/dev/null", O_RDWR | O_CLOEXEC);
++   if (fd >= 0) {
++      if (!g_null_ino) {
++         struct stat st;
++         if (fstat(fd, &st) == 0) {
++            g_null_dev = st.st_dev;
++            g_null_ino = st.st_ino;
++         }
++      }
++      return fd;
++   }
++   /* Tightly-sandboxed processes (e.g. com.apple.WebKit.GPU) deny open("/dev/null"),
++    * fcntl(F_DUPFD_CLOEXEC), and pipe(). PanVK / pan_kmod only pass this fd back into
++    * drm_darwin_* (and check fd >= 0), so a positive sentinel avoids every sandbox block
++    * without consuming or closing any real descriptor. */
++   return DRM_DARWIN_SENTINEL_FD;
+ }
+ 
+ static int is_drm_fd(int fd)
+ {
++   if (fd == DRM_DARWIN_SENTINEL_FD)
++      return 1;
+    struct stat st;
+    return fd >= 0 && fstat(fd, &st) == 0 && g_null_ino && st.st_dev == g_null_dev && st.st_ino == g_null_ino;
+ }
+@@ -203,8 +222,13 @@
+ 
+ static void nap(unsigned *spins)
+ {
+-   if (*spins < 2000) {   /* a job is usually done within tens of microseconds */
+-      (*spins)++;
++   unsigned n = (*spins)++;
++   if (n < 64) {   /* fast sub-10us jobs without starving g_lock */
++      __asm__ volatile("yield" ::: "memory");
++      return;
++   }
++   if (n < 192) {
++      usleep(25);
+       return;
+    }
+    usleep(100);

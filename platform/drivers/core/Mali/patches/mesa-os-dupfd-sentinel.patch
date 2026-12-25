@@ -1,0 +1,16 @@
+diff --git a/src/util/os_file.c b/src/util/os_file.c
+index 7d99383..f618fab 100644
+--- a/src/util/os_file.c
++++ b/src/util/os_file.c
+@@ -59,6 +59,11 @@ os_dupfd_cloexec(int fd)
+ int
+ os_dupfd_cloexec(int fd)
+ {
++#ifdef __APPLE__
++   /* Sentinel fd returned by darwin-drm when seatbelt blocks /dev/null. */
++   if (fd == 0x10000000)
++      return fd;
++#endif
+    int minfd = 3;
+    int newfd = fcntl(fd, F_DUPFD_CLOEXEC, minfd);
+ 

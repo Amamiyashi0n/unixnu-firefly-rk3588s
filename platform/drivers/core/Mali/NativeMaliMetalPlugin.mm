@@ -11,6 +11,7 @@
 #include <dlfcn.h>
 #include <errno.h>
 #include <mach-o/dyld.h>
+#include <objc/runtime.h>
 #include <os/log.h>
 #include <pthread.h>
 #include <pwd.h>
@@ -33,6 +34,7 @@
 #include <mach/mach.h>
 #include <algorithm>
 extern "C" int sandbox_check(pid_t pid, const char *operation, int type, ...);
+extern "C" const char *nmb_last_error(void);
 
 extern "C" void sys_dcache_flush(void *start, size_t length) {
     const size_t line = 64;
@@ -389,12 +391,17 @@ static id openMaliDevice(unsigned port) {
     }
     if (!device) {
         const char *forceSb = getenv("NATIVE_METAL_FORCE_SANDBOX_GPU");
-        if (isSandboxed && !(forceSb && strcmp(forceSb, "1") == 0)) {
+        const char *prog = getprogname();
+        const bool allowInMemoryCache = (forceSb && strcmp(forceSb, "1") == 0) ||
+            (prog && (strcmp(prog, "com.apple.WebKit.GPU") == 0 ||
+                      strcmp(prog, "Safari") == 0));
+        if (isSandboxed && !allowInMemoryCache) {
             mlog("skipping Metal in tightly-sandboxed helper without writable cache");
             return nil;
         }
         setenv("NATIVE_METAL_MEMORY_ONLY_CACHE", "1", 1);
         setenv("METAL2VULKAN_SHADER_CACHE_OPTIONAL", "1", 1);
+        setenv("MESA_SHADER_CACHE_DISABLE", "1", 1);
         mlog("opening bridge with pure in-memory shader cache");
         @try {
             device = native_bridge_metal_open(icd, "", registryID, missingSelector);
@@ -402,9 +409,40 @@ static id openMaliDevice(unsigned port) {
             mlog("bridge fallback threw: %s", ex.reason.UTF8String ?: "?");
             device = nil;
         }
+        if (!device) {
+            const char *err = nmb_last_error();
+            mlog("bridge fallback err: %s", (err && err[0]) ? err : "?");
+        }
     }
 
     if (device) {
+        // PanVK reports 4096 in VkMemoryRequirements::alignment (panvk_image.c:907), which makes
+        // metal2vulkan's linear_alignment probe return 4096 for all linear/IOSurface alignment
+        // queries. CoreAnimation rejects every normal IOSurface (e.g. 5312, 7552, 7680 row bytes)
+        // when those return 4096. Report PanVK's actual linear row pitch alignment (64 bytes).
+        if (Class cls = object_getClass(device)) {
+            IMP noArg = (IMP)+[](id, SEL) -> NSUInteger { return 64; };
+            IMP oneArg = (IMP)+[](id, SEL, NSUInteger) -> NSUInteger { return 64; };
+            static const char *const kNoArg[] = {
+                "iosurfaceReadOnlyTextureAlignmentBytes",
+                "iosurfaceTextureAlignmentBytes",
+                "deviceLinearReadOnlyTextureAlignmentBytes",
+                "deviceLinearTextureAlignmentBytes",
+                "linearTextureAlignmentBytes",
+                nullptr
+            };
+            for (int i = 0; kNoArg[i]; ++i) {
+                class_replaceMethod(cls, sel_registerName(kNoArg[i]), noArg, "Q16@0:8");
+            }
+            static const char *const kOneArg[] = {
+                "minimumLinearTextureAlignmentForPixelFormat:",
+                "minimumTextureBufferAlignmentForPixelFormat:",
+                nullptr
+            };
+            for (int i = 0; kOneArg[i]; ++i) {
+                class_replaceMethod(cls, sel_registerName(kOneArg[i]), oneArg, "Q24@0:8Q16");
+            }
+        }
         iogpu::install(device, port);
         native_bridge_metal_problem_hook = [](const char *p) {
             mlog("first problem: %s", p ? p : "?");

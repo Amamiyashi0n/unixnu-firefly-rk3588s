@@ -1,0 +1,29 @@
+diff --git a/src/panfrost/compiler/bifrost/bi_ra.c b/src/panfrost/compiler/bifrost/bi_ra.c
+index c68acda..5e8e9bc 100644
+--- a/src/panfrost/compiler/bifrost/bi_ra.c
++++ b/src/panfrost/compiler/bifrost/bi_ra.c
+@@ -93,9 +93,9 @@ lcra_add_node_interference(struct lcra_state *l, unsigned i, unsigned cmask_i,
+       }
+    }
+ 
+-   /* Use dense arrays after adding 256 elements */
+-   nodearray_orr(&l->linear[j], i, constraint_fw, 256, l->node_count);
+-   nodearray_orr(&l->linear[i], j, constraint_bw, 256, l->node_count);
++   /* Use dense arrays after adding 1024 elements (keeps large shaders out of gigabyte matrices). */
++   nodearray_orr(&l->linear[j], i, constraint_fw, 1024, l->node_count);
++   nodearray_orr(&l->linear[i], j, constraint_bw, 1024, l->node_count);
+ }
+ 
+ static bool
+@@ -1249,7 +1249,10 @@ bi_register_allocate(bi_context *ctx)
+          if (ctx->inputs->is_blend)
+             UNREACHABLE("Blend shaders may not spill");
+ 
+-         bi_spill_ssa(ctx, regs_to_use);
++         /* Leave 12 registers of headroom for pair/quad alignment constraints so
++          * lcra_solve succeeds on the first pass instead of looping through dense RA spills. */
++         unsigned target = (regs_to_use == BI_MAX_REGS && regs_to_use > 12) ? (regs_to_use - 12) : regs_to_use;
++         bi_spill_ssa(ctx, target);
+          spill_count += bi_lower_spill(ctx, spill_count);
+ 
+          /* By default, we use packed TLS addressing on Valhall.

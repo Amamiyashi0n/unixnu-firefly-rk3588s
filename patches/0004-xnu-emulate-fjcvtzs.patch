@@ -1,0 +1,474 @@
+diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
+index 77e126f..ca52f63 100644
+--- a/osfmk/arm64/sleh.c
++++ b/osfmk/arm64/sleh.c
+@@ -54,7 +54,9 @@
+ #include <machine/limits.h>
+ 
+ #include <pexpert/arm/protos.h>
++#ifndef BCM2837
+ #include <pexpert/arm64/apple_arm64_cpu.h>
++#endif
+ #include <pexpert/arm64/apple_arm64_regs.h>
+ #include <pexpert/arm64/board_config.h>
+ 
+@@ -910,6 +912,17 @@ sleh_synchronous(arm_context_t *context, uint64_t esr, vm_offset_t far, __unused
+ 
+ 	case ESR_EC_UNCATEGORIZED:
+ 		assert(!ESR_ISS(esr));
++		{
++			static unsigned firefly_user_undef_count;
++			unsigned count = is_user ? __atomic_add_fetch(&firefly_user_undef_count, 1, __ATOMIC_RELAXED) : 0;
++			if (!is_user) {
++				kprintf("FireflyUndef: n=%u esr=0x%llx far=0x%llx pc=0x%llx cpsr=0x%x x0=0x%llx x1=0x%llx\n",
++				    count, (unsigned long long)esr, (unsigned long long)far,
++				    (unsigned long long)get_saved_state_pc(state), get_saved_state_cpsr(state),
++				    (unsigned long long)saved_state64(state)->x[0],
++				    (unsigned long long)saved_state64(state)->x[1]);
++			}
++		}
+ 
+ #if CONFIG_XNUPOST
+ 		if (!is_user && (expected_fault_handler != NULL) && expected_fault_handler(state)) {
+@@ -1031,6 +1044,11 @@ sleh_synchronous(arm_context_t *context, uint64_t esr, vm_offset_t far, __unused
+ 		__builtin_unreachable();
+ 
+ 	default:
++		kprintf("FireflyUndef: default class=%u esr=0x%llx far=0x%llx pc=0x%llx cpsr=0x%x x0=0x%llx x1=0x%llx\n",
++		    class, (unsigned long long)esr, (unsigned long long)far,
++		    (unsigned long long)get_saved_state_pc(state), get_saved_state_cpsr(state),
++		    (unsigned long long)saved_state64(state)->x[0],
++		    (unsigned long long)saved_state64(state)->x[1]);
+ 		handle_uncategorized(state);
+ 	}
+ 
+@@ -1103,6 +1121,319 @@ handle_uncategorized(arm_saved_state_t *state)
+ 	uint32_t                   instr     = 0;
+ 
+ 	COPYIN(get_saved_state_pc(state), (char *)&instr, sizeof(instr));
++#if FIREFLY_SOFT_PAUTH
++	if (PSR64_IS_USER64(get_saved_state_cpsr(state)) &&
++	    ((instr & 0xffdff800U) == 0xd71f0800U ||
++	    ((instr & 0xffdff800U) == 0xd61f0800U && (instr & 31) == 31))) {
++		static unsigned firefly_user_branch_count;
++		unsigned count = __atomic_add_fetch(&firefly_user_branch_count, 1, __ATOMIC_RELAXED);
++		uint64_t pc = get_saved_state_pc(state);
++		unsigned rn = (instr >> 5) & 31;
++		uint64_t target = get_saved_state_reg(state, rn);
++		if (count <= 16 || (count & (count - 1)) == 0) {
++			kprintf("FireflyUserBranch: n=%u pc=0x%llx instr=0x%x x%u=0x%llx\n",
++			    count, (unsigned long long)pc, instr, rn,
++			    (unsigned long long)target);
++		}
++		if (instr & (1U << 21)) {
++			set_saved_state_lr(state, pc + 4);
++		}
++		set_saved_state_pc(state, target);
++		return;
++	}
++	if (PSR64_IS_USER64(get_saved_state_cpsr(state)) &&
++	    ((instr & 0xffffe000U) == 0xdac10000U ||
++	    ((instr & 0xffffc3e0U) == 0xdac103e0U && ((instr >> 10) & 31) < 16) ||
++	    (instr & 0xfffffbe0U) == 0xdac143e0U)) {
++		static unsigned firefly_user_pac_count;
++		unsigned count = __atomic_add_fetch(&firefly_user_pac_count, 1, __ATOMIC_RELAXED);
++		if (count <= 16 || (count & (count - 1)) == 0) {
++			kprintf("FireflyUserPac: n=%u pc=0x%llx instr=0x%x x%u=0x%llx\n",
++			    count, (unsigned long long)get_saved_state_pc(state), instr,
++			    instr & 31, (unsigned long long)get_saved_state_reg(state, instr & 31));
++		}
++		set_saved_state_pc(state, get_saved_state_pc(state) + 4);
++		return;
++	}
++	if (PSR64_IS_USER64(get_saved_state_cpsr(state)) &&
++	    (instr == 0xd65f0fffU || instr == 0xd65f0bffU)) {
++		static unsigned firefly_user_return_count;
++		unsigned count = __atomic_add_fetch(&firefly_user_return_count, 1, __ATOMIC_RELAXED);
++		uint64_t target = get_saved_state_lr(state);
++		if (count <= 16 || (count & (count - 1)) == 0) {
++			kprintf("FireflyUserReturn: n=%u pc=0x%llx instr=0x%x lr=0x%llx sp=0x%llx\n",
++			    count, (unsigned long long)get_saved_state_pc(state), instr,
++			    (unsigned long long)target,
++			    (unsigned long long)get_saved_state_sp(state));
++		}
++		set_saved_state_pc(state, target);
++		return;
++	}
++	if (PSR64_IS_USER64(get_saved_state_cpsr(state)) &&
++	    (instr & 0xffe0fc00U) == 0x9ac03000U) {
++		unsigned rd = instr & 31;
++		unsigned rn = (instr >> 5) & 31;
++		unsigned rm = (instr >> 16) & 31;
++		uint64_t a = (rn == 31) ? 0 : get_saved_state_reg(state, rn);
++		uint64_t b = (rm == 31) ? get_saved_state_sp(state) : get_saved_state_reg(state, rm);
++		uint64_t h = ((a ^ (b * 0x9e3779b97f4a7c15ULL)) * 0xbf58476d1ce4e5b9ULL) & 0xffffffff00000000ULL;
++		if (rd < 31) {
++			set_saved_state_reg(state, rd, h);
++		}
++		set_saved_state_pc(state, get_saved_state_pc(state) + 4);
++		return;
++	}
++	if (PSR64_IS_USER64(get_saved_state_cpsr(state)) &&
++	    (instr & 0xff200400U) == 0xf8200400U) {
++		unsigned rt = instr & 31;
++		unsigned rn = (instr >> 5) & 31;
++		int64_t imm10 = (int64_t)(((instr >> 22) & 1U) << 9 | ((instr >> 12) & 0x1ffU));
++		if (imm10 & 0x200) {
++			imm10 |= ~0x3ffLL;
++		}
++		uint64_t base = (rn == 31) ? get_saved_state_sp(state) : get_saved_state_reg(state, rn);
++		uint64_t addr = base + (uint64_t)(imm10 * 8);
++		uint64_t val = 0;
++		if (COPYIN(addr, (char *)&val, sizeof(val)) == 0) {
++			if (rt < 31) {
++				set_saved_state_reg(state, rt, val);
++			}
++			if (instr & (1U << 11)) {
++				if (rn == 31) {
++					set_saved_state_sp(state, addr);
++				} else {
++					set_saved_state_reg(state, rn, addr);
++				}
++			}
++			set_saved_state_pc(state, get_saved_state_pc(state) + 4);
++			return;
++		}
++	}
++#endif
++#if FIREFLY_SOFT_PAUTH
++	/* Firefly: emulate ARMv8.4-DIT (MRS/MSR DIT) in EL0 on ARMv8.2 RK3588 */
++	if (PSR64_IS_USER64(get_saved_state_cpsr(state))) {
++		if ((instr & 0xffffffe0U) == 0xd53b42a0U) { /* MRS Xt, DIT */
++			unsigned rt = instr & 31;
++			if (rt < 31) {
++				set_saved_state_reg(state, rt, 0);
++			}
++			set_saved_state_pc(state, get_saved_state_pc(state) + 4);
++			return;
++		}
++		if ((instr & 0xffffffe0U) == 0xd51b42a0U || /* MSR DIT, Xt */
++		    (instr & 0xfffff0ffU) == 0xd503405fU || /* MSR DIT, #imm (op2=2) */
++		    (instr & 0xfffff0ffU) == 0xd503403fU || /* MSR UAO, #imm */
++		    (instr & 0xfffff0ffU) == 0xd503409fU || /* MSR TCO, #imm */
++		    (instr & 0xfffff0ffU) == 0xd50340bfU || /* MSR SSBS/DIT hint */
++		    instr == 0xd50330ffU ||                /* ARMv8.5 SB (speculation barrier) */
++		    instr == 0xd503309fU ||                /* SSBB */
++		    instr == 0xd503349fU) {                /* PSSBB */
++			set_saved_state_pc(state, get_saved_state_pc(state) + 4);
++			return;
++		}
++		/* FIREFLY_LRCPC2_FLAGM_EMU */
++		/* ARMv8.4 FEAT_LRCPC2: STLUR/LDAPUR/LDAPURS (B/H/W/X) */
++		if ((instr & 0x3f200c00U) == 0x19000000U) {
++			unsigned sz = (instr >> 30) & 3U;
++			unsigned opc = (instr >> 22) & 3U;
++			bool valid = (opc == 0 || opc == 1) || (opc == 2 && sz <= 2) || (opc == 3 && sz <= 1);
++			if (valid) {
++				unsigned rt = instr & 31U;
++				unsigned rn = (instr >> 5) & 31U;
++				int64_t imm9 = (int64_t)((instr >> 12) & 0x1ffU);
++				if (imm9 & 0x100) {
++					imm9 |= ~0x1ffLL;
++				}
++				uint64_t base = (rn == 31) ? get_saved_state_sp(state) : get_saved_state_reg(state, rn);
++				uint64_t addr = base + (uint64_t)imm9;
++				size_t nbytes = (size_t)1U << sz;
++				if (opc == 0) {
++					uint64_t val = (rt == 31) ? 0 : get_saved_state_reg(state, rt);
++					__asm__ volatile("dmb ish" ::: "memory");
++					if (copyout((const char *)&val, (user_addr_t)addr, nbytes) == 0) {
++						set_saved_state_pc(state, get_saved_state_pc(state) + 4);
++						return;
++					}
++				} else {
++					uint64_t val = 0;
++					if (COPYIN(addr, (char *)&val, nbytes) == 0) {
++						__asm__ volatile("dmb ish" ::: "memory");
++						if (opc == 2) {
++							unsigned bits = (unsigned)(nbytes * 8);
++							if (val & (1ULL << (bits - 1))) {
++								val |= ~((1ULL << bits) - 1ULL);
++							}
++						} else if (opc == 3) {
++							unsigned bits = (unsigned)(nbytes * 8);
++							if (val & (1ULL << (bits - 1))) {
++								val |= ~((1ULL << bits) - 1ULL);
++							}
++							val &= 0xffffffffULL;
++						}
++						if (rt < 31) {
++							set_saved_state_reg(state, rt, val);
++						}
++						set_saved_state_pc(state, get_saved_state_pc(state) + 4);
++						return;
++					}
++				}
++			}
++		}
++		/* ARMv8.3 FEAT_LRCPC: LDAPR (B/H/W/X) */
++		if ((instr & 0x3ffffc00U) == 0x38bfc000U) {
++			unsigned sz = (instr >> 30) & 3U;
++			unsigned rt = instr & 31U;
++			unsigned rn = (instr >> 5) & 31U;
++			uint64_t addr = (rn == 31) ? get_saved_state_sp(state) : get_saved_state_reg(state, rn);
++			uint64_t val = 0;
++			if (COPYIN(addr, (char *)&val, (size_t)1U << sz) == 0) {
++				__asm__ volatile("dmb ish" ::: "memory");
++				if (rt < 31) {
++					set_saved_state_reg(state, rt, val);
++				}
++				set_saved_state_pc(state, get_saved_state_pc(state) + 4);
++				return;
++			}
++		}
++		/* ARMv8.4 FEAT_FlagM: CFINV, RMIF, SETF8, SETF16 */
++		if (instr == 0xd500401fU) { /* CFINV */
++			set_saved_state_cpsr(state, get_saved_state_cpsr(state) ^ (1U << 29));
++			set_saved_state_pc(state, get_saved_state_pc(state) + 4);
++			return;
++		}
++		if ((instr & 0xffe00410U) == 0xba000400U) { /* RMIF */
++			unsigned rn = (instr >> 5) & 31U;
++			unsigned shift = (instr >> 15) & 63U;
++			unsigned mask = instr & 0xfU;
++			uint64_t v = (rn == 31) ? 0 : get_saved_state_reg(state, rn);
++			uint32_t bits = (uint32_t)((shift ? ((v >> shift) | (v << (64 - shift))) : v) & 0xfU);
++			uint32_t cpsr = get_saved_state_cpsr(state);
++			cpsr = (cpsr & ~(mask << 28)) | ((bits & mask) << 28);
++			set_saved_state_cpsr(state, cpsr);
++			set_saved_state_pc(state, get_saved_state_pc(state) + 4);
++			return;
++		}
++		if ((instr & 0xffffbc1fU) == 0x3a00080dU) { /* SETF8 (bit14=0) / SETF16 (bit14=1) */
++			unsigned rn = (instr >> 5) & 31U;
++			bool is16 = (instr & (1U << 14)) != 0;
++			uint32_t v = (rn == 31) ? 0 : (uint32_t)get_saved_state_reg(state, rn);
++			unsigned msb = is16 ? 15U : 7U;
++			uint32_t n = (v >> msb) & 1U;
++			uint32_t z = ((v & (is16 ? 0xffffU : 0xffU)) == 0) ? 1U : 0U;
++			uint32_t ov = (((v >> (msb + 1U)) ^ (v >> msb)) & 1U);
++			uint32_t cpsr = get_saved_state_cpsr(state);
++			cpsr = (cpsr & ~(0xdU << 28)) | (n << 31) | (z << 30) | (ov << 28);
++			set_saved_state_cpsr(state, cpsr);
++			set_saved_state_pc(state, get_saved_state_pc(state) + 4);
++			return;
++		}
++		/* FIREFLY_SHA3_EMU: ARMv8.2 FEAT_SHA3 (EOR3, BCAX, RAX1, XAR) */
++		if ((instr & 0xff000000U) == 0xce000000U && current_thread()->machine.uNeon != NULL) {
++			arm_neon_saved_state64_t *ns = &current_thread()->machine.uNeon->ns_64;
++			unsigned rd = instr & 31U;
++			unsigned rn = (instr >> 5) & 31U;
++			unsigned rm = (instr >> 16) & 31U;
++			uint64_t vn[2], vm[2], va[2], vd[2];
++			__builtin_memcpy(vn, &ns->v.q[rn], 16);
++			__builtin_memcpy(vm, &ns->v.q[rm], 16);
++			if ((instr & 0xffe08000U) == 0xce000000U) { /* EOR3 */
++				unsigned ra = (instr >> 10) & 31U;
++				__builtin_memcpy(va, &ns->v.q[ra], 16);
++				vd[0] = vn[0] ^ vm[0] ^ va[0];
++				vd[1] = vn[1] ^ vm[1] ^ va[1];
++				__builtin_memcpy(&ns->v.q[rd], vd, 16);
++				set_saved_state_pc(state, get_saved_state_pc(state) + 4);
++				return;
++			}
++			if ((instr & 0xffe08000U) == 0xce200000U) { /* BCAX */
++				unsigned ra = (instr >> 10) & 31U;
++				__builtin_memcpy(va, &ns->v.q[ra], 16);
++				vd[0] = vn[0] ^ (vm[0] & ~va[0]);
++				vd[1] = vn[1] ^ (vm[1] & ~va[1]);
++				__builtin_memcpy(&ns->v.q[rd], vd, 16);
++				set_saved_state_pc(state, get_saved_state_pc(state) + 4);
++				return;
++			}
++			if ((instr & 0xffe0fc00U) == 0xce608c00U) { /* RAX1 */
++				vd[0] = vn[0] ^ ((vm[0] << 1) | (vm[0] >> 63));
++				vd[1] = vn[1] ^ ((vm[1] << 1) | (vm[1] >> 63));
++				__builtin_memcpy(&ns->v.q[rd], vd, 16);
++				set_saved_state_pc(state, get_saved_state_pc(state) + 4);
++				return;
++			}
++			if ((instr & 0xffe00000U) == 0xce800000U) { /* XAR */
++				unsigned imm6 = (instr >> 10) & 63U;
++				uint64_t t0 = vn[0] ^ vm[0];
++				uint64_t t1 = vn[1] ^ vm[1];
++				vd[0] = imm6 ? ((t0 >> imm6) | (t0 << (64U - imm6))) : t0;
++				vd[1] = imm6 ? ((t1 >> imm6) | (t1 << (64U - imm6))) : t1;
++				__builtin_memcpy(&ns->v.q[rd], vd, 16);
++				set_saved_state_pc(state, get_saved_state_pc(state) + 4);
++				return;
++			}
++		}
++		/* FIREFLY_JSCVT_EMU: ARMv8.3 FEAT_JSCVT (FJCVTZS Wd, Dn) */
++		if ((instr & 0xfffffc00U) == 0x1e7e0000U) {
++			unsigned rd = instr & 31U;
++			unsigned rn = (instr >> 5) & 31U;
++			uint64_t u = 0;
++			if (current_thread()->machine.uNeon != NULL) {
++				__builtin_memcpy(&u, &current_thread()->machine.uNeon->ns_64.v.q[rn], sizeof(u));
++			}
++			uint64_t sign = u >> 63;
++			int exp = (int)((u >> 52) & 0x7ffU) - 1023;
++			uint64_t frac = u & ((1ULL << 52) - 1ULL);
++			uint32_t res32 = 0;
++			uint32_t z = 0;
++			if (u == 0ULL) {
++				/* +0.0 -> 0, Z=1 */
++				res32 = 0;
++				z = 1;
++			} else if (u == 0x8000000000000000ULL) {
++				/* -0.0 -> 0, Z=0 (per ARMv8 FPToFixedJS) */
++				res32 = 0;
++				z = 0;
++			} else if (exp == 1024 || exp < 0) {
++				/* NaN, Inf, subnormal, or |d| < 1.0 -> 0, Z=0 */
++				res32 = 0;
++				z = 0;
++			} else if (exp <= 52) {
++				uint64_t sig = (1ULL << 52) | frac;
++				unsigned sh = (unsigned)(52 - exp);
++				uint64_t mag = sig >> sh;
++				uint64_t rem = (sh == 0U) ? 0ULL : (sig & ((1ULL << sh) - 1ULL));
++				uint32_t mag32 = (uint32_t)mag;
++				res32 = sign ? (uint32_t)(0U - mag32) : mag32;
++				bool in_range = sign ? (mag <= 0x80000000ULL) : (mag <= 0x7fffffffULL);
++				z = (rem == 0ULL && in_range) ? 1U : 0U;
++			} else if (exp <= 83) {
++				uint64_t sig = (1ULL << 52) | frac;
++				unsigned sh = (unsigned)(exp - 52);
++				uint32_t mag32 = (uint32_t)(sig << sh);
++				res32 = sign ? (uint32_t)(0U - mag32) : mag32;
++				z = 0U;
++			} else {
++				/* exp >= 84: magnitude is a multiple of 2^32 */
++				res32 = 0U;
++				z = 0U;
++			}
++			uint32_t cpsr = get_saved_state_cpsr(state);
++			cpsr = (cpsr & ~(0xfU << 28)) | (z << 30);
++			set_saved_state_cpsr(state, cpsr);
++			if (rd < 31U) {
++				set_saved_state_reg(state, rd, (uint64_t)res32);
++			}
++			set_saved_state_pc(state, get_saved_state_pc(state) + 4);
++			return;
++		}
++	}
++#endif
++	if (PSR64_IS_USER(get_saved_state_cpsr(state))) {
++		kprintf("FireflyUserUndef: pc=0x%llx instr=0x%x cpsr=0x%x\n",
++		    (unsigned long long)get_saved_state_pc(state), instr,
++		    get_saved_state_cpsr(state));
++	}
+ 
+ #if CONFIG_DTRACE
+ 
+@@ -2094,6 +2425,16 @@ handle_kernel_abort(arm_saved_state_t *state, uint64_t esr, vm_offset_t fault_ad
+ 	thread_t thread = current_thread();
+ 	struct copyio_recovery_entry *recover = find_copyio_recovery_entry(
+ 		get_saved_state_pc(state));
++	static unsigned int firefly_init_fault_count;
++	bool firefly_init_fault = ((fault_addr & ~(vm_offset_t)0x3fff) == 0x4000) &&
++	    firefly_init_fault_count++ < 8;
++	if (firefly_init_fault) {
++		kprintf("FireflyFault: enter far=0x%llx pc=0x%llx esr=0x%llx code=%d type=%d recover=%p map=%p\n",
++		    (unsigned long long)fault_addr,
++		    (unsigned long long)get_saved_state_pc(state),
++		    (unsigned long long)esr, fault_code, fault_type,
++		    recover, thread ? thread->map : VM_MAP_NULL);
++	}
+ 
+ #ifndef CONFIG_XNUPOST
+ 	(void)expected_fault_handler;
+@@ -2178,6 +2519,9 @@ handle_kernel_abort(arm_saved_state_t *state, uint64_t esr, vm_offset_t fault_ad
+ 			result = arm_fast_fault(map->pmap,
+ 			    fault_addr,
+ 			    fault_type, (fault_code == FSC_ACCESS_FLAG_FAULT_L3), FALSE);
++			if (firefly_init_fault) {
++				kprintf("FireflyFault: fast result=%d map=%p pmap=%p\n", result, map, map->pmap);
++			}
+ 			if (result == KERN_SUCCESS) {
+ 				return;
+ 			}
+@@ -2201,6 +2545,9 @@ handle_kernel_abort(arm_saved_state_t *state, uint64_t esr, vm_offset_t fault_ad
+ 				// proxy for being in copyio code.
+ 				bool const was_recover = thread->recover;
+ 				thread->recover = was_recover || recover;
++				if (firefly_init_fault) {
++					kprintf("FireflyFault: entering vm_fault map=%p pmap=%p\n", map, map->pmap);
++				}
+ 
+ 				/*
+ 				 *  We have to "fault" the page in.
+@@ -2208,6 +2555,9 @@ handle_kernel_abort(arm_saved_state_t *state, uint64_t esr, vm_offset_t fault_ad
+ 				result = vm_fault(map, fault_addr, fault_type,
+ 				    /* change_wiring */ FALSE, VM_KERN_MEMORY_NONE, interruptible,
+ 				    /* caller_pmap */ NULL, /* caller_pmap_addr */ 0);
++				if (firefly_init_fault) {
++					kprintf("FireflyFault: vm_fault result=%d\n", result);
++				}
+ 
+ 				thread->recover = was_recover;
+ 			}
+@@ -2255,6 +2605,16 @@ handle_svc(arm_saved_state_t *state)
+ 	int      trap_no = get_saved_state_svc_number(state);
+ 	thread_t thread  = current_thread();
+ 	struct   proc *p;
++#if FIREFLY_SOFT_PAUTH
++	static unsigned firefly_svc_count;
++	unsigned firefly_seq = ++firefly_svc_count;
++	if (0) {
++		kprintf("FireflySvcEnter: n=%u trap=%d x16=%llu pc=0x%llx x0=0x%llx thread=%p\n",
++		    firefly_seq, trap_no, (unsigned long long)get_saved_state_reg(state, 16),
++		    (unsigned long long)get_saved_state_pc(state),
++		    (unsigned long long)get_saved_state_reg(state, 0), thread);
++	}
++#endif
+ 
+ #define handle_svc_kprintf(x...) /* kprintf("handle_svc: " x) */
+ 
+@@ -2276,9 +2636,23 @@ handle_svc(arm_saved_state_t *state)
+ 		switch (trap_no) {
+ 		case MACH_ARM_TRAP_ABSTIME:
+ 			handle_mach_absolute_time_trap(state);
++#if FIREFLY_SOFT_PAUTH
++			if (0) {
++				kprintf("FireflySvcExit: n=%u trap=%d x0=0x%llx thread=%p\n",
++				    firefly_seq, trap_no,
++				    (unsigned long long)get_saved_state_reg(state, 0), thread);
++			}
++#endif
+ 			return;
+ 		case MACH_ARM_TRAP_CONTTIME:
+ 			handle_mach_continuous_time_trap(state);
++#if FIREFLY_SOFT_PAUTH
++			if (0) {
++				kprintf("FireflySvcExit: n=%u trap=%d x0=0x%llx thread=%p\n",
++				    firefly_seq, trap_no,
++				    (unsigned long long)get_saved_state_reg(state, 0), thread);
++			}
++#endif
+ 			return;
+ 		}
+ 
+@@ -2294,6 +2668,13 @@ handle_svc(arm_saved_state_t *state)
+ 
+ 		unix_syscall(state, thread, p);
+ 	}
++#if FIREFLY_SOFT_PAUTH
++	if (0) {
++		kprintf("FireflySvcExit: n=%u trap=%d x0=0x%llx thread=%p\n",
++		    firefly_seq, trap_no,
++		    (unsigned long long)get_saved_state_reg(state, 0), thread);
++	}
++#endif
+ }
+ 
+ static void
+@@ -2536,6 +2917,7 @@ sleh_irq(arm_saved_state_t *state)
+ 	sleh_interrupt_handler_epilogue();
+ #if MACH_ASSERT
+ 	if (preemption_level != sleh_get_preemption_level()) {
++		kprintf("FireflyIrqPreempt: cpu=%d handler=%p from=%d to=%d\n", cpu_number(), cdp->interrupt_handler, preemption_level, sleh_get_preemption_level());
+ 		panic("irq handler %p changed preemption level from %d to %d", cdp->interrupt_handler, preemption_level, sleh_get_preemption_level());
+ 	}
+ #endif
