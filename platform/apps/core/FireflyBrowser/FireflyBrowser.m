@@ -264,6 +264,18 @@ static NSURL *resolveUserInput(NSString *raw) {
 - (void)zoomOut:(id)s { (void)s; WKWebView *wv = [self currentTab].webView; wv.pageZoom = MAX(0.5, wv.pageZoom - 0.15); }
 - (void)zoomReset:(id)s { (void)s; [self currentTab].webView.pageZoom = 1.0; }
 - (BOOL)applicationShouldTerminateAfterLastWindowClosed:(NSApplication *)app { (void)app; return YES; }
+- (void)application:(NSApplication *)app openURLs:(NSArray<NSURL *> *)urls {
+    (void)app;
+    if (!self.tabView) {
+        if (urls.count > 0) self.initialURL = urls.firstObject.absoluteString;
+        return;
+    }
+    for (NSURL *u in urls) {
+        [self addTabWithURL:u select:YES];
+    }
+    [self.window makeKeyAndOrderFront:nil];
+    [NSApp activateIgnoringOtherApps:YES];
+}
 @end
 
 @interface SelfTestNav : NSObject <WKNavigationDelegate>

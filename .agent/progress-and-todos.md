@@ -65,6 +65,10 @@
      - 新增 `patches/0002-xnu-rk3588s-perflevels.patch`（`bsd/kern/kern_mib.c`）：在不改动 `__AMP__ == 0` / `sched-slowcpus=240` 调度器前提下，对外暴露 RK3588S 真实大小核拓扑：`hw.nperflevels=2`、`perflevel0` = `Performance`（4× A76, 64K L1I/L1D, 512K L2, `cpusperl2=1`, 3M L3 `cpusperl3=8`）、`perflevel1` = `Efficiency`（4× A55, 32K L1I/L1D, 128K L2, `cpusperl2=1`, 3M L3 `cpusperl3=8`）。重编 `v306`（`orig_sha=359d778e...`, `translated_sha=980809a5...`, `310,342` PAuth sites, 段布局与 `v305` 完全一致），经零手动 `dw_wdt` 复位捕获 `=>` 刷入并更新 `scripts/lib/common.sh` 冻结指针。
      - 冷启动验收通过：`hw.nperflevels: 2`（4P+4E 缓存几何全对）、`SPDisplaysDataType`（`Metal: Supported`, `1920x1080@60Hz`）、`SPUSBDataType`（`Realtek 802.11ac NIC`, `0x0bda:0xc820`）、`screencapture`（`1920x1080` PNG）、`FireflyBrowser --self-test`（`status=1 title=Success`, `READY 214 ms`）、`verify --quick`（`0` USB 错误、`0` 降频、TRNG FIPS-140-2 OK）。
      - 显示框架客观边界：`CGDisplayIsBuiltin(1)=1`、`CGDisplayIsAsleep(1)=1` 由苹果 `IOMobileFramebufferLegacy` / `WindowServer` 决定，因此 `SPDisplaysDataType` 仍展示 `Color LCD` / `Internal` / `Display Asleep: Yes`（保留原版 `NativeLegacyDisplay.late.o` 确保稳定性）。
+   - **Probe 340+（旧产物彻底瘦身 + `FireflyBrowser.app` 桌面集成 + 后台瘦身）**：
+     - 清理全部历史旧产物：`manage-artifacts.sh --keep 1` 仅保留 `v306.macho` 与 `sequoia-probe-340.img`（`1,087.94 MiB`），清除 `build/sequoia-xnu/pauth/soft-pauth-*.macho`（`~780 MiB`）、旧 `v91..v305` `.json`/`.map.json`、`tree-sequoia-clean/build/` 下 24 个旧 `.bak*`/`.pre-*` 文件（合计额外释放 **`~1.9 GiB`**，累计释放 **`~17.2 GiB`**，`/` 可用 `163G`）。
+     - 完善 `platform/apps/core/FireflyBrowser/`：新增 `application:openURLs:`、`CFBundleURLTypes`（`http`/`https`）与原生生成 `AppIcon.icns`（`497 KB`），重编签名并 `lsregister -f`；在 `desktop/setup.sh` 与实机将 Dock 失效 `Safari` 图标替换为 `Firefly Browser`。
+     - 禁用崩溃的 `gui/501/com.apple.coreservices.useractivityd`（`-11`）及冗余常驻 `AppSSOAgent`/`CoreLocationAgent`/`KeyboardSetupAssistant`（释放 `~133 MB` RSS）；实测 `BROWSER_SELFTEST status=1 title=Success`（`READY 229 ms`）、Dock 已切换为 `Firefly Browser`、`screencapture` `1920x1080` PNG。
    - 后续可按需继续排查 `WindowServer` 负载或探索轻量 BLE HID（HOGP）键鼠直连。
 3. **存储与构建收敛评估**：
    - `inputs/macos-15.8.3/SharedSupport.dmg`（15 GiB 重复副本）已清理；后续按 `.agent/consolidation-plan.md` 按需评估其余大体积目录。
