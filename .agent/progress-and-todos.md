@@ -71,9 +71,7 @@
 3. **实用系统体验增强**：
    - （已完成：Probe 289/290 已将 USB 3.0/2.0 U 盘、MicroSD 与 M.2 SATA0 接入 `IOBlockStorageDevice`；Probe 293 已通过 `FEAT_LRCPC2` 汇编快路径将 `WindowServer` 单次提交 CPU 耗时砍半并清零 `cryptexd` 重启风暴）后续可排查 `loginwindow` 下 `WindowServer` 为何仍以 `~8.8 FPS` / `117` 提交/帧持续刷新，并持续打磨实用桌面应用体验与 BLE HID（HOGP）。
 
-## SPUSBDataType 根因分析 (Probe 315–328, kernel v305 不变)
-- 根因: AppleUSBUserHCI 默认功耗态为 kPowerStateSleep, 进入 Sleep 后内核 `executeCommand` 以 `serviceState 0 (0xe00002d7)` 拒绝一切命令 (PortPowerOn/PortStatus/PortReset 随机丢失)。
-- 可用的零内核补丁手段: root 向 AppleUSBUserHCI 写 `UsbForcePower=3` 可唤醒 Sleep→On (`firefly-usbhci` 已实现有界唤醒保持器, 30 s 上限)。
-- 已打通: PortEvent→PortStatus(0x40305)→PortReset→DeviceCreate→EndpointCreate (ep0, 键取自命令地址)。端口 `port-status=0x1300` (U0|HighSpeed)。
-- 仍未闭合: EndpointCreate 之后内核从未下发 EndpointSetNextTransfer/门铃, ep0 GET_DESCRIPTOR 5 s 超时, 设备不进入 IOUSBHostDevice 匹配, SPUSBDataType 仍只列出控制器。端口上电是否落地存在启动竞态 (已加入"端口未上电则重启桥"自愈)。
-- 下一步: 需要内核侧 TransferQueue 可见性 (其 -debug 启动参数无输出) 或反汇编 `AppleUSBUserHCITransferQueue::start/resume` 门槛 (`_powerState`/`_localState`)。
+## SPUSBDataType 已闭合 (Probe 333, kernel v305 不变)
+- 根因: AppleUSBUserHCI 默认进入 kPowerStateSleep, Sleep 下内核以 `serviceState 0` 拒绝命令; 另外内核对 ep0 的门铃只在"新启动的桥实例"上可靠送达。
+- 修复 (纯用户态 `firefly-usbhci`): `UsbForcePower=3` 有界唤醒保持器 (30 s)、端口未上电则重启桥、端点表以命令里的设备/端点地址为键、20 ms 合成门铃轮询、启动 25 s 内未枚举完成则重启桥 (最多 8 次, 成功后清除计数)。
+- 验证: 冷启动后 `SPUSBDataType` 列出 Realtek 802.11ac NIC (0x0bda:0xc820, 高速, 500 mA), 其余 7 个 system_profiler 域正常, doctor 16/16。

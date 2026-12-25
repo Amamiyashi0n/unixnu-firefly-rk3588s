@@ -15,6 +15,7 @@
 #include <ctype.h>
 #include <mach/mach_time.h>
 #include <signal.h>
+#include <unistd.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -214,6 +215,7 @@ static void prepareControlResponse(const UsbSetupReq *req) {
             if (dt == 0x01) {
                 gCtrlRespLen = buildDeviceDescriptor(&gDevInfo, gCtrlResp);
             } else if (dt == 0x02) {
+                gEnumDone = 1;
                 memcpy(gCtrlResp, kConfigDesc, sizeof(kConfigDesc));
                 gCtrlRespLen = sizeof(kConfigDesc);
             } else if (dt == 0x03) {
@@ -633,6 +635,31 @@ static void handleDoorbell(IOUSBHostControllerInterface *controller, IOUSBHostCI
     }
 }
 
+// The kernel enqueues ep0 transfers but its doorbell never reaches this bridge (controller sleep races).
+// Poll Paused endpoints with a synthesized doorbell so queued transfers are still picked up.
+static void pollEndpoints(void) {
+    static int logged = 0;
+
+    for (NSNumber *key in [gEndpoints allKeys]) {
+        IOUSBHostCIEndpointStateMachine *esm = gEndpoints[key];
+        if (!esm) continue;
+        uint32_t k = key.unsignedIntValue;
+        uint32_t devAddr = (k >> 8) & 0xff, epAddr = k & 0xff;
+        IOUSBHostCIDoorbell db = (devAddr << IOUSBHostCIDoorbellDeviceAddressPhase)
+                               | (epAddr << IOUSBHostCIDoorbellEndpointAddressPhase);
+        NSError *err = nil;
+        BOOL ok = [esm processDoorbell:db error:&err];
+        if (ok && esm.endpointState == IOUSBHostCIEndpointStateActive && logged < 5) {
+            logged++;
+            fprintf(stderr, "firefly-usbhci: synth-doorbell dev=%u ep=0x%02x ok=%d state=%d cur=%p err=%s\n",
+                    devAddr, epAddr, ok, (int)esm.endpointState, esm.currentTransferMessage,
+                    err ? err.localizedDescription.UTF8String : "none");
+            fflush(stderr);
+        }
+        if (ok) handleEndpointTransfers(esm);
+    }
+}
+
 static void interestHandler(void *refCon, io_service_t service, uint32_t messageType, void *messageArgument) {
     (void)refCon; (void)service;
     fprintf(stderr, "firefly-usbhci: interest msg=0x%08x arg=%p\n", messageType, messageArgument);
@@ -735,6 +762,26 @@ int main(int argc, const char *argv[]) {
             }
         });
         dispatch_resume(gPollTimer);
+        // Kernel doorbells are only delivered reliably on a fresh bridge instance; retry a bounded number of times.
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 25LL * NSEC_PER_SEC), q, ^{
+            const char *cnt = "/private/var/tmp/firefly-usbhci.retries";
+            if (gEnumDone) { unlink(cnt); return; }
+            int n = 0;
+            FILE *f = fopen(cnt, "r");
+            if (f) { if (fscanf(f, "%d", &n) != 1) n = 0; fclose(f); }
+            if (n >= 8) { fprintf(stderr, "firefly-usbhci: enumeration retries exhausted\n"); fflush(stderr); return; }
+            f = fopen(cnt, "w");
+            if (f) { fprintf(f, "%d\n", n + 1); fclose(f); }
+            fprintf(stderr, "firefly-usbhci: enumeration incomplete after 25s; restarting bridge (retry %d)\n", n + 1);
+            fflush(stderr);
+            [gController destroy];
+            _exit(75);
+        });
+        dispatch_source_t epTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, q);
+        dispatch_source_set_timer(epTimer, dispatch_time(DISPATCH_TIME_NOW, 500LL * NSEC_PER_MSEC),
+                                  20LL * NSEC_PER_MSEC, 5LL * NSEC_PER_MSEC);
+        dispatch_source_set_event_handler(epTimer, ^{ if (gEndpoints.count) pollEndpoints(); });
+        dispatch_resume(epTimer);
         dispatch_main();
     }
     return 0;
