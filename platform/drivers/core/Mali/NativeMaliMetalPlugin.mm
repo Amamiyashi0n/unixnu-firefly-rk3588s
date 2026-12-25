@@ -394,7 +394,11 @@ static id openMaliDevice(unsigned port) {
         const char *prog = getprogname();
         const bool allowInMemoryCache = (forceSb && strcmp(forceSb, "1") == 0) ||
             (prog && (strcmp(prog, "com.apple.WebKit.GPU") == 0 ||
-                      strcmp(prog, "Safari") == 0));
+                      strcmp(prog, "Safari") == 0 ||
+                      strcmp(prog, "Preview") == 0 ||
+                      strcmp(prog, "QuickTime Player") == 0 ||
+                      strcmp(prog, "Photos") == 0 ||
+                      strcmp(prog, "Maps") == 0));
         if (isSandboxed && !allowInMemoryCache) {
             mlog("skipping Metal in tightly-sandboxed helper without writable cache");
             return nil;

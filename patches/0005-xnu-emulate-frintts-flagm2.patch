@@ -1,0 +1,216 @@
+--- a/osfmk/arm64/sleh.c
++++ b/osfmk/arm64/sleh.c
+@@ -1108,6 +1108,122 @@
+ 
+ }
+ 
++#if FIREFLY_SOFT_PAUTH
++static uint32_t
++firefly_frint_s(uint32_t u, bool is64, bool exact, uint32_t rmode)
++{
++	uint32_t sign = u >> 31;
++	int exp = (int)((u >> 23) & 0xffU) - 127;
++	uint32_t frac = u & 0x7fffffU;
++	uint32_t mode = exact ? (rmode & 3U) : 3U;
++	uint32_t min_neg = is64 ? 0xdf000000U : 0xcf000000U;
++	int max_exp = is64 ? 63 : 31;
++
++	if (exp == 128) {
++		return (frac != 0U) ? (u | 0x00400000U) : min_neg;
++	}
++	if ((u & 0x7fffffffU) == 0U) {
++		return u;
++	}
++
++	uint32_t rounded;
++	if (exp < 0) {
++		bool one = false;
++		if (mode == 1U) {
++			one = !sign;
++		} else if (mode == 2U) {
++			one = sign;
++		} else if (mode == 0U) {
++			one = (exp == -1 && frac != 0U);
++		}
++		rounded = (sign << 31) | (one ? 0x3f800000U : 0U);
++	} else if (exp < 23) {
++		unsigned sh = (unsigned)(23 - exp);
++		uint32_t mask = (1U << sh) - 1U;
++		uint32_t half = 1U << (sh - 1U);
++		uint32_t rem = u & mask;
++		uint32_t base = u & ~mask;
++		bool inc = false;
++		if (mode == 1U) {
++			inc = !sign && (rem != 0U);
++		} else if (mode == 2U) {
++			inc = sign && (rem != 0U);
++		} else if (mode == 0U) {
++			inc = (rem > half) || (rem == half && (((base >> sh) & 1U) != 0U));
++		}
++		rounded = inc ? (base + (1U << sh)) : base;
++	} else {
++		rounded = u;
++	}
++
++	int rexp = (int)((rounded >> 23) & 0xffU) - 127;
++	uint32_t rfrac = rounded & 0x7fffffU;
++	if (rexp >= max_exp) {
++		if (!(sign && rexp == max_exp && rfrac == 0U)) {
++			return min_neg;
++		}
++	}
++	return rounded;
++}
++
++static uint64_t
++firefly_frint_d(uint64_t u, bool is64, bool exact, uint32_t rmode)
++{
++	uint64_t sign = u >> 63;
++	int exp = (int)((u >> 52) & 0x7ffU) - 1023;
++	uint64_t frac = u & 0xfffffffffffffULL;
++	uint32_t mode = exact ? (rmode & 3U) : 3U;
++	uint64_t min_neg = is64 ? 0xc3e0000000000000ULL : 0xc1e0000000000000ULL;
++	int max_exp = is64 ? 63 : 31;
++
++	if (exp == 1024) {
++		return (frac != 0ULL) ? (u | 0x0008000000000000ULL) : min_neg;
++	}
++	if ((u & 0x7fffffffffffffffULL) == 0ULL) {
++		return u;
++	}
++
++	uint64_t rounded;
++	if (exp < 0) {
++		bool one = false;
++		if (mode == 1U) {
++			one = !sign;
++		} else if (mode == 2U) {
++			one = sign;
++		} else if (mode == 0U) {
++			one = (exp == -1 && frac != 0ULL);
++		}
++		rounded = (sign << 63) | (one ? 0x3ff0000000000000ULL : 0ULL);
++	} else if (exp < 52) {
++		unsigned sh = (unsigned)(52 - exp);
++		uint64_t mask = (1ULL << sh) - 1ULL;
++		uint64_t half = 1ULL << (sh - 1ULL);
++		uint64_t rem = u & mask;
++		uint64_t base = u & ~mask;
++		bool inc = false;
++		if (mode == 1U) {
++			inc = !sign && (rem != 0ULL);
++		} else if (mode == 2U) {
++			inc = sign && (rem != 0ULL);
++		} else if (mode == 0U) {
++			inc = (rem > half) || (rem == half && (((base >> sh) & 1ULL) != 0ULL));
++		}
++		rounded = inc ? (base + (1ULL << sh)) : base;
++	} else {
++		rounded = u;
++	}
++
++	int rexp = (int)((rounded >> 52) & 0x7ffU) - 1023;
++	uint64_t rfrac = rounded & 0xfffffffffffffULL;
++	if (rexp >= max_exp) {
++		if (!(sign && rexp == max_exp && rfrac == 0ULL)) {
++			return min_neg;
++		}
++	}
++	return rounded;
++}
++#endif
++
+ /*
+  * Uncategorized exceptions are a catch-all for general execution errors.
+  * ARM64_TODO: For now, we assume this is for undefined instruction exceptions.
+@@ -1427,6 +1543,90 @@
+ 			set_saved_state_pc(state, get_saved_state_pc(state) + 4);
+ 			return;
+ 		}
++		/* FIREFLY_FLAGM2_EMU: ARMv8.5 FEAT_FlagM2 (AXFLAG, XAFLAG) */
++		if (instr == 0xd500405fU) { /* AXFLAG */
++			uint32_t cpsr = get_saved_state_cpsr(state);
++			uint32_t z = (cpsr >> 30) & 1U;
++			uint32_t c = (cpsr >> 29) & 1U;
++			uint32_t v = (cpsr >> 28) & 1U;
++			uint32_t nz = z | v;
++			uint32_t nc = c & (v ^ 1U);
++			cpsr = (cpsr & ~(0xfU << 28)) | (nz << 30) | (nc << 29);
++			set_saved_state_cpsr(state, cpsr);
++			set_saved_state_pc(state, get_saved_state_pc(state) + 4);
++			return;
++		}
++		if (instr == 0xd500403fU) { /* XAFLAG */
++			uint32_t cpsr = get_saved_state_cpsr(state);
++			uint32_t z = (cpsr >> 30) & 1U;
++			uint32_t c = (cpsr >> 29) & 1U;
++			uint32_t nn = (c ^ 1U) & (z ^ 1U);
++			uint32_t nz = z & c;
++			uint32_t nc = c | z;
++			uint32_t nv = (c ^ 1U) & z;
++			cpsr = (cpsr & ~(0xfU << 28)) | (nn << 31) | (nz << 30) | (nc << 29) | (nv << 28);
++			set_saved_state_cpsr(state, cpsr);
++			set_saved_state_pc(state, get_saved_state_pc(state) + 4);
++			return;
++		}
++		/* FIREFLY_FRINTTS_EMU: ARMv8.5 FEAT_FRINTTS scalar FRINT{32,64}{Z,X} (S/D) */
++		if ((instr & 0xffbe7c00U) == 0x1e284000U) {
++			unsigned ftype = (instr >> 22) & 3U;
++			if (ftype == 0U || ftype == 1U) {
++				unsigned rd = instr & 31U;
++				unsigned rn = (instr >> 5) & 31U;
++				bool is64 = (instr & (1U << 16)) != 0;
++				bool exact = (instr & (1U << 15)) != 0;
++				arm_neon_saved_state64_t *ns = current_thread()->machine.uNeon != NULL ?
++				    &current_thread()->machine.uNeon->ns_64 : NULL;
++				if (ns != NULL) {
++					uint32_t rmode = (ns->fpcr >> 22) & 3U;
++					uint64_t out[2] = { 0ULL, 0ULL };
++					if (ftype == 0U) {
++						uint32_t u = 0;
++						__builtin_memcpy(&u, &ns->v.q[rn], sizeof(u));
++						out[0] = (uint64_t)firefly_frint_s(u, is64, exact, rmode);
++					} else {
++						uint64_t u = 0;
++						__builtin_memcpy(&u, &ns->v.q[rn], sizeof(u));
++						out[0] = firefly_frint_d(u, is64, exact, rmode);
++					}
++					__builtin_memcpy(&ns->v.q[rd], out, sizeof(out));
++					set_saved_state_pc(state, get_saved_state_pc(state) + 4);
++					return;
++				}
++			}
++		}
++		/* FIREFLY_FRINTTS_EMU: ARMv8.5 FEAT_FRINTTS vector FRINT{32,64}{Z,X} (2S/4S/2D) */
++		if ((instr & 0x9fbfe800U) == 0x0e21e800U) {
++			unsigned q = (instr >> 30) & 1U;
++			unsigned sz = (instr >> 22) & 1U;
++			if (!(q == 0U && sz == 1U) && current_thread()->machine.uNeon != NULL) {
++				arm_neon_saved_state64_t *ns = &current_thread()->machine.uNeon->ns_64;
++				unsigned rd = instr & 31U;
++				unsigned rn = (instr >> 5) & 31U;
++				bool exact = (instr & (1U << 29)) != 0;
++				bool is64 = (instr & (1U << 12)) != 0;
++				uint32_t rmode = (ns->fpcr >> 22) & 3U;
++				if (sz == 0U) {
++					uint32_t in[4] = { 0 }, out[4] = { 0 };
++					__builtin_memcpy(in, &ns->v.q[rn], sizeof(in));
++					unsigned lanes = q ? 4U : 2U;
++					for (unsigned i = 0; i < lanes; i++) {
++						out[i] = firefly_frint_s(in[i], is64, exact, rmode);
++					}
++					__builtin_memcpy(&ns->v.q[rd], out, sizeof(out));
++				} else {
++					uint64_t in[2] = { 0 }, out[2] = { 0 };
++					__builtin_memcpy(in, &ns->v.q[rn], sizeof(in));
++					out[0] = firefly_frint_d(in[0], is64, exact, rmode);
++					out[1] = firefly_frint_d(in[1], is64, exact, rmode);
++					__builtin_memcpy(&ns->v.q[rd], out, sizeof(out));
++				}
++				set_saved_state_pc(state, get_saved_state_pc(state) + 4);
++				return;
++			}
++		}
+ 	}
+ #endif
+ 	if (PSR64_IS_USER(get_saved_state_cpsr(state))) {
