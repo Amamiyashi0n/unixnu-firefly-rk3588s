@@ -128,6 +128,7 @@ def main():
     ap.add_argument("--sdk", default=None)
     ap.add_argument("--update-bundle", action="store_true", help="Install into NativeMaliMetal.bundle & cdhashes.json")
     ap.add_argument("--output", default=None, help="Output dylib path (default: temp check)")
+    ap.add_argument("--flat-source", default=None, help="Reference unchained dylib for undefined flat-lookup names")
     args = ap.parse_args()
 
     repo = Path(__file__).resolve().parents[2]
@@ -139,9 +140,10 @@ def main():
     clang = os.environ.get("FIREFLY_LLVM_CLANG", "/opt/unixnu-linux/llvm/bin/clang-24")
     clt_bin = os.environ.get("FIREFLY_CLT_BIN", "/opt/unixnu-linux/CommandLineTools/usr/bin")
 
-    old_b = bundle_dylib.read_bytes()
+    ref_dylib = Path(args.flat_source) if args.flat_source else bundle_dylib
+    old_b = ref_dylib.read_bytes()
     c_names = collect_flat_undefs(old_b)
-    if not c_names:
+    if not c_names and not args.flat_source:
         imports_cnt, ords, cdhash = inspect_chained_fixups(old_b)
         print(f"[relink-panvk-fast] Already chained ({imports_cnt} imports, 0 flat lookups, cdhash={cdhash})")
         return
