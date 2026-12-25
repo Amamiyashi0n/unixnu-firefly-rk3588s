@@ -413,6 +413,7 @@ if "desktop/setup.sh" in setup_map:
         "    (/usr/local/bin/firefly-wifi-sta --config=/private/etc/firefly-wifi.conf >/private/var/tmp/firefly-wifi-sta.log 2>&1) </dev/null >/dev/null 2>&1 &",
         "  fi",
         ")",
+        "/bin/rm -f /private/var/tmp/firefly-usbhci.retries 2>/dev/null || true",
         "/bin/launchctl bootstrap system /Library/LaunchDaemons/org.unixnu.firefly.usbhci.plist 2>/dev/null || (",
         "  if ! /bin/ps ax -o comm= | /usr/bin/grep -q 'firefly-usbhci'; then",
         "    (/usr/local/bin/firefly-usbhci >/private/var/tmp/firefly-usbhci.log 2>&1) </dev/null >/dev/null 2>&1 &",
@@ -431,6 +432,10 @@ if "desktop/setup.sh" in setup_map:
         "  /bin/launchctl disable \"gui/501/$gsvc\" 2>/dev/null || true",
         "done",
         "/usr/bin/pmset -g 2>/dev/null | /usr/bin/grep -q 'powernap[[:space:]]*0' || /usr/bin/pmset -a powernap 0 2>/dev/null || true",
+        "# Switch Sequoia default animated video wallpaper (100% CPU in WallpaperVideoExtension) to static Sonoma.heic once.",
+        "if [ -d /Users/unixnu/Library/Application\\ Support/com.apple.wallpaper/Store ] && [ -x /usr/bin/python3 ]; then",
+        "  /usr/bin/python3 -c 'import datetime,os,pathlib,plistlib; p=pathlib.Path(\"/Users/unixnu/Library/Application Support/com.apple.wallpaper/Store/Index.plist\"); cur=plistlib.loads(p.read_bytes()) if p.exists() else {}; prov=cur.get(\"AllSpacesAndDisplays\",{}).get(\"Linked\",{}).get(\"Content\",{}).get(\"Choices\",[{}])[0].get(\"Provider\",\"default\"); (prov==\"default\" and (lambda u,now,cfg: (p.write_bytes(plistlib.dumps({\"AllSpacesAndDisplays\":{\"Linked\":{\"Content\":{\"Choices\":[{\"Configuration\":cfg,\"Files\":[{\"relative\":u}],\"Provider\":\"com.apple.wallpaper.choice.image\"}],\"Shuffle\":\"$null\"},\"LastSet\":now,\"LastUse\":now},\"Type\":\"linked\"},\"Displays\":{},\"Spaces\":{},\"SystemDefault\":{\"Linked\":{\"Content\":{\"Choices\":[{\"Configuration\":cfg,\"Files\":[{\"relative\":u}],\"Provider\":\"com.apple.wallpaper.choice.image\"}],\"Shuffle\":\"$null\"},\"LastSet\":now,\"LastUse\":now},\"Type\":\"linked\"}},fmt=plistlib.FMT_BINARY)), os.chown(p,501,20), print(\"WALLPAPER_STATIC_SET\")))(\"file:///System/Library/Desktop%20Pictures/Sonoma.heic\", datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None), plistlib.dumps({\"type\":\"imageFile\",\"url\":{\"relative\":\"file:///System/Library/Desktop%20Pictures/Sonoma.heic\"}},fmt=plistlib.FMT_BINARY)))' 2>/dev/null | /usr/bin/grep -q WALLPAPER_STATIC_SET && /usr/bin/killall WallpaperAgent WallpaperVideoExtension 2>/dev/null || true",
+        "fi",
         "/bin/rm -f /private/var/vm/sleepimage /private/var/tmp/kernel_panics/*.core.gz /var/db/timed/.dat.nosync* 2>/dev/null || true",
         net_end,
     ])

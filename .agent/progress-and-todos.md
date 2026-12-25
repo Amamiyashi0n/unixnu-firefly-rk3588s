@@ -50,10 +50,12 @@
 
 1. **硬件插接实测（实体外设依赖）**：
    - USB 3.0/2.0 全端口键鼠 HID 即插即用、USB U 盘、MicroSD（`Rk3588Sdmmc`）与 M.2 SATA0（`Rk3588PcieSata`）的原生 `IOBlockStorageDevice -> IOMedia -> DiskArbitration` 自动挂载驱动桥均已完成；接入实体 USB 3.0 U 盘、MicroSD 卡、SATA 盘或 2.4 GHz 无线键鼠接收器后即可直接体验与复测。
-2. **系统报告与桌面细项打磨（P2 可选）**：
-   - 已完成（Probe 299–311，内核 v305）：Apple 命令行工具链与 SDK、`SPHardwareDataType`（Chip/UDID/Mini）、`SPMemoryDataType`（LPDDR4）、`SPDisplaysDataType`（1920x1080@60）、`SPBluetoothDataType`（不再挂起）。
-   - **唯一未收敛缺口**：`SPUSBDataType` 仅显示 `AppleUSBUserHCI`，Realtek 网卡未枚举；`firefly-usbhci` 已签名带 entitlement 并常驻，但内核只下发 ControllerPowerOn/Start/Pause，从未下发 `PortPowerOn`（仅 Probe 307 开机时出现过一次）。已证实：内核端口电源域开机即为 On（PowerOverrideOn），`PortPowerOn` 时有时无；即使端口状态机已置为 0x40305（U0/高速/已连接）并发送 PortEvent，控制器停在 Paused 时内核也不查询 PortStatus。已反汇编确认：`AppleUSBUserHCIPort::interruptOccurred` 仅在内核端口标志位显示已上电时才处理端口事件，因此必须由内核先下发 `PortPowerOn`（延迟响应 ControllerStart、自置上电均无效）。内核侧已定位：`AppleUSBHostPort::setPowerStateGated` 仅在特定的 旧状态/端口硬件状态 组合下才调用 `AppleUSBUserHCIPort::powerOn`（vtable 槽 0x988，对应 PortPowerOn 命令）；端口从 Off 直接跳到 On 时不会下发，这由内核 IOPM 决定，用户态 `firefly-usbhci` 无法控制。若要彻底解决需补丁内核（重编 v306）。下一步：反汇编 `AppleUSBUserHCI::filterOccurred` 与 `AppleUSBHostPort::setPowerStateGated`（v305 内核），确认如何唤醒 Paused 控制器处理 PortEvent。
-   - 后续可进一步排查 `WindowServer` 在 `loginwindow` 界面的常驻 CPU 占用（或待桌面登录后复测真实负载），并按需补齐 `SPDisplaysDataType` 显示器分辨率行、`SPHardwareDataType` `Chip`/`Provisioning UDID` 与 `SPMemoryDataType` `LPDDR4` 字段；如有需要可探索轻量 BLE HID（HOGP）键鼠直连。
+2. **系统报告与桌面细项打磨（已完成主体，Probe 299–334，内核 v305 不变）**：
+   - 已全部完成：Apple 命令行工具链与 SDK、`SPHardwareDataType`（Chip/UDID/Mini）、`SPMemoryDataType`（LPDDR4）、`SPDisplaysDataType`（1920x1080@60）、`SPBluetoothDataType`（不再挂起）、`SPUSBDataType`（Realtek 802.11ac NIC `0x0bda:0xc820` 高速枚举）。
+   - **Probe 334–338（桌面能效与 `firefly-usbhci` 稳态收敛，内核 v305 不变）**：
+     - 定位 `WallpaperVideoExtension` 解码 Sequoia 默认动态视频壁纸（`Sequoia Sunrise.mov`）持续占用 `100.1%` CPU / `~273 MB` RSS（`WallpaperAgent` 另占 `~259 MB` RSS，整机 `761–920 mW`）。在 `desktop/setup.sh` 中将默认 `Provider=default` 壁纸幂等切换为静态 `Sonoma.heic`（不覆盖用户自定义壁纸），冷启动实测降至 `0.0%` CPU、`50.9 MB` / `24.7 MB` RSS（释放 `~457 MB` RAM），整机待机功耗降至 `138 mW`（最低 `51–75 mW`）、风扇回落 `60/255`。
+     - 根治 `firefly-usbhci` 自愈竞态与稳态开销：移除 `self-powered port 1`（原在 `pState=0` 时抢先置位触发 `58%` CPU `PortStatus inspect fail` 空转）、在 `PortPowerOn (0x18)`（或第 2 拍）才启动紧节奏 `startWakeKeeper()`（失败退避 `50 ms`，完成即退）、开机清理残留 `.retries`、`port 1 not powered` 不消耗 `12` 次枚举预算、精简高频日志（`3.6 MB -> 23 KB`）、枚举完成后 3 s 停止 `20 ms` 轮询定时器。冷启动实测 `SPUSBDataType` 完整通过 `GET_DESCRIPTOR`/`SET_CONFIGURATION`/`SET_FEATURE` 枚举 `Realtek 802.11ac NIC (0x0bda:0xc820, high_speed)`，稳态 `0.0%` CPU，8/8 `system_profiler` 域全绿、`1.1.1.1` `0%` 丢包、`https=200 (0.178 s)`。
+   - 后续可按需继续排查 `WindowServer` 负载或探索轻量 BLE HID（HOGP）键鼠直连。
 3. **存储与构建收敛评估**：
    - 按 `.agent/consolidation-plan.md` 评估 `inputs/macos-15.8.3/` 中 `ota/` 与 `SharedSupport.dmg`（各 15 GiB）是否仅保留一份或冷备至外部存储。
 

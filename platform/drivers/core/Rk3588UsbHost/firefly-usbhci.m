@@ -165,6 +165,7 @@ static NSMutableDictionary<NSNumber *, IOUSBHostCIDeviceStateMachine *> *gDevice
 static NSMutableDictionary<NSNumber *, IOUSBHostCIEndpointStateMachine *> *gEndpoints = nil;
 static uint8_t gActiveConfig = 0;
 static volatile int gEnumDone = 0;
+static const char *kRetryCountPath = "/private/var/tmp/firefly-usbhci.retries";
 static UsbSetupReq gLastSetup;
 static BOOL gHaveSetup = NO;
 static uint8_t gCtrlResp[256];
@@ -216,6 +217,7 @@ static void prepareControlResponse(const UsbSetupReq *req) {
                 gCtrlRespLen = buildDeviceDescriptor(&gDevInfo, gCtrlResp);
             } else if (dt == 0x02) {
                 gEnumDone = 1;
+                unlink(kRetryCountPath);
                 memcpy(gCtrlResp, kConfigDesc, sizeof(kConfigDesc));
                 gCtrlRespLen = sizeof(kConfigDesc);
             } else if (dt == 0x03) {
@@ -325,9 +327,35 @@ static int gPort1ConnectAttempts = 0;
 static int gPort1ConnectedDone = 0;
 static int gSawPortStatus = 0;
 static int gDeviceEnumerated = 0;
-static int gWakeRetries = 0;
 static int gLastLoggedState = -1;
 static dispatch_source_t gPollTimer = nil;
+
+static volatile BOOL gRestarting = NO;
+static BOOL gWakeStarted = NO;
+
+static void restartForRetry(const char *reason, int maxRetries, BOOL countBudget) {
+    if (gEnumDone || gRestarting) return;
+    gRestarting = YES;
+    if (countBudget) {
+        int n = 0;
+        FILE *f = fopen(kRetryCountPath, "r");
+        if (f) { if (fscanf(f, "%d", &n) != 1) n = 0; fclose(f); }
+        if (n >= maxRetries) {
+            fprintf(stderr, "firefly-usbhci: retries exhausted (%d) reason=%s\n", n, reason);
+            fflush(stderr);
+            if (gPollTimer) { dispatch_source_cancel(gPollTimer); gPollTimer = nil; }
+            return;
+        }
+        f = fopen(kRetryCountPath, "w");
+        if (f) { fprintf(f, "%d\n", n + 1); fclose(f); }
+        fprintf(stderr, "firefly-usbhci: restarting bridge (retry %d/%d): %s\n", n + 1, maxRetries, reason);
+    } else {
+        fprintf(stderr, "firefly-usbhci: restarting bridge: %s\n", reason);
+    }
+    fflush(stderr);
+    [gController destroy];
+    _exit(75);
+}
 
 static BOOL isAllZeroSerial(const char *s) {
     if (!s || !s[0]) return YES;
@@ -355,6 +383,8 @@ static void triggerUsbForcePower(int val) {
 // Keep AppleUSBUserHCI out of kPowerStateSleep while port 1 enumerates: back-to-back
 // UsbForcePower(3) requests overlap the sleep transition so PortStatus/PortReset/DeviceCreate land powered.
 static void startWakeKeeper(void) {
+    if (gWakeStarted || gEnumDone || gRestarting) return;
+    gWakeStarted = YES;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         io_service_t svc = 0;
         for (int w = 0; w < 100 && !(svc = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("AppleUSBUserHCI"))); w++) usleep(50000);
@@ -362,14 +392,15 @@ static void startWakeKeeper(void) {
         uint64_t t0 = mach_absolute_time();
         mach_timebase_info_data_t tb; mach_timebase_info(&tb);
         int n = 0;
-        while (!gEnumDone) {
+        while (!gEnumDone && !gRestarting) {
             int val = 3;
             CFNumberRef num = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &val);
-            IORegistryEntrySetCFProperty(svc, CFSTR("UsbForcePower"), num);
+            kern_return_t kr = IORegistryEntrySetCFProperty(svc, CFSTR("UsbForcePower"), num);
             if (num) CFRelease(num);
             n++;
             uint64_t ms = (mach_absolute_time() - t0) * tb.numer / tb.denom / 1000000ull;
-            if (ms > 30000) break;
+            if (ms > 20000) break;
+            if (kr != KERN_SUCCESS) usleep(50000);
         }
         IOObjectRelease(svc);
         fprintf(stderr, "firefly-usbhci: wake-keeper done n=%d enumDone=%d\n", n, gEnumDone);
@@ -387,9 +418,11 @@ static void sendPortEvent(IOUSBHostControllerInterface *controller, uint32_t por
     };
     NSError *peErr = nil;
     BOOL ok = [controller enqueueInterrupt:&pe expedite:YES error:&peErr];
-    fprintf(stderr, "firefly-usbhci: [%s] PortEvent(%u) ctrl=0x%x d0=0x%x ok=%d err=%s\n",
-            tag, portNum, pe.control, pe.data0, ok ? 1 : 0, peErr ? peErr.localizedDescription.UTF8String : "none");
-    fflush(stderr);
+    if (!ok || peErr) {
+        fprintf(stderr, "firefly-usbhci: [%s] PortEvent(%u) ok=%d err=%s\n",
+                tag, portNum, ok ? 1 : 0, peErr ? peErr.localizedDescription.UTF8String : "none");
+        fflush(stderr);
+    }
 }
 
 static void sendPortEvent1(IOUSBHostControllerInterface *controller, const char *tag) {
@@ -421,22 +454,13 @@ static void connectPort1IfReady(IOUSBHostControllerInterface *controller, const 
         fflush(stderr);
     }
     gPort1ConnectAttempts++;
-    if (!gPort1ConnectedDone && gPort1ConnectAttempts >= 3 && psm.portState == IOUSBHostCIPortStateOff) {
-        // Kernel PortPowerOn was rejected while AppleUSBUserHCI was asleep; restart the bridge so ports power up cleanly.
-        fprintf(stderr, "firefly-usbhci: port 1 never powered by kernel (state=Off); restarting bridge\n");
-        fflush(stderr);
-        [gController destroy];
-        _exit(75);
-    }
-    if (!psm.powered) {
-        // Kernel port power domain starts in On (PowerOverrideOn) so it never issues PortPowerOn; self-power the SM.
-        if (gPort1ConnectAttempts >= 2 && controller.controllerStateMachine.controllerState != IOUSBHostCIControllerStateOff) {
-            psm.powered = YES;
-            fprintf(stderr, "firefly-usbhci: [%s] self-powered port 1 (portState=%u)\n", reason, (unsigned)psm.portState);
-            fflush(stderr);
-        } else {
-            return;
+    if (!gPort1ConnectedDone && (!psm.powered || psm.portState == IOUSBHostCIPortStateOff)) {
+        // Never self-power when the kernel skipped PortPowerOn (leaves SM in pState=0 and triggers
+        // PortStatus inspect-fail loops); restart the bridge so the kernel powers the ports cleanly.
+        if (gPort1ConnectAttempts >= 5) {
+            restartForRetry("port 1 not powered by kernel", 12, NO);
         }
+        return;
     }
     if (!gPort1ConnectedDone && gDevInfo.vid != 0) {
         if ((!gDevInfo.ready || isAllZeroSerial(gDevInfo.serial)) && gPort1ConnectAttempts < 12) {
@@ -460,9 +484,11 @@ static void connectPort1IfReady(IOUSBHostControllerInterface *controller, const 
 static void handleCommand(IOUSBHostControllerInterface *controller, IOUSBHostCIMessage command) {
     uint32_t t = msgType(&command);
     NSError *err = nil;
-    fprintf(stderr, "firefly-usbhci: cmd type=0x%x ctrl=0x%08x d0=0x%08x d1=0x%016llx\n",
-            t, command.control, command.data0, (unsigned long long)command.data1);
-    fflush(stderr);
+    if (t != IOUSBHostCIMessageTypeControllerStart && t != IOUSBHostCIMessageTypeControllerPause) {
+        fprintf(stderr, "firefly-usbhci: cmd type=0x%x ctrl=0x%08x d0=0x%08x d1=0x%016llx\n",
+                t, command.control, command.data0, (unsigned long long)command.data1);
+        fflush(stderr);
+    }
 
     if (t >= IOUSBHostCIMessageTypeControllerPowerOn && t <= IOUSBHostCIMessageTypeControllerFrameNumber) {
         IOUSBHostCIControllerStateMachine *csm = controller.controllerStateMachine;
@@ -491,12 +517,17 @@ static void handleCommand(IOUSBHostControllerInterface *controller, IOUSBHostCIM
                     (int)controller.controllerStateMachine.controllerState, psm ? (int)psm.portState : -1,
                     psm ? psm.powered : 0, psm ? psm.connected : 0, (long)err.code, err.localizedDescription.UTF8String);
             fflush(stderr);
+            if (psm && t == IOUSBHostCIMessageTypePortStatus && psm.portState == IOUSBHostCIPortStateOff && !gEnumDone) {
+                restartForRetry("PortStatus inspect failed with portState=Off", 12, NO);
+                return;
+            }
             if (psm) [psm respondToCommand:&command status:IOUSBHostCIMessageStatusBadArgument error:&err];
             return;
         }
         if (t == IOUSBHostCIMessageTypePortPowerOn) {
             psm.powered = YES;
             [psm respondToCommand:&command status:IOUSBHostCIMessageStatusSuccess error:&err];
+            startWakeKeeper();
             if (psm.portNumber == 1) {
                 dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 800LL * NSEC_PER_MSEC), controller.queue, ^{
                     connectPort1IfReady(controller, "after-PortPowerOn");
@@ -536,9 +567,6 @@ static void handleCommand(IOUSBHostControllerInterface *controller, IOUSBHostCIM
             if (t == IOUSBHostCIMessageTypePortStatus && psm.portNumber == 1 && gPort1ConnectedDone) {
                 gSawPortStatus = 1;
             }
-            fprintf(stderr, "firefly-usbhci: port resp t=0x%x p=%lu status=0x%x\n",
-                    t, (unsigned long)psm.portNumber, (unsigned)psm.portStatus);
-            fflush(stderr);
             [psm respondToCommand:&command status:IOUSBHostCIMessageStatusSuccess error:&err];
         }
         return;
@@ -745,7 +773,6 @@ int main(int argc, const char *argv[]) {
         fprintf(stderr, "firefly-usbhci: started AppleUSBUserHCI uuid=%s\n",
                 gController.uuid.UUIDString.UTF8String);
         fflush(stderr);
-        startWakeKeeper();
         gPollTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, q);
         dispatch_source_set_timer(gPollTimer,
                                   dispatch_time(DISPATCH_TIME_NOW, 300LL * NSEC_PER_MSEC),
@@ -754,6 +781,7 @@ int main(int argc, const char *argv[]) {
         __block int ticks = 0;
         dispatch_source_set_event_handler(gPollTimer, ^{
             ticks++;
+            if (ticks == 2 && !gWakeStarted) startWakeKeeper();
             if (!gPort1ConnectedDone || (!gSawPortStatus && ticks <= 12)) {
                 connectPort1IfReady(gController, "poll");
             } else {
@@ -762,25 +790,22 @@ int main(int argc, const char *argv[]) {
             }
         });
         dispatch_resume(gPollTimer);
-        // Kernel doorbells are only delivered reliably on a fresh bridge instance; retry a bounded number of times.
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 25LL * NSEC_PER_SEC), q, ^{
-            const char *cnt = "/private/var/tmp/firefly-usbhci.retries";
-            if (gEnumDone) { unlink(cnt); return; }
-            int n = 0;
-            FILE *f = fopen(cnt, "r");
-            if (f) { if (fscanf(f, "%d", &n) != 1) n = 0; fclose(f); }
-            if (n >= 8) { fprintf(stderr, "firefly-usbhci: enumeration retries exhausted\n"); fflush(stderr); return; }
-            f = fopen(cnt, "w");
-            if (f) { fprintf(f, "%d\n", n + 1); fclose(f); }
-            fprintf(stderr, "firefly-usbhci: enumeration incomplete after 25s; restarting bridge (retry %d)\n", n + 1);
-            fflush(stderr);
-            [gController destroy];
-            _exit(75);
+        // Kernel doorbells are only delivered reliably on a fresh bridge instance; retry up to 12 times.
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 12LL * NSEC_PER_SEC), q, ^{
+            if (gEnumDone) { unlink(kRetryCountPath); return; }
+            restartForRetry("enumeration incomplete after 12s", 12, YES);
         });
         dispatch_source_t epTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, q);
         dispatch_source_set_timer(epTimer, dispatch_time(DISPATCH_TIME_NOW, 500LL * NSEC_PER_MSEC),
                                   20LL * NSEC_PER_MSEC, 5LL * NSEC_PER_MSEC);
-        dispatch_source_set_event_handler(epTimer, ^{ if (gEndpoints.count) pollEndpoints(); });
+        __block int postEnumTicks = 0;
+        dispatch_source_set_event_handler(epTimer, ^{
+            if (gEndpoints.count) pollEndpoints();
+            if (gEnumDone && ++postEnumTicks >= 150) {
+                // Stop 20 ms polling 3s after configuration descriptor exchange so idle CPU drops to 0%.
+                dispatch_source_cancel(epTimer);
+            }
+        });
         dispatch_resume(epTimer);
         dispatch_main();
     }
