@@ -428,7 +428,7 @@ if "desktop/setup.sh" in setup_map:
         "for dom in user/0 user/202 gui/501; do",
         "  /bin/launchctl disable \"$dom/com.apple.contactsd\" 2>/dev/null || true",
         "done",
-        "for gsvc in com.apple.dprivacyd com.apple.SoftwareUpdateNotificationManager com.apple.chronod com.apple.siriknowledged com.apple.networkserviceproxy com.apple.assistantd com.apple.corespeechd com.apple.siriinferenced com.apple.siriactionsd com.apple.BiomeAgent com.apple.homed com.apple.coreservices.useractivityd com.apple.AppSSOAgent com.apple.CoreLocationAgent com.apple.KeyboardSetupAssistant; do",
+        "for gsvc in com.apple.dprivacyd com.apple.SoftwareUpdateNotificationManager com.apple.chronod com.apple.siriknowledged com.apple.networkserviceproxy com.apple.assistantd com.apple.corespeechd com.apple.siriinferenced com.apple.siriactionsd com.apple.BiomeAgent com.apple.homed com.apple.coreservices.useractivityd com.apple.AppSSOAgent com.apple.CoreLocationAgent com.apple.KeyboardSetupAssistant com.apple.metadata.mdwrite; do",
         "  /bin/launchctl disable \"gui/501/$gsvc\" 2>/dev/null || true",
         "done",
         "if [ -d /Applications/Safari.app ] && [ -f /Users/unixnu/Library/Preferences/com.apple.dock.plist ] && [ -x /usr/bin/python3 ]; then",

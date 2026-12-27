@@ -613,6 +613,9 @@ struct CsOutput {
   uint64_t statusWaitSyncPtr;
   uint32_t statusWaitSyncValue, statusScoreboards, statusBlockedReason, statusWaitSyncValueHi, reserved2[6], fault, fatal;
   uint64_t faultInfo, fatalInfo;
+  uint32_t reserved3[10];
+  uint32_t heapVtStart, heapVtEnd, reserved4, heapFragEnd;
+  uint64_t heapAddress;
 };
 struct CsgInput {
   uint32_t req, ackIrqMask, doorbellReq, csIrqAck, reserved1[4];
@@ -626,7 +629,7 @@ struct RingInput { uint64_t insert, extract; };         // page 0 of the queue's
 struct RingOutput { uint64_t extract; uint32_t active; };  // page 1
 
 enum : uint32_t {
-  kCsStateMask = 7, kCsStateStart = 1, kCsExtractEvent = 1u << 4, kCsIdleSyncWait = 1u << 8, kCsIdleEmpty = 1u << 10,
+  kCsStateMask = 7, kCsStateStart = 1, kCsExtractEvent = 1u << 4, kCsIdleSyncWait = 1u << 8, kCsIdleEmpty = 1u << 10, kCsTilerOom = 1u << 26,
   kCsgStateMask = 7, kCsgStateTerminate = 0, kCsgStateStart = 1, kCsgStateSuspend = 2, kCsgStateResume = 3, kCsgEndpointConfig = 1u << 4,
 };
 
@@ -1403,7 +1406,7 @@ struct Heap {
   bool used;
   Ctx *ctx;
   void *owner;
-  uint32_t chunkSize, chunkCount, maxChunks;
+  uint32_t chunkSize, chunkCount, chunkCap, maxChunks;
   Bo **chunks;
   uint64_t *chunkVa;
   uint64_t ctxVa;
@@ -1430,8 +1433,8 @@ void heapFree(Heap &h) {
     vmUnmap(h.ctx->pt, h.chunkVa[i], h.chunks[i]->size);
     boRelease(h.chunks[i]);
   }
-  if (h.chunks) IODelete(h.chunks, Bo *, h.chunkCount);
-  if (h.chunkVa) IODeleteData(h.chunkVa, uint64_t, h.chunkCount);
+  if (h.chunks) IODelete(h.chunks, Bo *, h.chunkCap ? h.chunkCap : h.chunkCount);
+  if (h.chunkVa) IODeleteData(h.chunkVa, uint64_t, h.chunkCap ? h.chunkCap : h.chunkCount);
   memset(&h, 0, sizeof h);
 }
 
@@ -1480,8 +1483,11 @@ int heapCreate(Ctx &c, uint32_t initialChunks, uint32_t chunkSize, uint32_t maxC
   Heap &h = gHeap[slot];
   memset(&h, 0, sizeof h);
   h.ctx = &c; h.owner = owner; h.chunkSize = chunkSize; h.maxChunks = maxChunks;
-  h.chunks = IONewZero(Bo *, initialChunks);
-  h.chunkVa = IONewZeroData(uint64_t, initialChunks);
+  uint32_t cap = maxChunks < 64u ? maxChunks : 64u;
+  if (cap < initialChunks) cap = initialChunks;
+  h.chunkCap = cap;
+  h.chunks = IONewZero(Bo *, cap);
+  h.chunkVa = IONewZeroData(uint64_t, cap);
   h.used = true;
   if (!h.chunks || !h.chunkVa) { h.chunkCount = initialChunks; heapFree(h); return -1; }
   h.chunkCount = initialChunks;
@@ -1507,6 +1513,49 @@ int heapCreate(Ctx &c, uint32_t initialChunks, uint32_t chunkSize, uint32_t maxC
   printf("mali: tiler heap %u in address space %u: %u chunks of %#x at %#llx.. (head %#llx), context at %#llx\n", slot, c.as, initialChunks, chunkSize,
          static_cast<unsigned long long>(h.chunkVa[0]), static_cast<unsigned long long>(previous), static_cast<unsigned long long>(h.ctxVa));
   return static_cast<int>(slot);
+}
+
+// Grow a tiler heap by one chunk in response to CSF CS_TILER_OOM (Panthor panthor_heap_grow).
+// Encodes the new chunk VA with (chunkSize >> 12) in the low 12 bits per Mali CSF ABI.
+// Returns 0 with *newChunkVa = 0 when capped/OOM so firmware waits for fragment reclaim.
+int heapGrow(Ctx &c, uint64_t ctxVa, uint32_t inFlight, uint32_t pendFrag, uint64_t *newChunkVa) {
+  *newChunkVa = 0;
+  for (unsigned i = 0; i < kMaxHeaps; ++i) {
+    Heap &h = gHeap[i];
+    if (!h.used || h.ctx != &c || h.ctxVa != ctxVa) continue;
+    const uint32_t growCap = (h.chunkCap < 24u) ? h.chunkCap : 24u;
+    if (h.chunkCount >= growCap) {
+      static unsigned capLogs;
+      if (capLogs < 16) {
+        ++capLogs;
+        printf("mali: tiler heap %u at cap %u/%u (max=%u, inFlight=%u pendFrag=%u)\n",
+               i, h.chunkCount, growCap, h.maxChunks, inFlight, pendFrag);
+      }
+      return 0;
+    }
+    Bo *bo = boCreate(h.chunkSize, nullptr);
+    if (!bo) return 0;
+    const uint64_t va = ctxKernelVaAligned(c, h.chunkSize, h.chunkSize >= 0x200000 ? 0x200000 : 0x1000);
+    if (!ctxMapKernelBo(c, bo, va, kLeafCached)) {
+      boRelease(bo);
+      return 0;
+    }
+    memset(bo->kva, 0, 64);   // single unlinked chunk header (next = 0)
+    __asm__ volatile("dsb sy" ::: "memory");
+    h.chunks[h.chunkCount] = bo;
+    h.chunkVa[h.chunkCount] = va;
+    ++h.chunkCount;
+    *newChunkVa = (va & ~0xfffull) | (h.chunkSize >> 12);
+    static unsigned growLogs;
+    if (growLogs < 32) {
+      ++growLogs;
+      printf("mali: tiler heap %u grew to %u/%u chunks (+%#x at %#llx, inFlight=%u pendFrag=%u)\n",
+             i, h.chunkCount, growCap, h.chunkSize,
+             static_cast<unsigned long long>(va), inFlight, pendFrag);
+    }
+    return 1;
+  }
+  return -1;
 }
 
 // Per-Group MCU shared-region mapping (0x04400000..0x08000000: 240 groups * 256 KiB = 60 MiB):
@@ -1806,7 +1855,7 @@ retry_prog:
   // cs_slot_prog_locked() for every queue, then csg_slot_prog_locked()
   unsigned mask = 0;
   const uint32_t csMask = kCsIdleSyncWait | kCsIdleEmpty | kCsStateMask | kCsExtractEvent;
-  constexpr uint32_t kCsEvtAckMask = (1u << 27) | (1u << 30) | (1u << 31);
+  constexpr uint32_t kCsEvtAckMask = kCsTilerOom | (1u << 27) | (1u << 30) | (1u << 31);
   for (unsigned q = 0; q < queues; ++q) {
     CsView c;
     if (!csView(s, q, c)) { printf("mali: group: stream %u interface outside the shared section\n", q); return false; }
@@ -2519,12 +2568,64 @@ inline uint64_t cntvct() {
   return v;
 }
 
+// Service pending CSF CS_TILER_OOM events (Panthor group_process_tiler_oom).
+// Returns true ONLY when a new chunk was actually allocated (prevents storming
+// or masking real stalls when capped at growCap).
+bool gpuTilerOomScan() {
+  static uint64_t lastNullOom[kMaxGroups][kMaxQueues];
+  bool grew = false;
+  for (unsigned slot = 0; slot < kMaxGroups; ++slot) {
+    Group *g = gSlotGroup[slot];
+    if (!g || !g->ctx) continue;
+    SlotView s;
+    if (!slotView(slot, s)) continue;
+    for (unsigned q = 0; q < g->queues && q < kMaxQueues; ++q) {
+      CsView c;
+      if (!csView(s, q, c)) continue;
+      const uint32_t ack = c.out->ack;
+      if (((ack ^ c.in->req) & kCsTilerOom) == 0) continue;
+      const uint64_t heapVa = c.out->heapAddress;
+      const uint32_t vtStart = c.out->heapVtStart;
+      const uint32_t vtEnd = c.out->heapVtEnd;
+      const uint32_t fragEnd = c.out->heapFragEnd;
+      uint64_t newChunkVa = 0;
+      const bool validOom = (fragEnd <= vtEnd && vtEnd < vtStart);
+      int gr = 0;
+      if (validOom)
+        gr = heapGrow(*g->ctx, heapVa, vtStart - fragEnd, vtEnd - fragEnd, &newChunkVa);
+      if (gr <= 0) {
+        if (!gCallStatFreq) __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(gCallStatFreq));
+        const uint64_t now = cntvct();
+        if (lastNullOom[slot][q] && now - lastNullOom[slot][q] < gCallStatFreq / 10)
+          continue;
+        lastNullOom[slot][q] = now;
+      } else {
+        grew = true;
+      }
+      c.in->heapStart = newChunkVa;
+      c.in->heapEnd = newChunkVa;
+      c.in->req = (c.in->req & ~kCsTilerOom) | (ack & kCsTilerOom);
+      s.in->doorbellReq = (s.in->doorbellReq & ~(1u << q)) | ((~s.out->doorbellAck) & (1u << q));
+      __asm__ volatile("dsb sy" ::: "memory");
+      ringGlobalDoorbell(slot);
+    }
+  }
+  return grew;
+}
+
 // A group in a slot with jobs that do not finish: the user side polls the syncobj without telling us, so the driver looks for itself, at most once a
 // second, on any call. Says where the group stands (slot, address space, per queue: jobs done / given, ring extract / insert, what the firmware reports).
 void gpuStallScan() {
   static uint64_t last, since[kMaxGroupObjs], reported[kMaxGroupObjs];
   static uint64_t lastDone[kMaxGroupObjs][8];
   static unsigned shown;
+  if (gpuTilerOomScan()) {
+    // Any group receiving a tiler heap chunk gets a fresh stall grace window.
+    if (!gCallStatFreq) __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(gCallStatFreq));
+    const uint64_t tnow = cntvct();
+    for (unsigned i = 0; i < kMaxGroupObjs; ++i)
+      if (since[i]) since[i] = tnow;
+  }
   if (shown >= 60) return;
   if (!gCallStatFreq) __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(gCallStatFreq));
   const uint64_t now = cntvct();
@@ -2577,7 +2678,8 @@ void gpuStallScan() {
              static_cast<unsigned long long>(ro->extract), static_cast<unsigned long long>(ri->insert), ro->active, c.in->req, c.out->ack,
              static_cast<unsigned long long>(c.out->statusCmdPtr), c.out->statusBlockedReason, c.out->statusWait, c.out->fault, c.out->fatal);
     }
-    printf("mali: STALL   mmu AS%u: fault status %#x, status %#x; job irq raw %#x, mcu %u\n", g->ctx ? g->ctx->as : 0u, g->ctx ? gpu(asReg(g->ctx->as, kAsFaultStatus)) : 0u,
+    printf("mali: STALL   mmu AS%u: fault status %#x, status %#x; job irq raw %#x, mcu %u\n",
+           g->ctx ? g->ctx->as : 0u, g->ctx ? gpu(asReg(g->ctx->as, kAsFaultStatus)) : 0u,
            g->ctx ? gpu(asReg(g->ctx->as, kAsStatus)) : 0u, gpu(kJobIntRaw), gpu(kMcuStatus));
     since[idx] = 0; reported[idx] = 0;
     (void)gpuHardRecover("gpuStallScan");
