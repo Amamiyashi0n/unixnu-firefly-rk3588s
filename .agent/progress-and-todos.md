@@ -169,3 +169,27 @@
   3. **9 应用高并发瞬时 jetsam**：同时冷启 9 款应用时会触发部分后台代理 `rv=0x9` 回收并动用 `116–192M` swap。
   4. **`QuickTime Player` `verify_swap` 日志**：视频播放期间内核仍输出 `AppleCLCD: verify_swap failed` 重复日志（视觉画面正常出帧）。
   5. **生态与实体外设边界**：`Photos` 空图库、Apple 私有云/iCloud/Siri/Location 服务、及实体 USB U 盘/MicroSD/SATA 盘插接实测待后续按需推进。
+
+## Probes 367–374：根治 `bluetoothd` XPC 泄漏、`WebKit.GPU` `replay.rs:123` panic 与 HTML5 视频 `IOSurface` 死锁（`-1.90 GiB` wired / `-89%` `VTDecoder`，kernel v313 不变）
+- **核心修复**：
+  - **`firefly-wifi-xpc-stub.m`（Probe 367）**：改为对端进程作用域（仅向 `bluetoothd` 返回 `@[@"en1"]` 与 `power=1`），消除 `bluetoothd` 11s `ReTry Timer` 泄漏；冷启动 `state = running, runs = 1`，全轮验证期间 `bluetoothd` 稳定 `14.9–15.6 MB` RSS / `0.0%` 泄漏（前序 Probes 367–374 footprint 平坦 `6,449–6,593 KB`）。
+  - **`platform/drivers/core/Mali/patches/bridge-macos-atcall-and-panic-loc.patch`（Probes 368–370）**：在 `bridge-macos/src/NativeMetalObjects.rs` 增加 `Once` panic 位置钩子并将 `flow_bits()` 默认值 `7 -> 6`，重编 `libnative_metal_bridge_pac.a`（`38,176,712 B`）。同时定位 `NativeMaliMetalPlugin.mm` 硬编码 `setenv("NATIVE_METAL_FLOW", "7", 0)` 覆盖了 Rust 默认值，引发 `com.apple.WebKit.GPU` 下 `replay.rs:123:19` panic。
+  - **`platform/drivers/core/Mali/patches/native-mali-plugin-atcall-and-telemetry.patch`（Probe 374）**：将 `NATIVE_METAL_FLOW=6`（`AtCall`）精准作用域限定于 `com.apple.WebKit.GPU`（`WindowServer` 等保持 `7` `Worker`），并在 `statusThread` 补充 `N no-copy` / `PE` 遥测行输出。
+  - **`platform/drivers/core/Mali/patches/native-metal-frontend-no-surface-usecount.patch`（Probes 372–374）**：定位 `CA::Render::Surface` 缓存 `NBTexture` 与 `CAImageQueue` 等待 `useCount==0` 回收视频帧形成循环死锁（`surface 203/541` 卡死，导致所有 H.264/HEVC HTML5 视频每秒泄漏 `40–50` 个 `IOSurface`、`1.85–2.35 GiB` 并触发 jetsam 风暴）。修复为仅对多平面 YCbCr 视频格式（`'420v'/'420f'/'x420'/'xf20'/'422v'/'422f'`）在 `-countUse` 中跳过 `IOSurfaceIncrementUseCount`（保留 `WindowServer` 单平面 BGRA 计数）。
+- **实机验证 (`sequoia-probe-374.img`, `sha256=406c469e592cbcd1516f08c9850473c66736ae3820ebbc6081479d0fade6b4a1`)**：
+  - **干净冷启动空闲基线**：`vm.page_wire_count = 79,487`、`kern.memorystatus_level = 65%`、`swap = 0.00M`、GPU `310 MHz / 0% / 0 mW / 39.7°C`、`WindowServer` `0.2%` CPU / `172 MB`、`Finder`/`Dock`/`Wallpaper*`/`VTDecoder`/`FireflyStatusBar`/`bluetoothd` 均 `0.0%` CPU，`wifixpcstub runs = 1`。
+  - **正版 Apple `Safari 26.6.1` 打开 `https://github.com/`（60s，`v374_github.png` 视觉确认清晰渲染首页与 hero 视频）**：
+    - `panics = 0`、`stalls = 0`、`watermarks = 0`；
+    - `VTDecoderXPCService` 峰值由 `1,950–2,352 MB` 暴降至 **`233.8 MB`（`-89%`）**；
+    - `WindowServer` 峰值由 `2,022–2,181 MB` 暴降至 **`316.6 MB`（`-85%`）**，退出 Safari 4s 后立即回落至 **`158.5 MB` / `0.0%` CPU**；
+    - `Pages wired down` 由 `223,876` 暴降至 **`102,968`（`-1.90 GiB`）**、`memorystatus 52%`（原 `7%`）、**`swap = 0.00M`**（原 `263 MB`）；
+    - `surface 68/113` 实时回收、`imports held 14 45M`、`PE warn 0 crit 0 freed 0`；
+    - 30s `H.264 640x360` `'420v'` HTML5 `<video>`：`WindowServer` RSS 平坦 `159.9 -> 171.5 MB`、`VTDecoder` 平坦 `96.6 -> 96.7 MB`、`memorystatus 57%`、`0.00M` swap。
+  - **基准与系统体检**：`mali-vk-bench`（UID 501 无覆盖）`ALL_MALI_VULKAN_ACCELERATION_CHECKS_PASSED`（`dlopen 1 ms`、`READY 160 ms`、计算 `443.4 µs`、1080p **`2,260.5 FPS`**、YCbCr **`110.6 / 115.5 FPS`**）；`firefly-audio-bench` 三设备零 underrun/overrun；`8/8 system_profiler` 全 `rc=0`（`2–4s`）；防火墙 `State = 1`；`HTTPS=200 (0.96s)`；`1.1.1.1` Ping `3/3 (0.0% loss, min 2.938 ms)`；`verify --quick` `QUICK_HARDWARE_CHECK_PASSED`（`soc=41.6°C`、`fan 60/255`、`throttle_steps=0`、`0` USB 错误、TRNG FIPS-140-2 OK）。
+- **最新诚实遗留缺口清单（更新于 Probe 374）**：
+  1. **Apple `Maps` 重 3D 渲染突发触发 `tiler heap` `24/24` 上限死锁（P0/P1）**：`Maps` 在高细节 3D 球体单帧突发时将 `tiler heap` 扩至 `24/24`（`48 MiB`, `inFlight=1 pendFrag=0`），触发 `Mali.cpp` `CS_TILER_OOM` 空返重放（100ms 周期）并占满 Mali-G610 Tiler，导致 `WindowServer` `fence gave up` → `852 MHz / 100%` busy → 黑屏/`adb` 饿死（Probe 360 亦曾命中 `at cap 24/24`，属既有限制而非 `367–374` 回归；且若 `Maps` 留在 `TALAppsToRelaunchAtLogin` 中会导致每次重启自动复现，已清除 `ByHost/com.apple.loginwindow.*.plist` 并关闭 `TALLogoutSavesState`）。后续需排查 PanVK `tiler_oom_handler` / `Mali.cpp` `growCap` 与 `CS_TILER_OOM` 零返调度逻辑。
+  2. **`org.unixnu.firefly.usbhci` 启动期单次重试（低风险）**：`launchctl list` 记录 `usbhci` 单次 `Status=75` 后已由 `launchd` 拉起稳定运行（`SPUSBDataType` `rc=0` / `2s` 正常）。
+  3. **用户态默认动态壁纸驻留（可选优化）**：用户配置仍保留 Sequoia 动态视频壁纸，空闲 `0.0%` CPU 但 `WallpaperVideoExtension` + `VTDecoderXPCService` 常驻约 `~150 MB` RSS；手动切换静态壁纸可进一步释放内存。
+  4. **`QuickTime Player` `verify_swap` 内核日志（视觉正常）**：播放视频期间内核偶发重复打印 `AppleCLCD: verify_swap failed`（出帧正常）。
+  5. **高并发瞬时 jetsam**：同时冷启 9+ 款大型应用时仍会触发后台代理 `rv=0x9` 回收并动用 `116–192M` swap。
+  6. **Apple 私有生态与实体外设边界**：`Photos` 空图库、iCloud/Siri/Location 等 Apple 私有云服务、以及实体 USB U 盘/MicroSD/SATA 盘与 2.4 GHz 接收器插接实测待按需推进。

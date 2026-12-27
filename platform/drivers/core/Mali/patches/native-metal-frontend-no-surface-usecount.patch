@@ -1,0 +1,24 @@
+--- a/plugin-macos/NativeBridgeMetalFrontend.mm
++++ b/plugin-macos/NativeBridgeMetalFrontend.mm
+@@ -1089,7 +1089,14 @@
+ - (void)countUse;
+ @end
+-// The render server counts the surfaces it textures in use while the textures live (countUse).
++// Keep IOSurfaceIncrementUseCount for single-plane BGRA surfaces in WindowServer,
++// but skip it for multi-plane YCbCr video surfaces ('420v'/'x420'/etc.):
++// CA::Render::Surface caches NBTextures while CAImageQueue waits for useCount==0
++// to recycle video frames, forming a deadlock (1000+ leaked IOSurfaces / 2.3 GiB).
+ static const bool gCountsSurfaceUse=nativeIsRenderServer();
++static inline bool isYCbCrVideoSurface(IOSurfaceRef s) {
++ if(!s || IOSurfaceGetPlaneCount(s)<2)return false;
++ const uint32_t fmt=IOSurfaceGetPixelFormat(s);
++ return fmt==0x34323076 || fmt==0x34323066 || fmt==0x78343230 ||
++        fmt==0x78663230 || fmt==0x34323276 || fmt==0x34323266;
++}
+@@ -1412,7 +1419,7 @@
+  // What it was made of (a viewed texture, a buffer, a heap) may be discarded now: the age timer runs again if that waits for it.
+  if(_parent || _parentHeap || _buffer)armPurgeAge();
+ }
+-- (void)countUse {if(_surface && !_counted && gCountsSurfaceUse){IOSurfaceIncrementUseCount(_surface);_counted=YES;}}
++- (void)countUse {if(_surface && !_counted && gCountsSurfaceUse && !isYCbCrVideoSurface(_surface)){IOSurfaceIncrementUseCount(_surface);_counted=YES;}}
+ - (MTLTextureType)textureType {return (MTLTextureType)_descriptor.type;}
