@@ -129,3 +129,27 @@
 - 根因: AppleUSBUserHCI 默认进入 kPowerStateSleep, Sleep 下内核以 `serviceState 0` 拒绝命令; 另外内核对 ep0 的门铃只在"新启动的桥实例"上可靠送达。
 - 修复 (纯用户态 `firefly-usbhci`): `UsbForcePower=3` 有界唤醒保持器 (30 s)、端口未上电则重启桥、端点表以命令里的设备/端点地址为键、20 ms 合成门铃轮询、启动 25 s 内未枚举完成则重启桥 (最多 8 次, 成功后清除计数)。
 - 验证: 冷启动后 `SPUSBDataType` 列出 Realtek 802.11ac NIC (0x0bda:0xc820, 高速, 500 mA), 其余 7 个 system_profiler 域正常, doctor 16/16。
+
+## Probes 361–364：PanVK 大 BO 共享缓存（`-1.30 GiB` wired）、compact handle table 与 TWOLEVEL Metal/IOGPU 链接 (kernel v313 不变)
+- **根因定位 (`sequoia-probe-361`/`362.img`)**：通过临时 `[bo+]`/`[bo-h]` 诊断（已在 `364` 中完全撤回并重编干净 `libdrm.a`）实锤 RK3588S Mali-G610 MC4 稀疏 `shader_present = 0x50005`（cores 0, 2, 16, 18 -> `core_id_range = 19`）使溢出着色器申请 `19 × 2 MiB = 38,912 KiB` 与 `19 × 4 MiB = 77,824 KiB` TLS BO（`NO_MMAP`）；而 `panvk_mempool.c` 原仅按数量（`PANVK_BO_POOL_MAX_FREE = 1024`）封顶，导致数十个每命令缓冲 `VkCommandPool` 长期囤积 `36+` 个 `38–76 MiB` BO（`WindowServer` 占 `1.54–2.32 GiB`，`WebKit.GPU` 达 `951 MB` 并崩溃）。
+- **核心修复**（补丁已持久化归档）：
+  - `platform/drivers/core/Mali/patches/mesa-panvk-big-bo-pool-cap.patch`：`PANVK_BO_POOL_MAX_FREE 1024 -> 256`、`PANVK_BO_POOL_MAX_CACHED_BYTES = 2 MiB`，新增设备级 2 槽共享大 BO 缓存（`PANVK_GLOBAL_BIG_SLOTS = 2`，按 `(dev, create_flags)` 最佳匹配复用、最小槽淘汰，并在 `panvk_vX_device.c` 销毁/错误路径调用 `panvk_global_big_bo_cleanup`）。
+  - `platform/drivers/core/Mali/patches/metal2vulkan-compact-handle-table.patch`：`SEARCH_STEPS 16 -> 12`（`TABLE_CAPACITY 65,536 -> 4,096`）、`MOST_DESCRIPTORS 1<<16 -> 1<<13`。重编 `libnative_metal_bridge_pac.a`（6 处 `_nmb_pac_*` 符号重命名）。
+  - **真 TWOLEVEL 链接修复**：在 `sequoia-probe-364.img` 中使用匹配 Sequoia 路径的 `Metal.framework` / `IOGPU.framework` stub dylibs 去除 `-undefined dynamic_lookup` 并 strip 重链 `NativeMaliMetal`（`26,787,520 B`, `cdhash=8d9c6d0d1a9953a8f9d012306d3bb9d2b2b64796`），修复无 `DYLD` 覆盖时 `MTLCreateSystemDefaultDevice()` 返回 `nil`；干净重链 `libvulkan_panfrost.dylib`（`15,353,816 B`, `0` 扁平查表, `cdhash=1d2020e98bca8b6fc17963209e916c3592a7de62`）。
+  - 清理 `loginwindow` 自动重开项（此前 `TALAppsToRelaunchAtLogin` 仍含 `Maps`/`Photos`），消除开机自动拉起 `Maps` 引发的 GPU 恢复风暴。
+- **实机验证 (`sequoia-probe-364.img`, `sha256=cf7969af36be48c46e3e44813d3873ca3ff44f04774aa9d07af3d56ce3e8df1c`)**：
+  - **内存水位暴降 `-1.09` to `-1.30 GiB`**：`loginwindow`/桌面空闲 `vm.page_wire_count` 从 `139,821–154,287` (`2.13–2.35 GiB`, `32–45%`) 降至 `67,960–85,252` (`1.04–1.30 GiB`, `63–71%`, `0.00M` swap)；待机功耗 `75 mW` / `45.3°C` / `WindowServer 0.0% CPU`。
+  - **`mali-vk-bench`（UID 501 无环境变量覆盖）**：`ALL_MALI_VULKAN_ACCELERATION_CHECKS_PASSED`（`dlopen PanVK OK (1 ms)`、`READY 172 ms`、计算 `270.3 µs`、1080p 图形 `1,261.1–1,911.2 FPS`、YCbCr `101.6–118.3 FPS`）。
+  - **系统体检与硬件回归**：8/8 `system_profiler` 域全部 `rc=0`（`2.00–3.51s`，`SPUSBDataType` `14` 行）；防火墙 `State = 1`；`HTTPS=200 (0.249s)`；`mdwrite` 已不存在；`firefly-audio-bench` 三设备全绿（`underruns=0`, `overruns=0`）；`verify --quick` `QUICK_HARDWARE_CHECK_PASSED`（`0` USB 错误、`0` 热降频、TRNG FIPS-140-2 OK）。
+  - **真实应用视觉核验**：
+    - `v364_clean_idle.png`：Sequoia 桌面与顶栏（`Wi-Fi 5G -45dBm`）清晰，零 `STALL` / 零 `RECOVER`。
+    - `v364_safari_settled.png`：正版 Apple `Safari 26.6.1` 打开 5 标签（含 `apple.com` / `wikipedia.org/wiki/Rockchip` / `github.com`），`github.com` 顶部导航/彩条/PR 卡片清晰，`WebKit.GPU` 初始峰值由 `951 MB` 降至 `98 MB`、`vm.swapusage = 0.00M`、`kern.memorystatus_level = 52–56%`。
+    - `v364_8apps.png`：9 款原生应用（Safari + Terminal + Calculator + Calendar + Notes + Reminders + Activity Monitor + TextEdit + Preview）并发正常渲染、零 `STALL` / 零 `RECOVER`（`vm.page_wire_count = 91,893`, `61%`）。
+    - `v364_qt.png`：`QuickTime Player` 720p H.264+AAC 彩条/渐变/数字 `0` 与 TCC 毛玻璃弹窗叠加渲染清晰。
+- **诚实遗留缺口清单**：
+  1. **`Maps` (`ClipDistance` + `fatal 0x49` 恢复风暴)**：Apple `Maps` 触发 `Unsupported(ClipDistance)` 与 `CS_FATAL 0x49`（`CS_INSTR_INVALID`）-> `STALL` -> `RECOVER` 级联影响 `WindowServer` 黑屏；已从 `TALAppsToRelaunchAtLogin` 移除，`Maps` 暂不可用于日常导航。
+  2. **`WebKit.GPU` 偶发重启与重页峰值**：多标签长期打开 `github.com` 动态页时记录到 `rv=0x5` (SIGTRAP) 与 `rv=0xb` (SIGSEGV) 自动拉起，以及重负载 `github.com` 下峰值 `470 MB` / `168%` CPU（`apple.com` 等普通页正常）。
+  3. **9 应用高并发瞬时 jetsam**：同时冷启 9 款应用时 `remindd`/`sysmond`/`storagekitd`/`ScreenTimeAgent`/`appleaccountd` 发生 `rv=0x9` 回收，并动用 `116–192M` swap。
+  4. **`QuickTime Player` `verify_swap` 日志**：播放期间内核出现 `AppleCLCD: verify_swap failed` 重复日志（视觉画面仍正常出帧）。
+  5. **`bluetoothd` 缓慢内存增长**：因缺少 `airportd`/`corewlan-xpc` 每 `10.7 s` 重试，实测 footprint `6,625 KB (1m44s) -> 7,057 KB (7m38s)`（不可禁用，否则拖垮 `coreaudiod`）。
+  6. **原生边界限制**：`Photos` 空图库、`geod` 至 `17.253.*` 超时、部分 iCloud/Apple 私有生态服务与实体 USB U 盘/MicroSD/SATA 盘插接实测待后续按需推进。

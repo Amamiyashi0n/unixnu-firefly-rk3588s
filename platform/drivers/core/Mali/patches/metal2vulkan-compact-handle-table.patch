@@ -1,0 +1,22 @@
+--- a/crates/metal2vulkan/src/memory/handles.rs
++++ b/crates/metal2vulkan/src/memory/handles.rs
+@@ -509,7 +509,7 @@ const _: () = assert!(
+ const _: () = assert!(TABLE_CAPACITY <= 1 << HANDLE_ENTRY.count_ones());
+ 
+ /// Unrolled steps of the handle-table search.
+-pub const SEARCH_STEPS: u32 = 16;
++pub const SEARCH_STEPS: u32 = 12;
+ /// The most entries (the null entry included) the search covers.
+ pub const TABLE_CAPACITY: u32 = 1 << SEARCH_STEPS;
+ 
+--- a/crates/metal2vulkan-runtime/src/descriptor_arena.rs
++++ b/crates/metal2vulkan-runtime/src/descriptor_arena.rs
+@@ -44,7 +44,7 @@
+ //  - `size_of::<VkDescriptorPool>()` is unrelated to pool memory; the pool's room is a separate
+ //    book entry.
+ /// The most descriptors a pool is opened for, unless one set needs more.
+-pub(super) const MOST_DESCRIPTORS: u64 = 1 << 16;
++pub(super) const MOST_DESCRIPTORS: u64 = 1 << 13;
+ 
+ /// What one set of a layout takes from a pool: its descriptors by type (each binding's whole
+ /// count) and the pool flags its layout needs.
