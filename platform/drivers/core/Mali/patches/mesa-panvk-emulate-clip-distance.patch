@@ -1,0 +1,255 @@
+diff --git a/src/panfrost/vulkan/panvk_vX_physical_device.c b/src/panfrost/vulkan/panvk_vX_physical_device.c
+index 016811f..a3e1312 100644
+--- a/src/panfrost/vulkan/panvk_vX_physical_device.c
++++ b/src/panfrost/vulkan/panvk_vX_physical_device.c
+@@ -320,7 +324,7 @@ panvk_per_arch(get_physical_device_features)(
+       .shaderSampledImageArrayDynamicIndexing = true,
+       .shaderStorageBufferArrayDynamicIndexing = true,
+       .shaderStorageImageArrayDynamicIndexing = true,
+-      .shaderClipDistance = false,
++      .shaderClipDistance = PAN_ARCH >= 10,
+       .shaderCullDistance = false,
+       .shaderFloat64 = false,
+       .shaderInt64 = true,
+@@ -902,9 +917,9 @@ panvk_per_arch(get_physical_device_properties)(
+          PAN_ARCH >= 10 && device->kmod.dev->props.gpu_can_query_timestamp,
+       .timestampPeriod =
+          PAN_ARCH >= 10 ? panvk_get_gpu_system_timestamp_period(device) : 0,
+-      .maxClipDistances = 0,
++      .maxClipDistances = PAN_ARCH >= 10 ? 8 : 0,
+       .maxCullDistances = 0,
+-      .maxCombinedClipAndCullDistances = 0,
++      .maxCombinedClipAndCullDistances = PAN_ARCH >= 10 ? 8 : 0,
+       .discreteQueuePriorities = 2,
+       .pointSizeRange = {pointSizeRangeMin, pointSizeRangeMax},
+       .lineWidthRange = {0.0, 7.9921875},
+diff --git a/src/panfrost/vulkan/panvk_vX_shader.c b/src/panfrost/vulkan/panvk_vX_shader.c
+index b86f8a6..29d9f8d 100644
+--- a/src/panfrost/vulkan/panvk_vX_shader.c
++++ b/src/panfrost/vulkan/panvk_vX_shader.c
+@@ -1601,6 +1601,203 @@ panvk_per_arch(create_shader_from_binary)(struct panvk_device *dev,
+    return result;
+ }
+ 
++#if PAN_ARCH >= 10
++static void
++panvk_emulate_clip_distance(nir_shader *vs, nir_shader *fs)
++{
++   nir_variable *clip_vars[4] = {0};
++   unsigned clip_bases[4] = {0};
++   unsigned clip_var_count = 0;
++   unsigned clip_count = 0;
++
++   nir_foreach_shader_out_variable(var, vs) {
++      if (var->data.location != VARYING_SLOT_CLIP_DIST0 &&
++          var->data.location != VARYING_SLOT_CLIP_DIST1)
++         continue;
++      unsigned base = (var->data.location == VARYING_SLOT_CLIP_DIST1 ? 4 : 0) +
++                      var->data.location_frac;
++      if (clip_var_count < ARRAY_SIZE(clip_vars)) {
++         clip_vars[clip_var_count] = var;
++         clip_bases[clip_var_count] = base;
++         clip_var_count++;
++      }
++      unsigned len = 1;
++      if (glsl_type_is_array(var->type))
++         len = glsl_get_length(var->type);
++      else if (glsl_type_is_vector(var->type))
++         len = glsl_get_vector_elements(var->type);
++      if (base + len > clip_count)
++         clip_count = base + len;
++   }
++
++   if (!clip_var_count)
++      return;
++
++   if (clip_count > 8)
++      clip_count = 8;
++
++   /* If there is no fragment shader (depth-only / separate VS), demote clip
++    * outputs to shader_temp so Valhall never sees VARYING_SLOT_CLIP_DIST*. */
++   if (!fs) {
++      for (unsigned i = 0; i < clip_var_count; i++) {
++         clip_vars[i]->data.mode = nir_var_shader_temp;
++         clip_vars[i]->data.location = 0;
++         clip_vars[i]->data.compact = 0;
++      }
++      vs->info.clip_distance_array_size = 0;
++      vs->info.cull_distance_array_size = 0;
++      nir_fixup_deref_modes(vs);
++      nir_shader_gather_info(vs, nir_shader_get_entrypoint(vs));
++      return;
++   }
++
++   uint32_t used_mask = 0;
++   nir_foreach_shader_out_variable(var, vs) {
++      if (var->data.location >= VARYING_SLOT_VAR0 &&
++          var->data.location <= VARYING_SLOT_VAR31) {
++         unsigned s = var->data.location - VARYING_SLOT_VAR0;
++         unsigned n = glsl_count_vec4_slots(var->type, false, false);
++         for (unsigned k = 0; k < n && s + k < 32; k++)
++            used_mask |= 1u << (s + k);
++      }
++   }
++   nir_foreach_shader_in_variable(var, fs) {
++      if (var->data.location >= VARYING_SLOT_VAR0 &&
++          var->data.location <= VARYING_SLOT_VAR31) {
++         unsigned s = var->data.location - VARYING_SLOT_VAR0;
++         unsigned n = glsl_count_vec4_slots(var->type, false, false);
++         for (unsigned k = 0; k < n && s + k < 32; k++)
++            used_mask |= 1u << (s + k);
++      }
++   }
++
++   unsigned slot0 = 32, slot1 = 32;
++   for (int s = 31; s >= 0; s--) {
++      if (!(used_mask & (1u << s))) {
++         if (slot0 == 32) {
++            slot0 = (unsigned)s;
++            if (clip_count <= 4)
++               break;
++         } else {
++            slot1 = (unsigned)s;
++            break;
++         }
++      }
++   }
++   if (slot0 == 32 || (clip_count > 4 && slot1 == 32)) {
++      for (unsigned i = 0; i < clip_var_count; i++) {
++         clip_vars[i]->data.mode = nir_var_shader_temp;
++         clip_vars[i]->data.location = 0;
++         clip_vars[i]->data.compact = 0;
++      }
++      vs->info.clip_distance_array_size = 0;
++      vs->info.cull_distance_array_size = 0;
++      nir_fixup_deref_modes(vs);
++      nir_shader_gather_info(vs, nir_shader_get_entrypoint(vs));
++      return;
++   }
++
++   nir_variable *vs_out0 =
++      nir_variable_create(vs, nir_var_shader_out, glsl_vec4_type(),
++                          "emul_clip_dist0");
++   vs_out0->data.location = VARYING_SLOT_VAR0 + slot0;
++   vs_out0->data.interpolation = INTERP_MODE_SMOOTH;
++
++   nir_variable *vs_out1 = NULL;
++   if (clip_count > 4) {
++      vs_out1 = nir_variable_create(vs, nir_var_shader_out, glsl_vec4_type(),
++                                    "emul_clip_dist1");
++      vs_out1->data.location = VARYING_SLOT_VAR0 + slot1;
++      vs_out1->data.interpolation = INTERP_MODE_SMOOTH;
++   }
++
++   for (unsigned i = 0; i < clip_var_count; i++) {
++      clip_vars[i]->data.mode = nir_var_shader_temp;
++      clip_vars[i]->data.location = 0;
++      clip_vars[i]->data.compact = 0;
++   }
++   nir_fixup_deref_modes(vs);
++
++   /* Emit copies from the temp clip vars into vs_out0/vs_out1 right before
++    * every return block (and at the end block fallback). */
++   nir_function_impl *vs_impl = nir_shader_get_entrypoint(vs);
++   nir_builder vb = nir_builder_create(vs_impl);
++   nir_block *end_block = vs_impl->end_block;
++   util_dynarray_foreach(&end_block->predecessors, nir_block *, pred_p) {
++      nir_block *pred = *pred_p;
++      vb.cursor = nir_after_block_before_jump(pred);
++      nir_def *vals[8];
++      for (unsigned k = 0; k < 8; k++)
++         vals[k] = nir_imm_float(&vb, 1.0f);
++
++      for (unsigned i = 0; i < clip_var_count; i++) {
++         nir_variable *cv = clip_vars[i];
++         unsigned base = clip_bases[i];
++         if (glsl_type_is_array(cv->type)) {
++            unsigned len = glsl_get_length(cv->type);
++            for (unsigned j = 0; j < len && base + j < 8; j++) {
++               nir_deref_instr *ad =
++                  nir_build_deref_array_imm(&vb, nir_build_deref_var(&vb, cv), j);
++               vals[base + j] = nir_load_deref(&vb, ad);
++            }
++         } else if (glsl_type_is_vector(cv->type)) {
++            unsigned len = glsl_get_vector_elements(cv->type);
++            nir_def *v = nir_load_var(&vb, cv);
++            for (unsigned j = 0; j < len && base + j < 8; j++)
++               vals[base + j] = nir_channel(&vb, v, j);
++         } else if (base < 8) {
++            vals[base] = nir_load_var(&vb, cv);
++         }
++      }
++
++      nir_store_var(&vb, vs_out0,
++                    nir_vec4(&vb, vals[0], vals[1], vals[2], vals[3]), 0xf);
++      if (vs_out1) {
++         nir_store_var(&vb, vs_out1,
++                       nir_vec4(&vb, vals[4], vals[5], vals[6], vals[7]), 0xf);
++      }
++   }
++   vs->info.clip_distance_array_size = 0;
++   vs->info.cull_distance_array_size = 0;
++   nir_progress(true, vs_impl, nir_metadata_none);
++   nir_shader_gather_info(vs, vs_impl);
++
++   /* Match in fragment shader and demote any fragment with clip_dist < 0. */
++   nir_variable *fs_in0 =
++      nir_variable_create(fs, nir_var_shader_in, glsl_vec4_type(),
++                          "emul_clip_dist0");
++   fs_in0->data.location = VARYING_SLOT_VAR0 + slot0;
++   fs_in0->data.interpolation = INTERP_MODE_SMOOTH;
++
++   nir_variable *fs_in1 = NULL;
++   if (clip_count > 4) {
++      fs_in1 = nir_variable_create(fs, nir_var_shader_in, glsl_vec4_type(),
++                                   "emul_clip_dist1");
++      fs_in1->data.location = VARYING_SLOT_VAR0 + slot1;
++      fs_in1->data.interpolation = INTERP_MODE_SMOOTH;
++   }
++
++   nir_function_impl *fs_impl = nir_shader_get_entrypoint(fs);
++   nir_builder fb = nir_builder_at(nir_before_impl(fs_impl));
++   nir_def *cd0 = nir_load_var(&fb, fs_in0);
++   nir_def *kill = nir_imm_false(&fb);
++   for (unsigned c = 0; c < MIN2(4, clip_count); c++)
++      kill = nir_ior(&fb, kill,
++                     nir_flt(&fb, nir_channel(&fb, cd0, c),
++                             nir_imm_float(&fb, 0.0f)));
++   if (fs_in1) {
++      nir_def *cd1 = nir_load_var(&fb, fs_in1);
++      for (unsigned c = 0; c < MIN2(4, clip_count - 4); c++)
++         kill = nir_ior(&fb, kill,
++                        nir_flt(&fb, nir_channel(&fb, cd1, c),
++                                nir_imm_float(&fb, 0.0f)));
++   }
++   nir_demote_if(&fb, kill);
++   nir_progress(true, fs_impl, nir_metadata_none);
++   nir_shader_gather_info(fs, fs_impl);
++}
++#endif
++
+ static VkResult
+ compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
+                 struct vk_shader_compile_info *infos,
+@@ -1615,6 +1812,21 @@ compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
+    VkResult result;
+    int32_t i;
+ 
++#if PAN_ARCH >= 10
++   {
++      nir_shader *vs_nir = NULL;
++      nir_shader *fs_nir = NULL;
++      for (uint32_t s = 0; s < shader_count; s++) {
++         if (infos[s].nir->info.stage == MESA_SHADER_VERTEX)
++            vs_nir = infos[s].nir;
++         else if (infos[s].nir->info.stage == MESA_SHADER_FRAGMENT)
++            fs_nir = infos[s].nir;
++      }
++      if (vs_nir)
++         panvk_emulate_clip_distance(vs_nir, fs_nir);
++   }
++#endif
++
+    /* If we are linking VS and FS, we can use the static interpolation
+     * qualifiers from the FS in the VS.  Vulkan runtime passes us shaders in
+     * stage order, so the FS will always be last if it exists.

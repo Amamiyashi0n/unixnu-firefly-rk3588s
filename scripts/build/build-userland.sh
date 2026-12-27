@@ -14,7 +14,7 @@ CORE_TARGETS=(
   FireflyWireless FireflyStatusBar FireflyMonitor FireflyVision FireflyAudioStudio
   FireflyMediaForge FireflyControlDeck FireflyEdgeServer FireflyAudio
   firefly-adbd firefly-netd firefly-net-bench
-  firefly-wifi-scan firefly-wifi-sta firefly-wireless-bench
+  firefly-wifi-scan firefly-wifi-sta firefly-wifi-xpc-stub firefly-wireless-bench
   firefly-gmac-bench firefly-usb-bench firefly-usbhci firefly-drivers-e2e
 )
 
@@ -138,6 +138,19 @@ build_one() {
       ;;
     # Group F: arm64/arm64e C daemons & wireless tools
     firefly-wifi-scan|firefly-wireless-bench) build_c_bin arm64 core/Rk3588Wireless "$name" ;;
+    firefly-wifi-xpc-stub)
+      "$FIREFLY_LLVM_CLANG" \
+        -target arm64-apple-macos15.0 -isysroot "$SDK_PATH" \
+        -Wl,-syslibroot,"$FIREFLY_SDK_STUBS" \
+        -Wl,-F,"$FIREFLY_SDK_STUBS/System/Library/Frameworks" \
+        -Wl,-L,"$FIREFLY_SDK_STUBS/usr/lib" \
+        -fobjc-arc -fno-objc-exceptions -fno-unwind-tables -fno-asynchronous-unwind-tables -Oz -g0 \
+        -Wall -Wextra -Wno-deprecated-declarations -B"$FIREFLY_CLT_BIN" \
+        -Wl,-dead_strip -Wl,-adhoc_codesign -Wl,-S -Wl,-x \
+        -framework Foundation -framework CoreFoundation \
+        "$REPO_ROOT/platform/drivers/core/Rk3588Wireless/firefly-wifi-xpc-stub.m" \
+        -o "$FIREFLY_SCRATCH/$name"
+      ;;
     firefly-wifi-sta)
       build_c_bin arm64e core/Rk3588Wireless "$name" \
         -Wl,-F,"$FIREFLY_SDK_STUBS/System/Library/Frameworks" -framework CoreFoundation -lpthread
@@ -279,6 +292,9 @@ for t in targets:
     elif t == "firefly-wifi-sta":
         wl_src = root / "platform/drivers/core/Rk3588Wireless/org.unixnu.firefly.wifista.plist"
         put_file("GPUBundles/NativeMaliMetal.bundle/Contents/Resources/org.unixnu.firefly.wifista.plist", 0o644, wl_src.read_bytes())
+    elif t == "firefly-wifi-xpc-stub":
+        wx_src = root / "platform/drivers/core/Rk3588Wireless/org.unixnu.firefly.wifixpcstub.plist"
+        put_file("GPUBundles/NativeMaliMetal.bundle/Contents/Resources/org.unixnu.firefly.wifixpcstub.plist", 0o644, wx_src.read_bytes())
     elif t == "firefly-usbhci":
         uh_src = root / "platform/drivers/core/Rk3588UsbHost/org.unixnu.firefly.usbhci.plist"
         put_file("GPUBundles/NativeMaliMetal.bundle/Contents/Resources/org.unixnu.firefly.usbhci.plist", 0o644, uh_src.read_bytes())
@@ -288,6 +304,7 @@ for t in targets:
 for ld_rel, ld_name in (
     ("platform/drivers/core/Rk3588Net/org.unixnu.firefly.netd.plist", "org.unixnu.firefly.netd.plist"),
     ("platform/drivers/core/Rk3588Wireless/org.unixnu.firefly.wifista.plist", "org.unixnu.firefly.wifista.plist"),
+    ("platform/drivers/core/Rk3588Wireless/org.unixnu.firefly.wifixpcstub.plist", "org.unixnu.firefly.wifixpcstub.plist"),
     ("platform/drivers/core/Rk3588UsbHost/org.unixnu.firefly.usbhci.plist", "org.unixnu.firefly.usbhci.plist"),
     ("platform/apps/core/FireflyStatusBar/org.unixnu.firefly.statusbar.plist", "org.unixnu.firefly.statusbar.plist"),
 ):
@@ -357,7 +374,7 @@ SETUP_APPS = [
 
 STANDALONE_BINS = [
     "firefly-gmac-bench", "firefly-usb-bench", "firefly-usbhci", "firefly-drivers-e2e",
-    "firefly-netd", "firefly-net-bench", "firefly-wifi-sta",
+    "firefly-netd", "firefly-net-bench", "firefly-wifi-sta", "firefly-wifi-xpc-stub",
 ]
 
 setup_map = {n: (m & 0o777, b) for (n, m, b) in files}
@@ -398,6 +415,9 @@ if "desktop/setup.sh" in setup_map:
         "/bin/cp -X -f /Library/GPUBundles/NativeMaliMetal.bundle/Contents/Resources/org.unixnu.firefly.wifista.plist /Library/LaunchDaemons/org.unixnu.firefly.wifista.plist 2>/dev/null || true",
         "/usr/sbin/chown root:wheel /Library/LaunchDaemons/org.unixnu.firefly.wifista.plist 2>/dev/null || true",
         "/bin/chmod 0644 /Library/LaunchDaemons/org.unixnu.firefly.wifista.plist 2>/dev/null || true",
+        "/bin/cp -X -f /Library/GPUBundles/NativeMaliMetal.bundle/Contents/Resources/org.unixnu.firefly.wifixpcstub.plist /Library/LaunchDaemons/org.unixnu.firefly.wifixpcstub.plist 2>/dev/null || true",
+        "/usr/sbin/chown root:wheel /Library/LaunchDaemons/org.unixnu.firefly.wifixpcstub.plist 2>/dev/null || true",
+        "/bin/chmod 0644 /Library/LaunchDaemons/org.unixnu.firefly.wifixpcstub.plist 2>/dev/null || true",
         "/bin/cp -X -f /Library/GPUBundles/NativeMaliMetal.bundle/Contents/Resources/org.unixnu.firefly.usbhci.plist /Library/LaunchDaemons/org.unixnu.firefly.usbhci.plist 2>/dev/null || true",
         "/usr/sbin/chown root:wheel /Library/LaunchDaemons/org.unixnu.firefly.usbhci.plist 2>/dev/null || true",
         "/bin/chmod 0644 /Library/LaunchDaemons/org.unixnu.firefly.usbhci.plist 2>/dev/null || true",
@@ -408,6 +428,7 @@ if "desktop/setup.sh" in setup_map:
         "if ! /bin/ps ax -o comm= | /usr/bin/grep -q 'firefly-netd'; then",
         "  /Library/GPUBundles/NativeMaliMetal.bundle/Contents/MacOS/firefly-netd >/private/var/tmp/firefly-netd.log 2>&1 </dev/null &",
         "fi",
+        "/bin/launchctl bootstrap system /Library/LaunchDaemons/org.unixnu.firefly.wifixpcstub.plist 2>/dev/null || true",
         "/bin/launchctl bootstrap system /Library/LaunchDaemons/org.unixnu.firefly.wifista.plist 2>/dev/null || (",
         "  if [ -f /private/etc/firefly-wifi.conf ] && ! /bin/ps ax -o comm= | /usr/bin/grep -q 'firefly-wifi-sta'; then",
         "    (/usr/local/bin/firefly-wifi-sta --config=/private/etc/firefly-wifi.conf >/private/var/tmp/firefly-wifi-sta.log 2>&1) </dev/null >/dev/null 2>&1 &",

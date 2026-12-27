@@ -153,3 +153,19 @@
   4. **`QuickTime Player` `verify_swap` 日志**：播放期间内核出现 `AppleCLCD: verify_swap failed` 重复日志（视觉画面仍正常出帧）。
   5. **`bluetoothd` 缓慢内存增长**：因缺少 `airportd`/`corewlan-xpc` 每 `10.7 s` 重试，实测 footprint `6,625 KB (1m44s) -> 7,057 KB (7m38s)`（不可禁用，否则拖垮 `coreaudiod`）。
   6. **原生边界限制**：`Photos` 空图库、`geod` 至 `17.253.*` 超时、部分 iCloud/Apple 私有生态服务与实体 USB U 盘/MicroSD/SATA 盘插接实测待后续按需推进。
+
+## Probes 365–366：PanVK `shaderClipDistance` 仿真解锁全彩 3D Apple `Maps` + `firefly-wifi-xpc-stub` 消除 `bluetoothd` XPC 失效风暴 (kernel v313 不变)
+- **核心修复**：
+  - `platform/drivers/core/Mali/patches/mesa-panvk-emulate-clip-distance.patch`：在 PanVK `PAN_ARCH >= 10` 开启 `.shaderClipDistance = true` / `.maxClipDistances = 8` / `.maxCombinedClipAndCullDistances = 8`，并在 `compile_shaders()` 中将 VS 的 `VARYING_SLOT_CLIP_DIST0/1` 改写为未使用 `VARYING_SLOT_VARn`（无 FS 时降为 `nir_var_shader_temp`）并在 FS 入口注入 `nir_demote_if(< 0.0)`。干净重链 `libvulkan_panfrost.dylib`（`15,353,832 B`, `195` 导入, `0` 扁平查表, `cdhash=bbd0d287453a4aaf9252e4051950628c386e05c0`）。
+  - `platform/drivers/core/Rk3588Wireless/firefly-wifi-xpc-stub.m` + `org.unixnu.firefly.wifixpcstub.plist`（已接入 `scripts/build/build-userland.sh`）：`arm64` 极简 `NSXPCListener` 守护进程（`52,376 B`, `CDHash=c646673ce84ed2ed9418a3b1f7550bcf013fcc3f`），接管 `com.apple.airportd` 与 `com.apple.corewlan-xpc`（实现 `CWFXPCRequestProtocolCoreWLAN` 返回空数组/无错误），冷启动自动拉起（`state = running`, `runs = 1`, `never exited`）。
+- **前序 `364` 6.5 小时连续浸泡验证**：`up 6:45`、`vm.page_wire_count = 85,497`（`63%` memorystatus、`84M` swap）、`101 mW` / `37.9°C` / `fan 60/255`、**`0` 条 `mali` STALL/RECOVER/fatal/fault**、**`0` 条 `verify_swap`**、**`0` 崩溃报告**；实测 `bluetoothd` 在 `6h44m` 无 stub 时泄漏至 `33 MB` footprint / `49.8 MB` RSS。
+- **实机验证 (`sequoia-probe-366.img`, `sha256=54c0e36880156a67957af72dff6a4e972dfaafbe9d61f5b6ba0d68b63db737f7`)**：
+  - **Apple `Maps` 彻底修复（全彩 3D 实时瓦片！）**：`v365_maps.png`（`x0` 管线拒绝、零 `STALL`/零 `RECOVER`/零 `fatal 0x49`）与 `v366_maps_safari.png`（`Maps` 与 `Safari 26.6.1 apple.com` 并发：全彩 3D 北美大陆/海洋水深渐变/州界/大气辉光/比例尺/指北针清晰锐利，零 `Connection Issue.`，`vm.page_wire_count = 98,690`, `0.00M` swap, `54%` memorystatus）。
+  - **`bluetoothd` 失效风暴清零**：`xpc_error=[3: No such process]`、`CWFInterface XPC connection invalidated` 与 NSXPC 异常全部归零（`6m18s` footprint `7,073 KB`, `14.7 MB` RSS, `0.5%` CPU；因返回 `@[]` 仍保留 11s `ReTry Timer` 提示，长期趋势待继续浸泡观察）。
+  - **基准与系统体检**：`mali-vk-bench`（UID 501 无覆盖）`ALL_MALI_VULKAN_ACCELERATION_CHECKS_PASSED`（**`dlopen PanVK OK (0 ms)`**、`READY 217 ms`、计算 `259.0 µs`、1080p **`2,193.8 FPS`**、YCbCr **`116.3 / 121.5 FPS`**）；`8/8 system_profiler` 全 `rc=0`（`2.49–4.52s`，`SPUSBDataType` `14` 行）；防火墙 `State = 1`；`HTTPS=200 (0.324s)`；`mdwrite` 已不存在；`firefly-audio-bench` 三设备零 underrun/overrun；`verify --quick` `QUICK_HARDWARE_CHECK_PASSED`（`297 mW`、`41.6°C`、`fan 60/255`、`0` USB 错误、`0` 热降频、TRNG FIPS-140-2 OK）。
+- **最新诚实遗留缺口清单（更新于 Probe 366）**：
+  1. **`bluetoothd` 11s `ReTry Timer`（已消除 XPC 报错风暴）**：因 `queryInterfaceNamesWithRequestParams:reply:` 返回 `@[]`，`bluetoothd` 仍每 11s 触发重试提示（`6m` `7.07 MB` footprint）；长期是否彻底止漏待后续浸泡核验，必要时可返回完整模拟接口或观察。
+  2. **`WebKit.GPU` 重页偶发重启/峰值**：长期停留 `github.com` 等重动画页时仍可能出现 `rv=0x5`/`rv=0xb` 自动拉起及 `470 MB` / `168%` CPU 峰值。
+  3. **9 应用高并发瞬时 jetsam**：同时冷启 9 款应用时会触发部分后台代理 `rv=0x9` 回收并动用 `116–192M` swap。
+  4. **`QuickTime Player` `verify_swap` 日志**：视频播放期间内核仍输出 `AppleCLCD: verify_swap failed` 重复日志（视觉画面正常出帧）。
+  5. **生态与实体外设边界**：`Photos` 空图库、Apple 私有云/iCloud/Siri/Location 服务、及实体 USB U 盘/MicroSD/SATA 盘插接实测待后续按需推进。
