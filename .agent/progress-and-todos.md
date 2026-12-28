@@ -234,3 +234,19 @@
   4. **空闲 `VTDecoderXPCService` 常驻（可选内存优化）**：`WallpaperVideoExtension` 在静态壁纸 `Sonoma.heic` 下已完全退出；仅 `VTDecoderXPCService` 在播放过视频后保留约 `~95 MB` RSS 空闲待命（`0.0%` CPU）。
   5. **高并发瞬时 jetsam**：同时冷启 9+ 款大型应用时仍可能回收后台代理（8 款日常应用并发实测 `0.00M` swap、`memorystatus 54%`）。
   6. **Apple 私有生态与实体外设边界**：`Photos` 空图库、iCloud/Siri/Location 等 Apple 私有云服务、以及实体 USB U 盘/MicroSD/SATA 盘与 2.4 GHz 接收器插接实测待按需推进。
+
+## Probe 382：消除 `org.unixnu.firefly.usbhci` `EX_TEMPFAIL (75)` 重试噪声，全系统 `launchctl list` 非零退出归零（kernel v313 不变）
+- **修复**：在 `platform/drivers/core/Rk3588UsbHost/firefly-usbhci.m` 中将 `restartForRetry` 的 `_exit(75)` 改为 `usleep(300ms) + execv` 同 PID 原地重拉起（保留 `_exit(75)` 兜底），经 `./scripts/build/build-userland.sh firefly-usbhci` 签名重编（`71,296 B`, `cdhash=3b5167112287...`）。
+- **实机验证 (`sequoia-probe-382.img`, `sha256=c1d86adcbdf2870590313ade721067cb037639345440279cccf4583648c923ed`)**：
+  - `org.unixnu.firefly.usbhci`：**`state = running, runs = 1, last exit code = (never exited)`**，`wake-keeper done n=13 enumDone=1`（原 `runs=12, exit=75, n=2181–2463`）。
+  - `org.unixnu.firefly.wifixpcstub`：**`state = running, runs = 1, last exit code = (never exited)`**。
+  - **`launchctl list` 非零/崩溃系统服务：彻底归零（`0` 项）！**
+  - `SPUSBDataType`：完整枚举 `Realtek 802.11ac NIC (0x0bda:0xc820, Up to 480 Mb/s, 500 mA)`；`8/8 system_profiler` 全 `rc=0`（`2–5s`）。
+  - Apple `Maps`（跨 `380`/`381`/`382` 连续第 **4/4** 次启动）：`tiler heap 12` 峰值稳定 **`6/24`（`12 MiB`）**，`0` `at cap 24/24` / `0` `fence gave up` / `0` `STALL` / `0` `RECOVER` / `0` `MadeBeforeRecovery`。
+  - 防火墙 `State = 1`、`HTTPS=200 (0.261s)`、`1.1.1.1` Ping `3/3 (0.0% loss, min 2.374 ms)`、`mali-vk-bench`（UID 501 `PASS`, YCbCr `109.9/109.1 FPS`）、`firefly-audio-bench`（3 设备 `underruns=0/overruns=0`, `PASS`）、`0.00M` swap、`memorystatus 61%`、`verify --quick` `QUICK_HARDWARE_CHECK_PASSED`。
+- **最新诚实遗留缺口清单（更新于 Probe 382，全部 P0/P1 日用阻塞与 `launchctl` 非零项已清零）**：
+  1. **`WebKit.GPU` `hvc1 2560×1726 420v` 会话恢复偶发 `SIGTRAP` (`rv=0x5`) 自重启（P2）**：实测 5 次 `rv=0x5` 均在 `Safari` 恢复/解码 `hvc1 2560×1726 420v` 视频帧期间触发，随后自动拉起恢复（无 Rust panic 日志）。因 `com.apple.WebKit.GPU` 沙盒拦截 `sigaction`（`syscall-unix 46`）且 `corpse` 关闭，精确 PC/调用栈需在后续解除 `v313` 冻结的内核版本中从 `FireflyExit` 采集。
+  2. **`QuickTime Player` `verify_swap` 内核日志（视觉正常）**：播放视频期间偶发 `AppleCLCD: verify_swap failed` 重复日志（闭源系统组件，52 分钟常规浸泡 `0` 条）。
+  3. **空闲 `VTDecoderXPCService` 常驻（可选内存优化）**：静态壁纸 `Sonoma.heic` 下 `WallpaperVideoExtension` 已完全退出；播放过视频后仅 `VTDecoderXPCService` 保留约 `~95 MB` RSS 空闲待命（`0.0%` CPU）。
+  4. **高并发瞬时 jetsam**：同时冷启 9+ 款大型应用时仍可能回收后台代理（8 款日常应用并发实测 `0.00M` swap、`memorystatus 54%`）。
+  5. **Apple 私有生态与实体外设边界**：`Photos` 空图库、iCloud/Siri/Location 等 Apple 私有云服务、以及实体 USB U 盘/MicroSD/SATA 盘与 2.4 GHz 接收器插接实测待按需推进。

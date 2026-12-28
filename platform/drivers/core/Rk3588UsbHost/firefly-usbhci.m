@@ -332,6 +332,7 @@ static dispatch_source_t gPollTimer = nil;
 
 static volatile BOOL gRestarting = NO;
 static BOOL gWakeStarted = NO;
+static char *const *gSavedArgv = NULL;
 
 static void restartForRetry(const char *reason, int maxRetries, BOOL countBudget) {
     if (gEnumDone || gRestarting) return;
@@ -354,6 +355,10 @@ static void restartForRetry(const char *reason, int maxRetries, BOOL countBudget
     }
     fflush(stderr);
     [gController destroy];
+    usleep(300000);
+    if (gSavedArgv && gSavedArgv[0]) {
+        execv(gSavedArgv[0], gSavedArgv);
+    }
     _exit(75);
 }
 
@@ -695,6 +700,7 @@ static void interestHandler(void *refCon, io_service_t service, uint32_t message
 }
 
 int main(int argc, const char *argv[]) {
+    gSavedArgv = (char *const *)argv;
     @autoreleasepool {
         readLiveWirelessInfo(&gDevInfo);
         if (argc > 1 && strcmp(argv[1], "--self-test") == 0) {
