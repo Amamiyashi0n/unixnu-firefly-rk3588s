@@ -1,0 +1,17 @@
+--- a/NativeBridgeMetalFrontend.mm
++++ b/NativeBridgeMetalFrontend.mm
+@@ -1188,8 +1188,13 @@
+  const char *tprog=getprogname();
+  const uint64_t purgeCap=(tprog && (!strncmp(tprog,"VTDecoderXPCServ",16) || !strncmp(tprog,"WallpaperVideoEx",16) || !strncmp(tprog,"WallpaperSequoia",16)))?(72ull<<20):(40ull<<20);
+  if(!all && !nativeIsRenderServer() && gDevice && nmb_device_current_allocated_size(gDevice)>purgeCap) {
+-  (void)nmb_device_purge(gDevice,0,0);
+-  (void)nmb_device_release_kept_memory(gDevice);
++  static std::atomic<uint64_t> gLastCapPurgeNs{0};
++  const uint64_t nowNs=clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
++  uint64_t prev=gLastCapPurgeNs.load(std::memory_order_relaxed);
++  if(nowNs>=prev && (nowNs-prev)>=2000000000ull && gLastCapPurgeNs.compare_exchange_strong(prev,nowNs,std::memory_order_relaxed)) {
++   (void)nmb_device_purge(gDevice,0,0);
++   (void)nmb_device_release_kept_memory(gDevice);
++  }
+  }
+ }

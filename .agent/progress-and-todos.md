@@ -294,3 +294,23 @@
   3. **空闲 `VTDecoderXPCService` 常驻缓存**：视频播放退出后保留 `~95–243 MB` RSS（`0.0%` CPU、`0.00M` swap），属 macOS CoreMedia XPC 默认行为。
   4. **高并发极压 jetsam**：同时冷启 11+ 款大型应用时可能触发后台代理回收（10 款日常应用并发实测 `0.00M` swap、`memorystatus 55%`）。
   5. **Apple 私有生态与实体外设边界**：`Photos` 空图库、iCloud/Siri/Location 等 Apple 私有云服务、以及实体 USB U 盘/MicroSD/SATA 盘与 2.4 GHz 接收器插接实测待按需推进。
+
+## Probes 389–397：根除 `com.apple.WebKit.GPU` + `NativeMaliMetal` 堆越界根因并永久恢复完整 Mali-G610 硬件加速（`0/10` 崩溃，`0` `first problem`）
+- **根因定位（`probe-390..395`，临时诊断内核 `v315` `FCBT:` + `ensure_panic_hook` `libc::backtrace` + `nmm_diag.map`，完成后已完整还原 `v313` 与干净 `libnative_metal_bridge.a`）**：
+  - 精确反解 `FCBT:602` 与 `FC:1345` 调用栈，定位崩溃点为 `metal2vulkan_runtime::binding::push_set+0x220` → `vk_common_CmdPushDescriptorSetKHR` → `panvk_v10_CmdPushDescriptorSet2KHR` → `cmd_get_push_desc_set` (`vk_zalloc(0x608)`，落入 `xzone` `0x700` 桶)。
+  - **真正根因**：`PanVK` 将 `struct panvk_push_set.descs` 与 `panvk_cmd_meta_*_save_ctx.desc_storage` 均写死为 `MAX_PUSH_DESCS = 32` 个槽位（`0x208 + 32*32 = 0x608` B，落入 `0x700` 桶），且对每个 `COMBINED_IMAGE_SAMPLER` 占 `stride = 2`（YCbCr 更高）个硬件描述符槽位，未在布局或写入路径校验 `desc_count <= 32`；同时 `metal2vulkan`（`link.rs:1117`）按绑定计数 `b.count <= 32` 判定 `push_descriptor_eligible`，导致复杂着色器写入 `desc_idx >= 40` 时（`0x208 + 40*32 = 0x708`）直接踩坏相邻 `xzone` `0x700` 槽位及栈上 `meta` 保存区，依次诱发 `xzone` 空闲块崩溃、`collections/btree/node.rs:694:9`、`BindState::shape_key_beside_used`、`StageEntries::take` 与 `WebKit +0x5fc` 四种次生内存损坏症状。
+- **正式修复（`sequoia-probe-397.img`, `sha256=45b5b624cffaa152591f7217d98de3d803c76cf901d5eda72af92cc7f6bc10a5`, 冻结内核 `v313`）**：
+  - **PanVK 动态 push descriptor set**（`platform/drivers/core/Mali/patches/mesa-panvk-dynamic-push-set.patch`）：`panvk_cmd_desc_state.h` 改为弹性数组 `descs[]` + `desc_cap`，`panvk_vX_cmd_desc_state.c` 按 `set_layout->desc_count` 动态扩容与复用，`panvk_cmd_meta.h`/`panvk_vX_cmd_meta.c` 在 `desc_count > MAX_PUSH_DESCS` 时走堆缓冲保存/恢复（覆盖 `v6/v7/v10/v12/v13`），以 Apple `ld64` 重链 `libvulkan_panfrost.dylib`（`15,353,864 B`, `imports=195`, `cdhash=6692011bf0b7653f6ca4fccf43a90cc90776903c`）。
+  - **重新启用 `com.apple.WebKit.GPU` Mali-G610 硬件加速**（`NativeMaliMetalPlugin.mm` + `native-mali-plugin-atcall-and-telemetry.patch`）：从 `kDenyExact` 移除 `"com.apple.WebKit.GPU"`、恢复进 `allowInMemoryCache`，并修复 `!allowInMemoryCache` 早退分支漏释放 `gInitMu` 的互斥锁缺陷。
+  - **非压力 `trimHeldImports` 限流**（`native-metal-frontend-trim-ratelimit.patch`）：将 `cur > purgeCap` 触发的 `nmb_device_purge` + `nmb_device_release_kept_memory` 限流为每 `2000 ms` 一次，消除高频唤醒（原每 75 s 触发 1,080 次）。
+  - 以 `-Oz` 重编纯净 `NativeMaliMetal`（`26,774,256 B`, `imports=421`, `cdhash=6ed033c92398340830ed2aec695b2f78f3cefbeb`），恢复干净冻结内核 `v313` 与干净 `libnative_metal_bridge.a` 并更新 v2 `kernel.macho.trustcache`。
+- **实机全量验收（`sequoia-probe-396` + `sequoia-probe-397`，`doctor 16/16`）**：
+  - **`probe-396`**：16 标签页并发 + WebGL2/Canvas2D 模糊压测（`c2387/0 d2387 p58 x31 R2632 D68084 F0`，**68,084 次绘制 0 崩溃、0 `PANIC at`、0 `first problem`**）+ **5/5** 连续强杀重启 Safari 全通过（`1215`/`1239`/`1265`/`1291`/`1317`）。
+  - **`probe-397` 正式版**：**5/5** 连续强杀重启 Safari 多标签压测全通过（`1327`/`1353`/`1379`/`1406` 均 `READY` 300–323 ms，**0 崩溃、0 `first problem`**，`1406` 跑通 `c538/0 d538 D17490 F0` 且 RSS 回落至 ~86 MB）；目视确认 `stress.html`（WebGL2+Canvas2D）、`github.com/torvalds/linux`、`en.wikipedia.org`、`Maps`（3D 地球）均清晰完整渲染。
+  - **全量回归**：`8/8 system_profiler` 全 `rc=0`（3–5s）；防火墙 `State = 1`；`HTTPS=200`；`1.1.1.1` `3/3 (0.0% loss, avg 4.362 ms)`；`com.apple.netbiosd` 运行中、`NONZERO_NON_JETSAM=0`；`mali-vk-bench`（Compute `269.4 us`, 1080p Graphics `1234.2 FPS`, YCbCr `113.1/115.2 FPS`, `PASS`）；`firefly-audio-bench`（3 设备、`0` underruns/overruns、`PASS`）；`verify --quick` `PASS`（`46.2–47.2°C`, `throttle_steps=0`, `0` USB 错误, FIPS-140-2 TRNG OK）；`prune --keep 1` 回收 `888.03 MiB`，`doctor 16/16`。
+- **更新后诚实遗留缺口清单（Probe 397，`WebKit.GPU` Mali-G610 硬件加速阻塞已彻底清零）**：
+  1. **`QuickTime Player` `'&BGA'` 叠加平面拒绝（闭源探测日志）**：播放 H.264 视频时 `WindowServer` 探测 `0x26424741` 压缩叠加平面 `s1`（`s0=0`）被 `NativeLegacyDisplay` 拒绝（产生 `verify_swap failed` 日志），无黑屏/卡死，消除该日志需支持 Apple 私有压缩格式。
+  2. **空闲 `VTDecoderXPCService` 常驻缓存**：视频退出后保留 `~95–243 MB` RSS（`0.0%` CPU），属 macOS CoreMedia XPC 默认行为。
+  3. **极压高并发 jetsam（4 GiB 物理内存边界）**：同时冷启 10+ 款大型应用时触发系统回收后台代理（`-9`）及少量 swap（实测 `57.31M`）；常规多标签 Safari + Maps 并发稳定。
+  4. **Apple 私有生态与实体外设边界**：`Photos` 空图库、iCloud/Siri/Location 等 Apple 私有云服务、以及实体 USB U 盘/MicroSD/SATA 盘与 2.4 GHz 接收器插接实测待按需推进。
+  5. **可选加固项**：`metal2vulkan`（`link.rs:1117`）仍按 `b.count` 计算 `push_descriptor_eligible`（对当前已修复的 PanVK 无害，若未来接入其他不动态扩容的 Vulkan 驱动建议同步按硬件槽位数计数）。

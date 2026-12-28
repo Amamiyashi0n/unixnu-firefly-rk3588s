@@ -1,0 +1,244 @@
+diff --git a/src/panfrost/vulkan/panvk_cmd_desc_state.h b/src/panfrost/vulkan/panvk_cmd_desc_state.h
+index 7a9102b..e1cb72a 100644
+--- a/src/panfrost/vulkan/panvk_cmd_desc_state.h
++++ b/src/panfrost/vulkan/panvk_cmd_desc_state.h
+@@ -54,7 +54,9 @@ panvk_shader_res_table_count(struct panvk_shader_desc_state *shader_desc_state)
+ struct panvk_push_set {
+    struct panvk_cmd_pool_obj base;
+    struct panvk_descriptor_set set;
+-   struct panvk_opaque_desc descs[MAX_PUSH_DESCS];
++   uint32_t desc_cap;
++   uint32_t pad;
++   struct panvk_opaque_desc descs[];
+ };
+ 
+ struct panvk_descriptor_state {
+diff --git a/src/panfrost/vulkan/panvk_cmd_meta.h b/src/panfrost/vulkan/panvk_cmd_meta.h
+index a896f7d..2e254cf 100644
+--- a/src/panfrost/vulkan/panvk_cmd_meta.h
++++ b/src/panfrost/vulkan/panvk_cmd_meta.h
+@@ -25,6 +25,7 @@ struct panvk_cmd_meta_compute_save_ctx {
+    const struct panvk_descriptor_set *set0;
+    struct {
+       struct panvk_opaque_desc desc_storage[MAX_PUSH_DESCS];
++      struct panvk_opaque_desc *desc_heap;
+       uint64_t descs_dev_addr;
+       uint32_t desc_count;
+       bool dirty;
+@@ -39,6 +40,7 @@ struct panvk_cmd_meta_graphics_save_ctx {
+    const struct panvk_descriptor_set *set0;
+    struct {
+       struct panvk_opaque_desc desc_storage[MAX_PUSH_DESCS];
++      struct panvk_opaque_desc *desc_heap;
+       uint64_t descs_dev_addr;
+       uint32_t desc_count;
+       bool dirty;
+diff --git a/src/panfrost/vulkan/panvk_vX_cmd_desc_state.c b/src/panfrost/vulkan/panvk_vX_cmd_desc_state.c
+index 705b895..ddeefd5 100644
+--- a/src/panfrost/vulkan/panvk_vX_cmd_desc_state.c
++++ b/src/panfrost/vulkan/panvk_vX_cmd_desc_state.c
+@@ -56,33 +56,68 @@ cmd_desc_state_bind_sets(struct panvk_descriptor_state *desc_state,
+ static struct panvk_descriptor_set *
+ cmd_get_push_desc_set(struct vk_command_buffer *vk_cmdbuf,
+                       struct panvk_descriptor_state *desc_state,
+-                      uint32_t set_idx)
++                      uint32_t set_idx, uint32_t need_descs)
+ {
+    struct panvk_cmd_buffer *cmdbuf =
+       container_of(vk_cmdbuf, struct panvk_cmd_buffer, vk);
+    struct panvk_cmd_pool *pool =
+       container_of(cmdbuf->vk.pool, struct panvk_cmd_pool, vk);
+-   struct panvk_push_set *push_set;
++   struct panvk_push_set *push_set = NULL;
++   const uint32_t want_cap = MAX2(MAX_PUSH_DESCS, need_descs);
+ 
+    assert(set_idx < MAX_SETS);
+ 
+    if (likely(desc_state->push_sets[set_idx])) {
+       push_set = container_of(desc_state->push_sets[set_idx],
+                               struct panvk_push_set, set);
+-   } else if (!list_is_empty(&pool->push_sets)) {
+-      push_set =
+-         list_first_entry(&pool->push_sets, struct panvk_push_set, base.node);
+-      list_del(&push_set->base.node);
+-      list_addtail(&push_set->base.node, &cmdbuf->push_sets);
+-      memset(push_set->descs, 0, sizeof(push_set->descs));
++      if (unlikely(push_set->desc_cap < need_descs)) {
++         struct panvk_push_set *grown =
++            vk_zalloc(&pool->vk.alloc,
++                      offsetof(struct panvk_push_set, descs) +
++                         (size_t)want_cap * PANVK_DESCRIPTOR_SIZE,
++                      8, VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
++         if (unlikely(!grown)) {
++            vk_command_buffer_set_error(&cmdbuf->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
++            return NULL;
++         }
++         grown->set = push_set->set;
++         grown->desc_cap = want_cap;
++         memcpy(grown->descs, push_set->descs,
++                (size_t)push_set->desc_cap * PANVK_DESCRIPTOR_SIZE);
++         grown->set.descs.host = grown->descs;
++         list_del(&push_set->base.node);
++         list_addtail(&grown->base.node, &cmdbuf->push_sets);
++         if (desc_state->sets[set_idx] == &push_set->set)
++            desc_state->sets[set_idx] = &grown->set;
++         desc_state->push_sets[set_idx] = &grown->set;
++         vk_free(&pool->vk.alloc, push_set);
++         push_set = grown;
++      }
+    } else {
+-      push_set = vk_zalloc(&pool->vk.alloc, sizeof(*push_set), 8,
+-                           VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
+-      if (unlikely(!push_set)) {
+-         vk_command_buffer_set_error(&cmdbuf->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+-         return NULL;
++      list_for_each_entry(struct panvk_push_set, cand, &pool->push_sets,
++                          base.node) {
++         if (cand->desc_cap >= need_descs) {
++            push_set = cand;
++            break;
++         }
++      }
++      if (push_set) {
++         list_del(&push_set->base.node);
++         list_addtail(&push_set->base.node, &cmdbuf->push_sets);
++         memset(push_set->descs, 0,
++                (size_t)push_set->desc_cap * PANVK_DESCRIPTOR_SIZE);
++      } else {
++         push_set = vk_zalloc(&pool->vk.alloc,
++                              offsetof(struct panvk_push_set, descs) +
++                                 (size_t)want_cap * PANVK_DESCRIPTOR_SIZE,
++                              8, VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
++         if (unlikely(!push_set)) {
++            vk_command_buffer_set_error(&cmdbuf->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
++            return NULL;
++         }
++         push_set->desc_cap = want_cap;
++         list_addtail(&push_set->base.node, &cmdbuf->push_sets);
+       }
+-      list_addtail(&push_set->base.node, &cmdbuf->push_sets);
+    }
+ 
+    if (desc_state->push_sets[set_idx] == NULL) {
+@@ -391,7 +426,7 @@ push_desc_set_write(struct panvk_cmd_buffer *cmd,
+       to_panvk_descriptor_set_layout(playout->set_layouts[info->set]);
+ 
+    struct panvk_descriptor_set *push_set =
+-      cmd_get_push_desc_set(&cmd->vk, desc, info->set);
++      cmd_get_push_desc_set(&cmd->vk, desc, info->set, set_layout->desc_count);
+    if (!push_set)
+       return;
+ 
+@@ -444,7 +479,7 @@ panvk_per_arch(CmdPushDescriptorSetWithTemplate2KHR)(
+    struct panvk_descriptor_state *desc_state =
+       panvk_cmd_get_desc_state(cmdbuf, template->bind_point);
+    struct panvk_descriptor_set *push_set =
+-      cmd_get_push_desc_set(&cmdbuf->vk, desc_state, set);
++      cmd_get_push_desc_set(&cmdbuf->vk, desc_state, set, set_layout->desc_count);
+    if (!push_set)
+       return;
+ 
+diff --git a/src/panfrost/vulkan/panvk_vX_cmd_meta.c b/src/panfrost/vulkan/panvk_vX_cmd_meta.c
+index d8262da..d497f07 100644
+--- a/src/panfrost/vulkan/panvk_vX_cmd_meta.c
++++ b/src/panfrost/vulkan/panvk_vX_cmd_meta.c
+@@ -41,13 +41,23 @@ meta_compute_start(struct panvk_cmd_buffer *cmdbuf,
+       cmdbuf->state.compute.desc_state.push_sets[0];
+ 
+    save_ctx->set0 = set0;
++   save_ctx->push_set0.desc_count = 0;
++   save_ctx->push_set0.desc_heap = NULL;
+    if (push_set0 && push_set0 == set0) {
+       save_ctx->push_set0.desc_count = push_set0->desc_count;
+       save_ctx->push_set0.descs_dev_addr = push_set0->descs.dev;
+       save_ctx->push_set0.dirty =
+          BITSET_TEST(cmdbuf->state.compute.desc_state.dirty_push_sets, 0);
+-      memcpy(save_ctx->push_set0.desc_storage, push_set0->descs.host,
+-             push_set0->desc_count * PANVK_DESCRIPTOR_SIZE);
++      size_t bytes = (size_t)push_set0->desc_count * PANVK_DESCRIPTOR_SIZE;
++      if (push_set0->desc_count > MAX_PUSH_DESCS) {
++         save_ctx->push_set0.desc_heap = malloc(bytes);
++         if (save_ctx->push_set0.desc_heap)
++            memcpy(save_ctx->push_set0.desc_heap, push_set0->descs.host, bytes);
++         else
++            save_ctx->push_set0.desc_count = 0;
++      } else {
++         memcpy(save_ctx->push_set0.desc_storage, push_set0->descs.host, bytes);
++      }
+    }
+ 
+    save_ctx->push_constants = cmdbuf->state.push_constants;
+@@ -81,9 +91,12 @@ meta_compute_end(struct panvk_cmd_buffer *cmdbuf,
+ #endif
+ 
+    cmdbuf->state.compute.desc_state.sets[0] = save_ctx->set0;
+-   if (save_ctx->push_set0.desc_count) {
+-      memcpy(push_set0->descs.host, save_ctx->push_set0.desc_storage,
+-             save_ctx->push_set0.desc_count * PANVK_DESCRIPTOR_SIZE);
++   if (save_ctx->push_set0.desc_count && push_set0) {
++      const void *src = save_ctx->push_set0.desc_heap
++                           ? save_ctx->push_set0.desc_heap
++                           : save_ctx->push_set0.desc_storage;
++      memcpy(push_set0->descs.host, src,
++             (size_t)save_ctx->push_set0.desc_count * PANVK_DESCRIPTOR_SIZE);
+       push_set0->descs.dev = save_ctx->push_set0.descs_dev_addr;
+       push_set0->desc_count = save_ctx->push_set0.desc_count;
+ 
+@@ -92,6 +105,7 @@ meta_compute_end(struct panvk_cmd_buffer *cmdbuf,
+       else
+          BITSET_CLEAR(cmdbuf->state.compute.desc_state.dirty_push_sets, 0);
+    }
++   free(save_ctx->push_set0.desc_heap);
+ 
+    cmdbuf->state.push_constants = save_ctx->push_constants;
+    compute_state_set_dirty(cmdbuf, PUSH_UNIFORMS);
+@@ -116,13 +130,23 @@ meta_gfx_start(struct panvk_cmd_buffer *cmdbuf,
+       cmdbuf->state.gfx.desc_state.push_sets[0];
+ 
+    save_ctx->set0 = set0;
++   save_ctx->push_set0.desc_count = 0;
++   save_ctx->push_set0.desc_heap = NULL;
+    if (push_set0 && push_set0 == set0) {
+       save_ctx->push_set0.desc_count = push_set0->desc_count;
+       save_ctx->push_set0.descs_dev_addr = push_set0->descs.dev;
+       save_ctx->push_set0.dirty =
+          BITSET_TEST(cmdbuf->state.gfx.desc_state.dirty_push_sets, 0);
+-      memcpy(save_ctx->push_set0.desc_storage, push_set0->descs.host,
+-             push_set0->desc_count * PANVK_DESCRIPTOR_SIZE);
++      size_t bytes = (size_t)push_set0->desc_count * PANVK_DESCRIPTOR_SIZE;
++      if (push_set0->desc_count > MAX_PUSH_DESCS) {
++         save_ctx->push_set0.desc_heap = malloc(bytes);
++         if (save_ctx->push_set0.desc_heap)
++            memcpy(save_ctx->push_set0.desc_heap, push_set0->descs.host, bytes);
++         else
++            save_ctx->push_set0.desc_count = 0;
++      } else {
++         memcpy(save_ctx->push_set0.desc_storage, push_set0->descs.host, bytes);
++      }
+    }
+ 
+    save_ctx->push_constants = cmdbuf->state.push_constants;
+@@ -176,9 +200,12 @@ meta_gfx_end(struct panvk_cmd_buffer *cmdbuf,
+ #endif
+ 
+    cmdbuf->state.gfx.desc_state.sets[0] = save_ctx->set0;
+-   if (save_ctx->push_set0.desc_count) {
+-      memcpy(push_set0->descs.host, save_ctx->push_set0.desc_storage,
+-             save_ctx->push_set0.desc_count * PANVK_DESCRIPTOR_SIZE);
++   if (save_ctx->push_set0.desc_count && push_set0) {
++      const void *src = save_ctx->push_set0.desc_heap
++                           ? save_ctx->push_set0.desc_heap
++                           : save_ctx->push_set0.desc_storage;
++      memcpy(push_set0->descs.host, src,
++             (size_t)save_ctx->push_set0.desc_count * PANVK_DESCRIPTOR_SIZE);
+       push_set0->descs.dev = save_ctx->push_set0.descs_dev_addr;
+       push_set0->desc_count = save_ctx->push_set0.desc_count;
+ 
+@@ -187,6 +214,7 @@ meta_gfx_end(struct panvk_cmd_buffer *cmdbuf,
+       else
+          BITSET_CLEAR(cmdbuf->state.gfx.desc_state.dirty_push_sets, 0);
+    }
++   free(save_ctx->push_set0.desc_heap);
+ 
+    cmdbuf->state.push_constants = save_ctx->push_constants;
+    gfx_state_set_dirty(cmdbuf, VS_PUSH_UNIFORMS);
