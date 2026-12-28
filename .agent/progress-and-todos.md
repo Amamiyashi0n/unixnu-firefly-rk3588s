@@ -494,3 +494,21 @@
   4. **剩余 `852 MiB` 物理地址空间未纳入 OS**：其中 `434 MiB` 为活跃 `<4 GiB` 硬件 DMA 保留区、`~84 MiB` 为固件/GOP/ACPI 必需区；`LOWRAM3` (`124 MiB`) 在 `v315` 中触发后台守护进程 CPU 风暴，其余 `GAP1..3` (`78 MiB`) / UEFI BootServicesCode (`100 MiB`) / `HIGH_EXTRA` (`32 MiB`) 可作为后续独立隔离验证增量。
   5. **Apple 私有生态与精简服务边界**：`Photos` 空图库、`Finder Recents`（`mds` 禁用）为空、`WebGPU` 默认未开启、`iCloud`/`Siri`/`Location`/`Game Center`/语音识别资产下载依赖 Apple 私有账号/云服务。
   6. **实体外设插接实测边界**：USB 3.0 U 盘、MicroSD、SATA 盘与 2.4 GHz 无线键鼠接收器驱动桥已就绪，待物理插接实测。
+
+### Probe 416 (v315, 7.44 GiB RAM + Dynamic 40-Bit IOMMUv2 Venc/Vdec + Lazy Av1d Staging)
+- **Kernel:** `24H241-soft-pauth-apfs-v315.macho` (`__TEXT=0x18c000`, `__DATA_CONST=0x1e0000`, `__TEXT_EXEC=0x994000`, `__DATA=0x160000`, `PTOV_TABLE_SIZE=8`, `missed=0`, `248/248` IOMFB PAC diversities synced, `sites=310432`, `orig_sha256=a0f62293a7368e5ac3a9fd37e413b421fec0e461d361c398257d2a5c9c75df9b`, `translated_sha256=30f88d47fbeed7c240e6917484575953995a44266dadeb8caba8038783debde0`).
+- **RAM Accounting (8,192 MiB LPDDR4 @ 2112 MHz; 7,936 MiB addressable after 256 MiB SoC MMIO hole):**
+  - 5 expanded banks (`LOWRAM2` `0x09400000..0x30000000` 620 MiB + `LOWRAM_GAP3` `0x31600000..0x32000000` 10 MiB + `LOWRAM1` `0x38000000..0xE6C00000` 2,796 MiB + `LOWRAM_UEFI` `0xE8540000..0xEE900000` 99.75 MiB + `HIGH_EXTRA` `0x1FE004000..0x200000000` 31.98 MiB) = `+3,557.73 MiB` -> **`hw.memsize=7991967744` (`7,621.7 MiB` / `7.44 GiB`, `96.0%` of addressable DRAM)**, `hw.memsize_usable=7991967744`, `vm.swapusage=0.00M` across 11 concurrent official Apple apps (`kern.memorystatus_level=62`).
+  - Conservative exclusions: `LOWRAM3` (`0x00800000..0x08400000`, 124 MiB — triggered daemon CPU storm in earlier test), `Rk3588Av1d` WC window (`0x32000000..0x38000000`, 96 MiB — VeriSilicon IOMMU 1.2 currently in 1:1 bypass), misc DMA/Arena (`0x30000000..0x31600000`, 22 MiB), GOP/UEFI/runtime/MMIO holes.
+- **Codec Dynamic DMA Fixes (`-fno-vectorize -fno-slp-vectorize` eliminated `384 B` `__TEXT,__literal16` overflow):**
+  - `Rk3588Venc.cpp` & `Rk3588Vdec.cpp`: lazy `128 MiB` DMA + `20 MiB` staging via `IOBufferMemoryDescriptor`, lazy `<4 GiB` contiguous `144 KiB` DT+PT via `inTaskWithPhysicalMask` (eliminating collision with `Rk3588NocQos` Arena 1 `bzero(0x31500000)`), `FORCE_RESET` + `0x24 |= 0x80000000u` + `dcacheCleanInv` (`mmu=[0x19,0x19,0x19,0x19]`), 40-bit RK3588 IOMMUv2 PTEs live-proven across `min=0xc1e4000..max=0x1fff9f000` (`>4 GiB` `HIGH_EXTRA`).
+  - `Rk3588Av1d.cpp`: lazy `20 MiB` WB staging (`IOBufferMemoryDescriptor`); `96 MiB` WC window retained for VPU981 bypass.
+- **Live Verification (`sequoia-probe-416.img`, `sha256=e56fe93208f8881da87d95439ec71fdc7130e1fa2ba2b7d0444994151a261458`):**
+  - `firefly-venc-bench`: `RC=0` (dual-core 1080p H.264 `409.5 FPS` / HEVC `411.9 FPS`, `1.98x-1.99x` SMP).
+  - `firefly-vdec-bench`: `RC=0` (`iso_mism=0/12441600`, `99.00dB`, 6-silicon H.264/HEVC pipelines PASS).
+  - `firefly-av1d-bench`: `RC=0` (1080p GOP4 `239.5 FPS`, AV1->HEVC transcode PASS).
+  - `firefly-4k-codec-bench`: `RC=0` (4K H.264 `50.5/199.9 FPS`, 4K HEVC `100.8/295.5 FPS`, 4K AV1 GOP4 `91.8 FPS`, `iso_mism=0/49766400`, zero-copy `'420v'` IOSurface -> Mali-G610 `22.1 FPS`).
+  - `firefly-drivers-e2e`: `23/23` domains, `136/136` DTS nodes, `fails=0`.
+  - `mali-vk-bench`: `READY 215 ms`, compute `281.2 us`, `1080p 1947.4 FPS`, YCbCr `115.4/116.5 FPS` PASS; 9 active `mesa_shader_cache` dirs (`WebKit.GPU=22`, `WindowServer=120`).
+  - `firefly-audio-bench`: 3 CoreAudio devices, `underruns=0 overruns=0` PASS.
+  - `system_profiler`: `8/8 rc=0` (`7.44 GB LPDDR4`); `1.1.1.1` `0.0%` loss (`4.759 ms`), `HTTPS=200`, Firewall `State=1`, `launchctl` 0 nonzero, `DiagnosticReports` empty, `device-verify.sh --quick` PASS (`50.8°C`, `throttle_steps=0`, `0` USB errors, `FIPS-140-2 TRNG OK`).

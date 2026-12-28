@@ -5,6 +5,7 @@
 #include "Rk3588Venc.h"
 #include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>
+#include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <kern/clock.h>
 #include <kern/task.h>
@@ -71,6 +72,8 @@ const char __attribute__((section("__DATA_CONST,__const"))) kVencStr4[] = "firef
 const char __attribute__((section("__DATA_CONST,__const"))) kVencStr5[] = "rk3588-venc-init";
 const char __attribute__((section("__DATA_CONST,__const"))) kVencStr6[] = "rk3588-venc-c1";
 const char __attribute__((section("__DATA_CONST,__const"))) kVencStr7[] = "ready=%u cores=0x%x clk_mhz=%u ver=[0x%x,0x%x] mmu=[0x%x,0x%x,0x%x,0x%x] pass=0x%x frames=%u fps_1c=%u.%u fps_2c=%u.%u mpix_2c=%u";
+const char __attribute__((section("__DATA_CONST,__const"))) kVencStrMmu[] = "rk3588-venc-mmu: dte=0x%x pg=%u pt0=0x%x ptBs=0x%x min=0x%llx max=0x%llx bs0=[%u:%02x%02x%02x%02x]\n";
+const char __attribute__((section("__DATA_CONST,__const"))) kVencStrErr[] = "rk3588-venc-err: c=%u rm=%u g=%u sta=0x%x bs=%u ver=0x%x m0=[0x%x f=0x%x r=0x%x] m1=[0x%x f=0x%x r=0x%x] dt96=0x%x pt0=0x%x dte=0x%x\n";
 
 constexpr uint64_t kCruPhys        = 0xfd7c0000ULL;
 constexpr uint64_t kPmuPhys        = 0xfd8d8000ULL;
@@ -78,8 +81,9 @@ constexpr uint64_t kVencPhys[2]    = { 0xfdbd0000ULL, 0xfdbe0000ULL };
 constexpr uint32_t kMmioPageSize   = 0x00004000u;
 constexpr uint32_t kVencSpanSize   = 0x00010000u;
 
-constexpr uint32_t kDmaPhysBase    = 0x18000000u;
-constexpr uint32_t kDmaPhysSize    = 0x08000000u; /* 128 MiB WC (64 MiB/core) */
+constexpr uint32_t kIommuPhysSize  = 0x00024000u; /* 144 KiB (16K-aligned) dynamic <4 GiB DT+PT */
+constexpr uint32_t kDmaPhysBase    = 0x18000000u; /* IOVA base (physical pages dynamic 40-bit via IOMMUv2) */
+constexpr uint32_t kDmaPhysSize    = 0x08000000u; /* 128 MiB dynamic (64 MiB/core, 0 B at boot) */
 constexpr uint32_t kCoreStride     = 0x04000000u;
 
 constexpr uint32_t kOffIommuDt     = 0x0000000u;
@@ -94,8 +98,7 @@ constexpr uint32_t kOffSrc         = 0x2400000u; /* 16 MiB 4K NV12 input */
 constexpr uint32_t kOffBs          = 0x3400000u; /* 8 MiB Annex-B slice output */
 constexpr uint32_t kBsCap          = 0x0800000u;
 
-constexpr uint32_t kStagePhysBase  = 0x2c000000u;
-constexpr uint32_t kStagePhysSize  = 0x01400000u; /* 20 MiB WB-cached staging (0 B IOMalloc) */
+constexpr uint32_t kStagePhysSize  = 0x01400000u; /* 20 MiB dynamic WB staging (0 B at boot) */
 constexpr uint32_t kStageOutOff    = 0x01000000u;
 constexpr uint32_t kMaxInBytes     = 3840u * 2160u * 3u / 2u;
 constexpr uint32_t kMaxOutBytes    = 0x00400000u;
@@ -131,11 +134,15 @@ IOMemoryDescriptor *gPmuDesc       = nullptr;
 IOMemoryMap        *gPmuMap        = nullptr;
 IOMemoryDescriptor *gVencDesc[2]   = { nullptr, nullptr };
 IOMemoryMap        *gVencMap[2]    = { nullptr, nullptr };
+IOMemoryDescriptor *gIommuDesc     = nullptr;
+IOMemoryMap        *gIommuMap      = nullptr;
+uint32_t            gIommuPhys     = 0u;
 IOMemoryDescriptor *gDmaDesc       = nullptr;
 IOMemoryMap        *gDmaMap        = nullptr;
 IOMemoryDescriptor *gStageDesc     = nullptr;
 IOMemoryMap        *gStageMap      = nullptr;
 
+volatile uint8_t *gIommuVirt       = nullptr;
 volatile uint8_t *gCru             = nullptr;
 volatile uint8_t *gPmu             = nullptr;
 volatile uint8_t *gCore[2]         = { nullptr, nullptr };
@@ -187,11 +194,21 @@ uint64_t nowUs() {
   return ns / 1000ULL;
 }
 
+inline void dcacheCleanInv(const void *p, size_t bytes) {
+  if (!p || bytes == 0u) return;
+  uintptr_t a = reinterpret_cast<uintptr_t>(p) & ~63ULL;
+  const uintptr_t end = (reinterpret_cast<uintptr_t>(p) + bytes + 63ULL) & ~63ULL;
+  for (; a < end; a += 64ULL) {
+    __asm__ volatile("dc civac, %0" :: "r"(a) : "memory");
+  }
+  dsbSy();
+}
+
 void wcZero64(void *p, size_t bytes) {
   uint64_t *q = static_cast<uint64_t *>(p);
   const size_t n = bytes / 8u;
   for (size_t i = 0; i < n; ++i) q[i] = 0ULL;
-  dsbSy();
+  dcacheCleanInv(p, bytes);
 }
 
 void wcCopyAlignedSafe(uint8_t *dst, const uint8_t *src, size_t bytes) {
@@ -231,11 +248,11 @@ void wcCopyAlignedSafe(uint8_t *dst, const uint8_t *src, size_t bytes) {
 
 void wcCopyToDma(uint8_t *dst, const uint8_t *src, size_t bytes) {
   wcCopyAlignedSafe(dst, src, bytes);
-  dsbSy();
+  dcacheCleanInv(dst, bytes);
 }
 
 void wcCopyFromDma(uint8_t *dst, const uint8_t *src, size_t bytes) {
-  dsbSy();
+  dcacheCleanInv(src, bytes);
   wcCopyAlignedSafe(dst, src, bytes);
 }
 
@@ -257,6 +274,56 @@ volatile uint8_t *mapPhysWindow(uint64_t pa, uint32_t sz, IOOptionBits cacheMode
   *outDesc = d;
   *outMap  = m;
   return reinterpret_cast<volatile uint8_t *>(m->getVirtualAddress());
+}
+
+bool ensureBuffersLocked() {
+  if (gDmaVirt && gHeapIn && gHeapOut) return true;
+  if (!gIommuVirt) {
+    IOBufferMemoryDescriptor *id = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
+        kernel_task,
+        static_cast<IOOptionBits>(kIODirectionInOut) | static_cast<IOOptionBits>(kIOMemoryMapperNone) |
+            kIOMemoryPhysicallyContiguous,
+        kIommuPhysSize, 0x000000fffffff000ULL);
+    if (!id) return false;
+    if (id->prepare(kIODirectionInOut) != kIOReturnSuccess) { id->release(); return false; }
+    IOByteCount ilen = 0u;
+    const uint64_t ipa = id->getPhysicalSegment(0u, &ilen, kIOMemoryMapperNone);
+    if (!ipa || ilen < kIommuPhysSize || (ipa & 0xfffULL) || (ipa + kIommuPhysSize) > 0x100000000ULL) {
+      id->complete(kIODirectionInOut); id->release(); return false;
+    }
+    IOMemoryMap *im = id->createMappingInTask(kernel_task, 0, kIOMapAnywhere);
+    if (!im) { id->complete(kIODirectionInOut); id->release(); return false; }
+    gIommuDesc = id;
+    gIommuMap  = im;
+    gIommuPhys = static_cast<uint32_t>(ipa);
+    gIommuVirt = reinterpret_cast<volatile uint8_t *>(im->getVirtualAddress());
+  }
+  if (!gDmaVirt) {
+    IOBufferMemoryDescriptor *bd = IOBufferMemoryDescriptor::inTaskWithOptions(
+        kernel_task, kIODirectionInOut, kDmaPhysSize, 4096u);
+    if (!bd) return false;
+    if (bd->prepare(kIODirectionInOut) != kIOReturnSuccess) { bd->release(); return false; }
+    IOMemoryMap *bm = bd->createMappingInTask(kernel_task, 0, kIOMapAnywhere);
+    if (!bm) { bd->complete(kIODirectionInOut); bd->release(); return false; }
+    gDmaDesc = bd;
+    gDmaMap  = bm;
+    gDmaVirt = reinterpret_cast<uint8_t *>(bm->getVirtualAddress());
+  }
+  if (!gHeapIn) {
+    IOBufferMemoryDescriptor *sd = IOBufferMemoryDescriptor::inTaskWithOptions(
+        kernel_task, kIODirectionInOut, kStagePhysSize, 4096u);
+    if (!sd) return false;
+    if (sd->prepare(kIODirectionInOut) != kIOReturnSuccess) { sd->release(); return false; }
+    IOMemoryMap *sm = sd->createMappingInTask(kernel_task, 0, kIOMapAnywhere);
+    if (!sm) { sd->complete(kIODirectionInOut); sd->release(); return false; }
+    gStageDesc = sd;
+    gStageMap  = sm;
+    uint8_t *sv = reinterpret_cast<uint8_t *>(sm->getVirtualAddress());
+    gHeapIn  = sv;
+    gHeapOut = sv + kStageOutOff;
+    wcZero64(gHeapOut, kMaxOutBytes);
+  }
+  return (gDmaVirt && gHeapIn && gHeapOut);
 }
 
 bool powerOnDomain(uint32_t pwrBit, int statusBit, int memBit, int repairBit, int idleBit) {
@@ -305,7 +372,7 @@ bool powerOnDomain(uint32_t pwrBit, int statusBit, int memBit, int repairBit, in
 }
 
 void initCoreIommu(unsigned core) {
-  const uint32_t dteAddrReg = ((kDmaPhysBase + kOffIommuDt) & 0xfffff000u) | 1u;
+  const uint32_t dteAddrReg = (gIommuPhys & 0xfffff000u) | 1u;
   for (unsigned s = 0; s < 2u; ++s) {
     const unsigned m = core * 2u + s;
     if (!gMmu[m]) continue;
@@ -314,38 +381,59 @@ void initCoreIommu(unsigned core) {
       if (rd32(gMmu[m], 0x04u) & 4u) break;
       IODelay(2);
     }
+    wr32(gMmu[m], 0x08u, 6u);
+    IODelay(20);
     wr32(gMmu[m], 0x1cu, 0u);
     wr32(gMmu[m], 0x20u, 0x1fu);
     wr32(gMmu[m], 0x00u, dteAddrReg);
     wr32(gMmu[m], 0x08u, 4u);
-    wr32(gMmu[m], 0x24u, (rd32(gMmu[m], 0x24u) & ~2u) | 1u);
+    wr32(gMmu[m], 0x24u, rd32(gMmu[m], 0x24u) | 0x80000000u);
     dsbSy();
     wr32(gMmu[m], 0x08u, 0u);
     for (unsigned w = 0; w < 200u; ++w) {
       if (rd32(gMmu[m], 0x04u) & 1u) break;
       IODelay(2);
     }
-    wr32(gMmu[m], 0x08u, 3u);
+    if (rd32(gMmu[m], 0x04u) & 4u) wr32(gMmu[m], 0x08u, 3u);
     IODelay(2);
     gMmuStatus[m] = rd32(gMmu[m], 0x04u);
   }
 }
 
-void initVencIommu() {
-  uint32_t *dt = reinterpret_cast<uint32_t *>(gDmaVirt + kOffIommuDt);
-  uint32_t *pt = reinterpret_cast<uint32_t *>(gDmaVirt + kOffIommuPt);
-  wcZero64(dt, 4096u);
-  wcZero64(pt, 32u * 4096u);
+uint32_t gVencPtPg = 0, gVencPt0 = 0, gVencPtBs = 0;
+uint64_t gVencMinPa = ~0ULL, gVencMaxPa = 0ULL;
 
-  const uint32_t ptBasePhys = kDmaPhysBase + kOffIommuPt;
+void initVencIommu() {
+  volatile uint32_t *dt = reinterpret_cast<volatile uint32_t *>(const_cast<uint8_t *>(gIommuVirt + kOffIommuDt));
+  volatile uint32_t *pt = reinterpret_cast<volatile uint32_t *>(const_cast<uint8_t *>(gIommuVirt + kOffIommuPt));
+  for (uint32_t i = 0; i < 1024u; ++i) dt[i] = 0u;
+  for (uint32_t i = 0; i < 32u * 1024u; ++i) pt[i] = 0u;
+
+  const uint32_t ptBasePhys = gIommuPhys + kOffIommuPt;
   const uint32_t baseDte    = kDmaPhysBase >> 22;
   for (uint32_t d = 0; d < 32u; ++d) {
     dt[baseDte + d] = ((ptBasePhys + d * 4096u) & 0xfffff000u) | 1u;
   }
-  for (uint32_t i = 0; i < 32u * 1024u; ++i) {
-    const uint32_t pagePa = kDmaPhysBase + (i << 12);
-    pt[i] = (pagePa & 0xfffff000u) | 7u;
+  uint32_t pg = 0u;
+  gVencMinPa = ~0ULL; gVencMaxPa = 0ULL;
+  while (pg < 32u * 1024u) {
+    IOByteCount segLen = 0u;
+    const uint64_t segPa = gDmaDesc->getPhysicalSegment(static_cast<IOByteCount>(pg) << 12, &segLen, kIOMemoryMapperNone);
+    if (segLen == 0u) break;
+    const uint32_t nPages = static_cast<uint32_t>(segLen >> 12);
+    for (uint32_t k = 0u; k < nPages && pg < 32u * 1024u; ++k, ++pg) {
+      const uint64_t pa = segPa + (static_cast<uint64_t>(k) << 12);
+      if (pa < gVencMinPa) gVencMinPa = pa;
+      if (pa > gVencMaxPa) gVencMaxPa = pa;
+      pt[pg] = static_cast<uint32_t>((pa & 0xfffff000ULL) |
+                                     ((pa & 0xf00000000ULL) >> 24) |
+                                     ((pa & 0xf000000000ULL) >> 32) | 7u);
+    }
   }
+  gVencPtPg = pg;
+  gVencPt0  = pt[0];
+  gVencPtBs = pt[kOffBs >> 12];
+  dcacheCleanInv(const_cast<const uint8_t *>(gIommuVirt), kIommuPhysSize);
   dsbSy();
   initCoreIommu(0u);
   initCoreIommu(1u);
@@ -602,7 +690,17 @@ bool runCoreEncodeHw(unsigned core, uint32_t resMode, uint32_t gopIdx,
   if (outSse)     *outSse     = (static_cast<uint64_t>(sseH32) << 16) | ((sseBsl >> 16) & 0xffffULL);
 
   const bool ok = ((sta & kIntEncDone) != 0u) && ((sta & kIntErrMask) == 0u) && (bsLen > 8u) && (bsLen < kBsCap);
-  if (!ok) cruResetCore(core);
+  if (!ok) {
+    volatile uint32_t *dt = reinterpret_cast<volatile uint32_t *>(const_cast<uint8_t *>(gIommuVirt + kOffIommuDt));
+    volatile uint32_t *pt = reinterpret_cast<volatile uint32_t *>(const_cast<uint8_t *>(gIommuVirt + kOffIommuPt));
+    volatile uint8_t *m0 = gMmu[core * 2u + 0u];
+    volatile uint8_t *m1 = gMmu[core * 2u + 1u];
+    printf(kVencStrErr, core, resMode, gopIdx, sta, bsLen, rd32(c, kRegVersion),
+           m0 ? rd32(m0, 0x04u) : 0u, m0 ? rd32(m0, 0x10u) : 0u, m0 ? rd32(m0, 0x20u) : 0u,
+           m1 ? rd32(m1, 0x04u) : 0u, m1 ? rd32(m1, 0x10u) : 0u, m1 ? rd32(m1, 0x20u) : 0u,
+           dt[kDmaPhysBase >> 22], pt[0], m0 ? rd32(m0, 0x00u) : 0u);
+    cruResetCore(core);
+  }
   return ok;
 }
 
@@ -640,6 +738,7 @@ void core1WorkerMain(void *, wait_result_t) {
 
 bool ensureHwLocked() {
   if (gHwInited) return (gReady == 1u);
+  if (!ensureBuffersLocked()) return false;
   gHwInited = true;
 
   gCru = mapPhysWindow(kCruPhys, kMmioPageSize, kIOMapInhibitCache, &gCruDesc, &gCruMap);
@@ -703,7 +802,8 @@ bool ensureHwLocked() {
   if (bitExact) {
     const uint8_t *p0 = gDmaVirt + kOffBs;
     const uint8_t *p1 = gDmaVirt + kCoreStride + kOffBs;
-    dsbSy();
+    dcacheCleanInv(p0, bs0);
+    dcacheCleanInv(p1, bs1);
     for (uint32_t i = 0; i < bs0; ++i) { if (p0[i] != p1[i]) { bitExact = false; break; } }
   }
   stageFrameToCoreDma(0u, FIREFLY_VENC_RES_640x360, gHeapIn);
@@ -718,7 +818,8 @@ bool ensureHwLocked() {
   if (hBitExact) {
     const uint8_t *p0 = gDmaVirt + kOffBs;
     const uint8_t *p1 = gDmaVirt + kCoreStride + kOffBs;
-    dsbSy();
+    dcacheCleanInv(p0, hbs0);
+    dcacheCleanInv(p1, hbs1);
     for (uint32_t i = 0; i < hbs0; ++i) { if (p0[i] != p1[i]) { hBitExact = false; break; } }
   }
   stageFrameToCoreDma(0u, FIREFLY_VENC_RES_HEVC_640x360, gHeapIn);
@@ -747,6 +848,13 @@ bool ensureHwLocked() {
   printf(kVencStr0, gHwVer[0], gHwVer[1], gClkMhz,
          gMmuStatus[0], gMmuStatus[1], gMmuStatus[2], gMmuStatus[3],
          gBootPassMask, hbs2160I, hbs2160P, gDevMajor);
+  {
+    const uint8_t *bp = gDmaVirt + kOffBs;
+    dcacheCleanInv(bp, 64u);
+    printf(kVencStrMmu, (gIommuPhys & 0xfffff000u) | 1u, gVencPtPg, gVencPt0, gVencPtBs,
+           (unsigned long long)gVencMinPa, (unsigned long long)gVencMaxPa,
+           bs0, bp[0], bp[1], bp[2], bp[3]);
+  }
   return (gReady == 1u);
 }
 
@@ -758,8 +866,9 @@ int rkvencStubMmap(dev_t, int64_t off, int prot) { if (gMutex) { IOLockLock(gMut
 void rkvencStubStrategy(void *) {}
 
 int rkvencRead(dev_t, struct uio *uio, int) {
-  if (!gMutex || !gHeapOut || !gBounce) return 6;
+  if (!gMutex || !gBounce) return 6;
   IOLockLock(gMutex);
+  if (!ensureBuffersLocked()) { IOLockUnlock(gMutex); return 12; }
   if (gStagedOutBytes == 0u) {
     (void)ensureHwLocked();
     IOLockUnlock(gMutex);
@@ -792,8 +901,9 @@ int rkvencRead(dev_t, struct uio *uio, int) {
 }
 
 int rkvencWrite(dev_t, struct uio *uio, int) {
-  if (!gMutex || !gHeapIn || !gBounce) return 6;
+  if (!gMutex || !gBounce) return 6;
   IOLockLock(gMutex);
+  if (!ensureBuffersLocked()) { IOLockUnlock(gMutex); return 12; }
   off_t off = uio_offset(uio);
   if (off < 0 || static_cast<uint64_t>(off) >= kMaxInBytes) { IOLockUnlock(gMutex); return 28; }
   size_t rem = static_cast<size_t>(uio_resid(uio));
@@ -979,18 +1089,13 @@ void vencInitMain(void *, wait_result_t) {
   IOSleep(4800);
   gMutex   = IOLockAlloc();
   gC1Lock  = IOLockAlloc();
-  gDmaVirt = const_cast<uint8_t *>(mapPhysWindow(kDmaPhysBase, kDmaPhysSize, kIOMapWriteCombineCache, &gDmaDesc, &gDmaMap));
-  uint8_t *stageVirt = const_cast<uint8_t *>(mapPhysWindow(kStagePhysBase, kStagePhysSize, kIOMapWriteCombineCache, &gStageDesc, &gStageMap));
-  if (!gMutex || !gC1Lock || !gDmaVirt || !stageVirt) {
+  if (!gMutex || !gC1Lock) {
     printf(kVencStr1);
     thread_terminate(current_thread());
     return;
   }
   gBounce  = static_cast<uint8_t *>(IOMallocAligned(65536u, 64u));
   if (!gBounce) { thread_terminate(current_thread()); return; }
-  gHeapIn  = stageVirt;
-  gHeapOut = stageVirt + kStageOutOff;
-  wcZero64(gHeapOut, kMaxOutBytes);
   thread_t w = nullptr;
   if (kernel_thread_start(core1WorkerMain, nullptr, &w) == KERN_SUCCESS && w) {
     thread_set_thread_name(w, kVencStr6);

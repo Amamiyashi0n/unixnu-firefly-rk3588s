@@ -5,6 +5,7 @@
 #include "Rk3588Av1d.h"
 #include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>
+#include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <kern/clock.h>
 #include <kern/task.h>
@@ -109,8 +110,7 @@ constexpr uint32_t kOffFiltMem    = 0x00060000u;
 constexpr uint32_t kOffStrm       = 0x00100000u;
 constexpr uint32_t kOffPpOut      = 0x04e00000u;
 
-constexpr uint32_t kStagePhysBase = 0x2e800000u;
-constexpr uint32_t kStagePhysSize = 0x01400000u; /* 20 MiB WB-cached staging (0 B IOMalloc) */
+constexpr uint32_t kStagePhysSize = 0x01400000u; /* 20 MiB dynamic WB staging (0 B at boot) */
 constexpr uint32_t kStageOutOff   = 0x00400000u;
 constexpr uint32_t kMaxInBytes    = 0x00400000u;
 
@@ -323,8 +323,26 @@ void resetAv1Core() {
   }
 }
 
+bool ensureStageLocked() {
+  if (gHeapIn && gHeapOut) return true;
+  IOBufferMemoryDescriptor *sd = IOBufferMemoryDescriptor::inTaskWithOptions(
+      kernel_task, kIODirectionInOut, kStagePhysSize, 4096u);
+  if (!sd) return false;
+  if (sd->prepare(kIODirectionInOut) != kIOReturnSuccess) { sd->release(); return false; }
+  IOMemoryMap *sm = sd->createMappingInTask(kernel_task, 0, kIOMapAnywhere);
+  if (!sm) { sd->complete(kIODirectionInOut); sd->release(); return false; }
+  gStageDesc = sd;
+  gStageMap  = sm;
+  uint8_t *sv = reinterpret_cast<uint8_t *>(sm->getVirtualAddress());
+  gHeapIn  = sv;
+  gHeapOut = sv + kStageOutOff;
+  wcZero64(gHeapIn, kMaxInBytes);
+  return true;
+}
+
 bool ensureHwLocked() {
   if (gHwInited) return (gReady == 1u);
+  if (!ensureStageLocked()) return false;
   gHwInited = true;
 
   gCru   = mapPhysWindow(kCruPhys,   kMmioPageSize, kIOMapInhibitCache, &gCruDesc,   &gCruMap);
@@ -492,8 +510,9 @@ int rkav1dStubMmap(dev_t, int64_t off, int prot) { if (gMutex) { IOLockLock(gMut
 void rkav1dStubStrategy(void *) {}
 
 int rkav1dRead(dev_t, struct uio *uio, int) {
-  if (!gMutex || !gHeapOut || !gBounce) return 6;
+  if (!gMutex || !gBounce) return 6;
   IOLockLock(gMutex);
+  if (!ensureStageLocked()) { IOLockUnlock(gMutex); return 12; }
   if (gStagedOutBytes == 0u) {
     (void)ensureHwLocked();
     IOLockUnlock(gMutex);
@@ -528,8 +547,9 @@ int rkav1dRead(dev_t, struct uio *uio, int) {
 }
 
 int rkav1dWrite(dev_t, struct uio *uio, int) {
-  if (!gMutex || !gHeapIn || !gBounce) return 6;
+  if (!gMutex || !gBounce) return 6;
   IOLockLock(gMutex);
+  if (!ensureStageLocked()) { IOLockUnlock(gMutex); return 12; }
   const off_t startOff = uio_offset(uio);
   off_t off = startOff;
   user_ssize_t resid = uio_resid(uio);
@@ -709,17 +729,13 @@ void av1dInitMain(void *, wait_result_t) {
   IOSleep(5200);
   gMutex   = IOLockAlloc();
   gDmaVirt = const_cast<uint8_t *>(mapPhysWindow(kDmaPhysBase, kDmaPhysSize, kIOMapWriteCombineCache, &gDmaDesc, &gDmaMap));
-  uint8_t *stageVirt = const_cast<uint8_t *>(mapPhysWindow(kStagePhysBase, kStagePhysSize, kIOMapWriteCombineCache, &gStageDesc, &gStageMap));
-  if (!gMutex || !gDmaVirt || !stageVirt) {
+  if (!gMutex || !gDmaVirt) {
     printf(kAv1dStr1);
     thread_terminate(current_thread());
     return;
   }
   gBounce  = static_cast<uint8_t *>(IOMallocAligned(65536u, 64u));
   if (!gBounce) { thread_terminate(current_thread()); return; }
-  gHeapIn  = stageVirt;
-  gHeapOut = stageVirt + kStageOutOff;
-  wcZero64(gHeapIn, kMaxInBytes);
   firefly_av1d_register_dev();
   printf(kAv1dStr2, gDevMajor);
   thread_terminate(current_thread());
