@@ -250,3 +250,20 @@
   3. **空闲 `VTDecoderXPCService` 常驻（可选内存优化）**：静态壁纸 `Sonoma.heic` 下 `WallpaperVideoExtension` 已完全退出；播放过视频后仅 `VTDecoderXPCService` 保留约 `~95 MB` RSS 空闲待命（`0.0%` CPU）。
   4. **高并发瞬时 jetsam**：同时冷启 9+ 款大型应用时仍可能回收后台代理（8 款日常应用并发实测 `0.00M` swap、`memorystatus 54%`）。
   5. **Apple 私有生态与实体外设边界**：`Photos` 空图库、iCloud/Siri/Location 等 Apple 私有云服务、以及实体 USB U 盘/MicroSD/SATA 盘与 2.4 GHz 接收器插接实测待按需推进。
+
+## Probes 383–384：排除 `FLOW=7` 并重新启用 `com.apple.audiomxd`（实测 `0.0%` CPU，根除 `AVAudioSession` 3s 重试报错，kernel v313 不变）
+- **Probe 383 对照结论**：硬编码 `NATIVE_METAL_FLOW=7`（经 `mlog("flow=7")` 与 `FL le=3..47` 实锤生效）后，3 轮多标签 `Safari` 仍在 `READY` 后 ~20s 出现 `1107` (`rv=0x5`)、`1171` (`rv=0x5`)、`1206` (`rv=0xb`)；随后 Probe 384 已还原纯净 `FLOW=6`（`com.apple.WebKit.GPU`）/ `FLOW=7`（`WindowServer` 等）作用域配置（`NativeMaliMetal` `26,888,128 B`, `cdhash=b8e4237e0d6475d0d23fcccedf5f76321a7f58de`，与 Probe 381/382 逐字节一致）。
+- **`com.apple.audiomxd` 重新启用（`scripts/build/build-userland.sh:446` + 实机持久化）**：经 `firefly-audio-bench` 与 3× `Safari` 实测确认，在 Probes 292–298 修复 `bluetoothd`/`airportd`/CoreAudio 后，`audiomxd` 已稳定维持 **`0.0%` CPU / `13.1 MB` RSS**（`configd 0.0%`、`coreaudiod 0.2%`），`AVAudioSession_MacOS` 正常创建会话（`Created session with ID: 0x4f5000`），彻底消除每 3s `No such process` 重试。
+- **实机验证 (`sequoia-probe-384.img`, `sha256=9285f3a56b7d13d5a3fcc5597c8a7df767042e96d13ae0769d698ec38d460bc4`)**：
+  - `org.unixnu.firefly.usbhci` & `org.unixnu.firefly.wifixpcstub`：均 `state = running, runs = 1, last exit code = (never exited)`。
+  - `com.apple.audiomxd`：`enabled`、`0.0%` CPU、`13.1 MB` RSS；`firefly-audio-bench` 3 设备 `underruns=0/overruns=0` `PASS`。
+  - `8/8 system_profiler` 全 `rc=0`（`2–4s`）；防火墙 `State = 1`；`HTTPS=200 (0.319s)`；`1.1.1.1` Ping `3/3 (0.0% loss, min 3.543 ms)`。
+  - Apple `Maps`（跨 `380`/`381`/`382`/`384` 连续第 **5/5** 次启动）：`tiler heap 12` 峰值稳定 **`6/24`（`12 MiB`，4.0× 安全裕度）**，`0` `at cap 24/24` / `0` `fence gave up` / `0` `STALL` / `0` `RECOVER` / `0` `MadeBeforeRecovery`。
+  - `mali-vk-bench`（UID 501 `PASS`）：`dlopen 1 ms`、`READY 184 ms`、YCbCr **`123.7 / 124.5 FPS`**；`0.00M` swap、`memorystatus 63%`、`verify --quick` `QUICK_HARDWARE_CHECK_PASSED`。
+- **最新诚实遗留缺口清单（更新于 Probe 384，全部 P0/P1 日用阻塞已清零）**：
+  1. **`WebKit.GPU` 首次启动偶发 `SIGTRAP` (`rv=0x5`) / `SIGABRT` (`rv=0x6`) / `SIGSEGV` (`rv=0xb`) 自重启（P2）**：已依次实测排除 `NATIVE_METAL_YCBCR_PLANES`、`NATIVE_METAL_FLOW=6/7` 与 `com.apple.audiomxd` 缺失（且记录到 `1388` 关闭时曾达 `494 buffers / 1,420 MB`）。因 `com.apple.WebKit.GPU` 沙盒拦截 `sigaction`（`syscall-unix 46`）且 `corpse` 关闭，精确 PC/调用栈需在后续解除 `v313` 冻结的内核版本中从 `FireflyExit` 采集；实际使用中崩溃后自动拉起恢复（`1151`/`1188`/`1220` 均稳定渲染）。
+  2. **`com.apple.netbiosd` 偶发 `-1`（极低风险）**：冷启动时 `launchctl list` 偶见 `netbiosd -1`（SMB NetBIOS 服务，不影响常规网络/日用）。
+  3. **`QuickTime Player` `verify_swap` 内核日志（视觉正常）**：播放视频期间偶发 `AppleCLCD: verify_swap failed` 重复日志（闭源系统组件，52 分钟常规浸泡 `0` 条）。
+  4. **空闲 `VTDecoderXPCService` 常驻（可选内存优化）**：静态壁纸 `Sonoma.heic` 下 `WallpaperVideoExtension` 已完全退出；播放过视频后仅 `VTDecoderXPCService` 保留约 `~95 MB` RSS 空闲待命（`0.0%` CPU）。
+  5. **高并发瞬时 jetsam**：同时冷启 9+ 款大型应用时仍可能回收后台代理（8 款日常应用并发实测 `0.00M` swap、`memorystatus 54%`）。
+  6. **Apple 私有生态与实体外设边界**：`Photos` 空图库、iCloud/Siri/Location 等 Apple 私有云服务、以及实体 USB U 盘/MicroSD/SATA 盘与 2.4 GHz 接收器插接实测待按需推进。
