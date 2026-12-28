@@ -1,0 +1,96 @@
+diff --git a/crates/metal2vulkan/src/pipeline/link.rs b/crates/metal2vulkan/src/pipeline/link.rs
+index 9060e3adb..ca95335d1 100644
+--- a/crates/metal2vulkan/src/pipeline/link.rs
++++ b/crates/metal2vulkan/src/pipeline/link.rs
+@@ -1114,7 +1114,20 @@ fn layout(
+             u64::from(limits.max_bound_descriptor_sets),
+         ));
+     }
+-    let total: u64 = bindings.iter().map(|b| u64::from(b.count)).sum();
++    // Drivers such as PanVK store a combined image-sampler across separate texture and sampler
++    // hardware slots in a push descriptor set (stride >= 2). Count each combined image-sampler as
++    // two slots so push_descriptor_eligible never exceeds fixed push-set buffers.
++    let total: u64 = bindings
++        .iter()
++        .map(|b| {
++            let stride: u64 = if b.ty == vk::DescriptorType::COMBINED_IMAGE_SAMPLER {
++                2
++            } else {
++                1
++            };
++            u64::from(b.count).saturating_mul(stride)
++        })
++        .sum();
+     let push_descriptor_eligible =
+         p.fields().descriptors.push_descriptor && total <= u64::from(limits.max_push_descriptors);
+     let mut push_constants = Vec::new();
+diff --git a/crates/metal2vulkan/src/pipeline/link/tests.rs b/crates/metal2vulkan/src/pipeline/link/tests.rs
+index b80522ad0..6e7a19041 100644
+--- a/crates/metal2vulkan/src/pipeline/link/tests.rs
++++ b/crates/metal2vulkan/src/pipeline/link/tests.rs
+@@ -803,6 +803,36 @@ fn push_descriptor_eligibility_follows_the_profile() {
+     let a = artifact(iface(k, descs(1), vec![]), None);
+     let l = link(&[&a], &LinkInputs::compute(), &p).expect("link");
+     assert!(!l.layout.push_descriptor_eligible);
++    p.edit(|x| {
++        x.descriptors.push_descriptor = true;
++        x.limits.max_push_descriptors = 4;
++    });
++    let combined = |n: u32| {
++        (0..n)
++            .map(|i| {
++                StageDescriptor::new(
++                    res(
++                        k,
++                        ResourceKind::CombinedTextureSampler(
++                            crate::pipeline::sym::CombinedSampler::new(
++                                crate::pipeline::sym::SamplerRef::Slot(i),
++                                false,
++                                false,
++                            ),
++                        ),
++                        i,
++                    ),
++                    vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
++                    1,
++                )
++            })
++            .collect::<Vec<_>>()
++    };
++    for (n, eligible) in [(2, true), (3, false)] {
++        let a = artifact(iface(k, combined(n), vec![]), None);
++        let l = link(&[&a], &LinkInputs::compute(), &p).expect("link");
++        assert_eq!(l.layout.push_descriptor_eligible, eligible, "combined {n}");
++    }
+ }
+ 
+ /// An acceleration structure binding is an `ACCELERATION_STRUCTURE_KHR` descriptor fed by its
+diff --git a/crates/metal2vulkan/src/pipeline/link/tests/sweep.rs b/crates/metal2vulkan/src/pipeline/link/tests/sweep.rs
+index a32cd03ee..05cb12ac0 100644
+--- a/crates/metal2vulkan/src/pipeline/link/tests/sweep.rs
++++ b/crates/metal2vulkan/src/pipeline/link/tests/sweep.rs
+@@ -115,11 +115,23 @@ fn check(p: &DeviceProfile, stem: &str, stages: &[&StageInterface], inputs: &Lin
+                     assert_eq!((b.ty, b.stages), (d.ty, stage_of(d)), "{what}");
+                 }
+             }
++            let push_slots: u64 = set
++                .bindings
++                .iter()
++                .map(|b| {
++                    let stride: u64 = if b.ty == vk::DescriptorType::COMBINED_IMAGE_SAMPLER {
++                        2
++                    } else {
++                        1
++                    };
++                    u64::from(b.count).saturating_mul(stride)
++                })
++                .sum();
+             let f = p.fields();
+             assert_eq!(
+                 l.layout.push_descriptor_eligible,
+                 f.descriptors.push_descriptor
+-                    && total as u64 <= u64::from(f.limits.max_push_descriptors),
++                    && push_slots <= u64::from(f.limits.max_push_descriptors),
+                 "{what}"
+             );
+         }

@@ -1,0 +1,28 @@
+--- a/NativeMaliMetalPlugin.mm
++++ b/NativeMaliMetalPlugin.mm
+@@ -454,6 +454,25 @@
+             for (int i = 0; kOneArg[i]; ++i) {
+                 class_replaceMethod(cls, sel_registerName(kOneArg[i]), oneArg, "Q24@0:8Q16");
+             }
++            // WebKit's ANGLE Metal backend gates EGL display creation in
++            // angle::IsMetalRendererAvailable() on [device supportsFamily:MTLGPUFamilyMac2] (2002),
++            // even though DisplayMtl::initialize() accepts MTLGPUFamilyApple1 (which Mali-G610
++            // supports) and full GLSL ES 3.0 shader/draw/readback passes on Mali-G610 MC4.
++            // Scope the Mac2 report strictly to com.apple.WebKit.GPU so WebGL1/2 work without
++            // claiming desktop-only features to unrelated Metal apps.
++            const char *progFam = getprogname();
++            if (progFam && strcmp(progFam, "com.apple.WebKit.GPU") == 0) {
++                if (Method famMeth = class_getInstanceMethod(cls, sel_registerName("supportsFamily:"))) {
++                    static BOOL (*gOrigSupportsFamily)(id, SEL, NSInteger) = nullptr;
++                    gOrigSupportsFamily = (BOOL (*)(id, SEL, NSInteger))method_getImplementation(famMeth);
++                    IMP famHook = (IMP)+[](id self, SEL cmd, NSInteger fam) -> BOOL {
++                        if (fam == 2002 /* MTLGPUFamilyMac2 */) return YES;
++                        return gOrigSupportsFamily ? gOrigSupportsFamily(self, cmd, fam) : NO;
++                    };
++                    method_setImplementation(famMeth, famHook);
++                    mlog("ANGLE WebGL enabled: supportsFamily(Mac2)=YES");
++                }
++            }
+         }
+         iogpu::install(device, port);
+         native_bridge_metal_problem_hook = [](const char *p) {

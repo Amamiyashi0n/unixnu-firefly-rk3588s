@@ -314,3 +314,28 @@
   3. **极压高并发 jetsam（4 GiB 物理内存边界）**：同时冷启 10+ 款大型应用时触发系统回收后台代理（`-9`）及少量 swap（实测 `57.31M`）；常规多标签 Safari + Maps 并发稳定。
   4. **Apple 私有生态与实体外设边界**：`Photos` 空图库、iCloud/Siri/Location 等 Apple 私有云服务、以及实体 USB U 盘/MicroSD/SATA 盘与 2.4 GHz 接收器插接实测待按需推进。
   5. **可选加固项**：`metal2vulkan`（`link.rs:1117`）仍按 `b.count` 计算 `push_descriptor_eligible`（对当前已修复的 PanVK 无害，若未来接入其他不动态扩容的 Vulkan 驱动建议同步按硬件槽位数计数）。
+
+## Probes 398–399：`metal2vulkan` `push_descriptor_eligible` 加固 + 解锁正版 `Safari`/WebKit 真实硬件 `WebGL 1` & `WebGL 2`（`ANGLE Metal Renderer: Mali-G610 MC4`，kernel `v313` 不变）
+- **Probe 398（`sequoia-probe-398.img`, `sha256=85a2b610a9e349e50db92ca251b12a3d47f49a6c1fb74a19cc158a57994ec19d`）**：
+  - 将 `metal2vulkan` `pipeline/link.rs` 的 `push_descriptor_eligible` 统计按 `COMBINED_IMAGE_SAMPLER` 硬件槽位步长 `stride = 2` 计数（`platform/drivers/core/Mali/patches/metal2vulkan-push-desc-stride.patch`），同步修复 `bind/ycbcr_in_place.rs` 单测中随 `YCbCrOutput::Srgb` 补丁遗留的旧断言（`metal2vulkan-ycbcr-in-place-test.patch`）。
+  - 实测单测全绿：`pipeline::link::tests` **66/66**（含单线程下的 `property` 测试）、`bind::ycbcr_in_place::tests` **2/2**。
+  - 重编 release `libnative_metal_bridge.a`（`38,180,336 B`）与 `NativeMaliMetal`（`26,774,256 B`, `imports=421`, `cdhash=417946b61fc4e9707f52a75a56978d29d8224ab5`）。
+  - 目视复核日常原生应用：`System Settings`、`Finder /Applications`、`Preview`（RGB 渐变 PNG）、`Notes`（欢迎页）均清晰正常；`Photos` 因空图库且 `mobileassetd` 按 Probe 162 精简策略禁用导致 `mobileassetd.v2` 查表失败、主窗口空白。
+  - **关键发现**：带 `try/catch` 的 `glcheck.html` 捕获 Safari 内 `webgl1` 与 `webgl2` 均返回 `isContextLost=true` / `CONTEXT_LOST_WEBGL (37442)`（`createShader` 返回 `null`）。
+- **Probe 399 根因定位与正式修复（`sequoia-probe-399.img`, `sha256=9239a55514147c5b36d7ce987c8900e5b9c5d0ef9f9839c1ea7e65b1b99373ac`, 冻结内核 `v313`）**：
+  - 反汇编 `libANGLE-shared.dylib` 定位 `angle::IsMetalRendererAvailable()` 仅检查 `[device supportsFamily:MTLGPUFamilyMac2]`（`2002`），而 `NativeBridgeMetalDevice` 仅上报 `Apple1..3=True`、`Mac2=False`，导致 `EGL_GetDisplay` / `EGL_GetPlatformDisplay` 直接返回 `EGL_NO_DISPLAY`（`DisplayMtl::initialize()` 实际允许 `Apple1`）。
+  - 实机 `python3` 调用 `libANGLE-shared.dylib` 验证放行 `supportsFamily(2002)=YES` 后：`GL_RENDERER=ANGLE (ARM, ANGLE Metal Renderer: Mali-G610 MC4, Version 15.8.3 (Build 24H241))`、`GL_VERSION=OpenGL ES 3.0`，GLSL ES 3.0 着色器编译/链接/绘制/`glReadPixels` 精确回读 `[0, 255, 128, 255]`、`GL_ERR=0x0`。
+  - 在 `platform/drivers/core/Mali/NativeMaliMetalPlugin.mm`（并导出 `patches/native-mali-plugin-webgl-mac2.patch`）中**严格限定 `com.apple.WebKit.GPU`** 放行 `supportsFamily(2002)=YES`（不影响其他桌面 Metal 应用），重编 `NativeMaliMetalPlugin.o`、重链 `NativeMaliMetal`（`26,774,256 B`, `imports=421`, `cdhash=517c54ac8ad1601c73cd6f679ebf9befc7a476a8`）并更新 v2 `kernel.macho.trustcache`。
+- **实机全量验收（`sequoia-probe-399.img`, `doctor 16/16`）**：
+  - **正版 Apple `Safari` 真实硬件 WebGL2 + Canvas2D + 720p H.264 `<video>` + Apple `Maps` 并发**：
+    - `stress2.html` 目视确认 `C2D=OK | GL=OK | LINK=true | GL_DREW=1`，WebGL2 GLSL ES 3.00 等离子着色器、`Canvas2D OK f=687` 与 720p 30fps H.264 `<video>` 三者同时清晰渲染。
+    - `glcheck.html` 目视确认 `isContextLost=false`、`err=0`、`VENDOR=WebKit`、`RENDERER=WebKit WebGL`、`VERSION=WebGL 2.0`、`webgl1=OK lost=false`、`link=true`、`DRAW_ERR=0` 与绿色 WebGL2 三角形。
+    - **3/3** 次重启 Safari 全通过，`com.apple.WebKit.GPU:501` 累计跑通 **`c5446/0 d5446 p19 x3 R9971 D47677 F0`**（**47,677 次绘制 0 崩溃、0 `first problem`、0 `PANIC at`**）。
+  - **全量回归**：`org.unixnu.firefly.usbhci` / `wifixpcstub` / `wifista` / `com.apple.netbiosd` 全 `running (runs=1)`、`NONZERO_NON_JETSAM=0`、防火墙 `State = 1`、`1.1.1.1` `3/3 (0.0% loss, min 3.191 / avg 4.712 ms)`、`HTTPS=200 (1.148s)`、`8/8 system_profiler rc=0 (2–4s)`、`mali-vk-bench`（1080p Graphics `1,723.4 FPS`, YCbCr `115.0/115.4 FPS`, `PASS`）、`firefly-audio-bench`（3 设备、`0` underruns/overruns、`PASS`）、`verify --quick` `PASS`（`43.4°C`, `fan_pwm=60/255`, `throttle_steps=0`, `0` USB 错误, FIPS-140-2 TRNG OK）、`prune --keep 1` 回收 `296.02 MiB`、`doctor 16/16`。
+- **最终诚实缺口清单（Probe 399，所有可修复的日用功能/崩溃/WebKit GPU/WebGL1+2 缺口已全部收口）**：
+  1. **`com.apple.WebKit.GPU` 首次启动着色器冷编译**：因 seatbelt 沙盒禁用可写磁盘缓存，每个新 `WebKit.GPU` 进程首启需约 `~19s` 内存冷编译首批 WebKit/ANGLE 管线（同一进程内后续标签页/页面复用，零重编、零崩溃）。
+  2. **`QuickTime Player` `'&BGA'` 叠加平面探测日志**：`IOMFBNumLayers=2`（保留 VOP2 `Esmart3` 硬件光标平面）导致视频播放时 `WindowServer` 探测的 3 层叠加交换（`0x26424741`）被 `NativeLegacyDisplay` 按设计拒绝并回退 Mali-G610 合成（产生 `verify_swap failed` 日志，画面清晰无异常）。
+  3. **空闲 `VTDecoderXPCService` 常驻缓存**：退出视频应用后保留 `~28–243 MB` RSS（`0.0%` CPU），属 macOS CoreMedia XPC 默认行为。
+  4. **4 GiB 物理内存极压 jetsam**：同时冷启 10+ 款大型应用时触发系统 `-9` 回收后台代理与少量 swap（常规多标签 Safari + WebGL2 + 视频 + Maps 并发稳定）。
+  5. **Apple 私有生态与精简服务边界**：`Photos` 空图库且因 `mobileassetd` 按 Probe 162 精简策略禁用导致 `mobileassetd.v2` 查表失败/主窗口空白；`Finder Recents` 因 Spotlight (`mds`) 禁用为空；`iCloud`/`Siri`/`Location` 等 Apple 私有云服务不可用。
+  6. **实体外设插接实测边界**：USB 3.0 U 盘、MicroSD、SATA 盘与 2.4 GHz 无线键鼠接收器驱动桥已就绪，待物理插接实测。

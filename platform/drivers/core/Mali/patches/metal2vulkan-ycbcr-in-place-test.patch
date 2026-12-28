@@ -1,0 +1,31 @@
+diff --git a/crates/metal2vulkan/src/bind/ycbcr_in_place.rs b/crates/metal2vulkan/src/bind/ycbcr_in_place.rs
+index 42e483f9c..f168ed23b 100644
+--- a/crates/metal2vulkan/src/bind/ycbcr_in_place.rs
++++ b/crates/metal2vulkan/src/bind/ycbcr_in_place.rs
+@@ -299,7 +301,7 @@ mod tests {
+                 8,
+                 48,
+                 8,
+-                conversion_word(8, YCbCrRange::Full, YCbCrMatrix::Bt709),
++                conversion_word(8, YCbCrRange::Full, YCbCrMatrix::Bt709, false),
+                 0
+             ]
+         );
+@@ -316,10 +318,16 @@ mod tests {
+         let tail = YCbCrInPlace::of(&planes(PixelFormat::YCBCR84202P, [64, 16], [0, 16]))
+             .expect("chroma first");
+         assert_eq!(tail.view_bytes(), 64 + 4 * 16 + 8);
++        let srgb = YCbCrInPlace::of(&planes(PixelFormat::YCBCR84202PSRGB, [0, 16], [96, 16]))
++            .expect("8-bit srgb");
++        assert!(srgb.is_srgb());
++        assert_eq!(
++            srgb.words()[YCbCrInPlace::CONVERSION],
++            conversion_word(8, YCbCrRange::Full, YCbCrMatrix::Bt709, true)
++        );
+         for pf in [
+             PixelFormat::YCBCR84222P,
+             PixelFormat::YCBCR84442P,
+-            PixelFormat::YCBCR84202PSRGB,
+             PixelFormat::RGB84202P,
+             PixelFormat::YCBCR104202PPACKED,
+         ] {
