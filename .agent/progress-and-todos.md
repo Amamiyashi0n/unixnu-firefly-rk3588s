@@ -216,3 +216,21 @@
   5. **用户态默认动态壁纸驻留（可选内存优化）**：系统 `Index.plist` 已切 `Sonoma.heic`，但开机仍有 `WallpaperVideoExtension` / `VTDecoderXPCService` 常驻（空闲 `0.0%` CPU，共约 `~150 MB` RSS）。
   6. **高并发瞬时 jetsam**：同时冷启 9+ 款大型应用时仍可能回收后台代理并动用少量 swap。
   7. **Apple 私有生态与实体外设边界**：`Photos` 空图库、iCloud/Siri/Location 等 Apple 私有云服务、以及实体 USB U 盘/MicroSD/SATA 盘与 2.4 GHz 接收器插接实测待按需推进。
+
+## Probes 379–381：收紧 `METAL2VULKAN_SPLIT_VERTS=120000` 彻底根除 Apple `Maps` 首启 `24/24` 触顶（稳定 `6/24`，4.0× 安全裕度，kernel v313 不变）
+- **Probe 378 52 分钟浸泡验收**：`0` `STALL` / `0` `RECOVER` / `0` `fence gave up` / `0` `verify_swap` / `0` `FireflyExit` / `0` `at cap`、`wired 85,112`、`memorystatus 59%`、`0.00M` swap、`bluetoothd 6,561 KB` 平坦无泄漏、`WallpaperVideoExtension` 完全退出、`GPU 310 MHz / 0–3 mW`、`Wi-Fi err=0`。
+- **8 款日常原生应用并发验收（Probe 378）**：`Calculator`、`Calendar`、`Notes`、`Reminders`、`TextEdit`、`Preview`、`Terminal`、`Activity Monitor` 同时运行全部存活、**`0.00M` swap**、`memorystatus 54%`、`0` `STALL`/`RECOVER`/`fence gave up`，退出后瞬间回落 `wired 88,132`、`memorystatus 58%`。
+- **核心改进（`sequoia-probe-381.img`, `sha256=d0bfd89b0d72a7a5bfd5e69748509226adf8e5abd70cd2eefe542c112f08b77e`）**：
+  - 根因复核：Probe 378 默认 `280_000` 在 `PANVK_SUBQUEUE_VERTEX_TILER` 与 `PANVK_SUBQUEUE_FRAGMENT` 流水线重叠下（2–3 个子 pass 在飞）仍使 `Maps` 首启短暂触碰 `24/24`。在主源 `platform/drivers/core/Mali/NativeMaliMetalPlugin.mm`（并更新 `patches/native-mali-plugin-atcall-and-telemetry.patch`）默认设置 `setenv("METAL2VULKAN_SPLIT_VERTS", "120000", 0);`（同步修正此前 `build/sequoia-metal/plugin-macos/NativeMaliMetalPlugin.mm` 副本不同步问题，完整保留 `allowInMemoryCache` 白名单、`64 B` 线性对齐覆盖与作用域 `NATIVE_METAL_FLOW`）。
+  - 经 Probe 379/380 实测确认：`com.apple.WebKit.GPU` 沙盒拦截 `syscall-unix 46`（`sigaction`），故在 Probe 381 中移除无效进程内崩溃处理器，仅保留纯净生产改动。重编 `NativeMaliMetal`（`26,888,128 B`, `imports=417`, `0` 扁平查表, `cdhash=b8e4237e0d6475d0d23fcccedf5f76321a7f58de`）。
+- **实机验证 (`sequoia-probe-381.img`，及 Probe 380 两次启动复核共 3/3 次一致)**：
+  - **空闲基线**：`wired 80,976`、`memorystatus 65%`、`0.00M` swap、`wifixpcstub state=running, runs=1`、`bluetoothd 6,449 KB` footprint。
+  - **Apple `Maps`（`v381_maps.png` 视觉确认）**：**零 `Connection Issue.`**、100% 完整彩色渲染北美 3D 地图与全部城市标签；**连续 3 次启动（`380`×2 + `381`×1）`tiler heap` 峰值全部稳定在 `6/24` chunks（`12 MiB`，4.0× 安全裕度）**，**`0` 次 `at cap 24/24`、`0` `fence gave up`、`0` `STALL`、`0` `RECOVER`、`0` `MadeBeforeRecovery`、`0.00M` swap**。
+  - **全量回归**：`8/8 system_profiler` 全 `rc=0`（`2–4s`）；防火墙 `State = 1`；`HTTPS=200 (0.226s)`；`1.1.1.1` Ping `3/3 (0.0% loss, min 3.571 ms)`；`mali-vk-bench`（UID 501）`dlopen 1 ms` / `READY 161 ms` / compute `297.8 µs` / 1080p **`2,325.0 FPS`** / YCbCr **`113.7 / 114.6 FPS`** `PASS`；`firefly-audio-bench` 3 设备 `underruns=0/overruns=0` `PASS`；`verify --quick` `QUICK_HARDWARE_CHECK_PASSED`（`303 mW`、`42.5°C`、`fan=60/255`、`throttle_steps=0`、`0` USB 错误、TRNG FIPS-140-2 OK）。
+- **最新诚实遗留缺口清单（更新于 Probe 381，全部 P0/P1 日用阻塞已清零）**：
+  1. **`WebKit.GPU` 重多标签偶发 `SIGTRAP` (`rv=0x5`) 自重启（P2）**：`Safari` 恢复多标签（含 `github.com` 与视频元素）时偶发 1 次 `rv=0x5`，随即自动拉起恢复（`1188`、`1490`、`1588` 恢复后均稳定运行，无 Rust panic 日志）。因 `com.apple.WebKit.GPU` 沙盒拦截 `sigaction`（`syscall-unix 46`）且 `corpse` 关闭，后续若要抓取精确 PC/栈需在内核层（脱离冻结 `v313` 后）打印 `SIGTRAP` 现场。
+  2. **`org.unixnu.firefly.usbhci` 启动期退避重试（低风险）**：冷启动早期因 `port 1 not powered by kernel` 退避重试至 `enumDone=1`（稳态 `0.0%` CPU / `1.3 MB` RSS，`SPUSBDataType` `rc=0` / `2s`）。
+  3. **`QuickTime Player` `verify_swap` 内核日志（视觉正常）**：播放视频期间偶发 `AppleCLCD: verify_swap failed` 重复日志（系统闭源组件日志，52 分钟常规浸泡 `0` 条）。
+  4. **空闲 `VTDecoderXPCService` 常驻（可选内存优化）**：`WallpaperVideoExtension` 在静态壁纸 `Sonoma.heic` 下已完全退出；仅 `VTDecoderXPCService` 在播放过视频后保留约 `~95 MB` RSS 空闲待命（`0.0%` CPU）。
+  5. **高并发瞬时 jetsam**：同时冷启 9+ 款大型应用时仍可能回收后台代理（8 款日常应用并发实测 `0.00M` swap、`memorystatus 54%`）。
+  6. **Apple 私有生态与实体外设边界**：`Photos` 空图库、iCloud/Siri/Location 等 Apple 私有云服务、以及实体 USB U 盘/MicroSD/SATA 盘与 2.4 GHz 接收器插接实测待按需推进。

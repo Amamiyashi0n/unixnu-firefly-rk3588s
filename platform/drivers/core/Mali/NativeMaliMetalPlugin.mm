@@ -312,6 +312,7 @@ static id openMaliDevice(unsigned port) {
     const char *progFlow = getprogname();
     const char *flowDefault = (progFlow && strcmp(progFlow, "com.apple.WebKit.GPU") == 0) ? "6" : "7";
     setenv("NATIVE_METAL_FLOW", flowDefault, 0);
+    setenv("METAL2VULKAN_SPLIT_VERTS", "120000", 0);
     setenv("NATIVE_METAL_YCBCR_PLANES", "1", 0);
     setenv("METAL2VULKAN_LOG_PIPELINES", "1", 0);
     char barg[64] = {};
