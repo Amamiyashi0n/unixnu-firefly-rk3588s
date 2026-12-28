@@ -25,9 +25,15 @@ index 66a3f5b..fea78dd 100644
 +    * macOS when WindowServer (ruid=0, euid=_windowserver) uses its own private
 +    * m2v-WindowServer/panvk cache directory verified writable by the plugin. */
 +#if defined(__APPLE__)
++   /* Allow private writable m2v-.../panvk shader cache directories created by
++    * NativeMaliMetal even in processes where __normal_user() returns false
++    * (e.g. WindowServer with ruid=0/euid=_windowserver, or WebKit.GPU where
++    * Seatbelt blocks getegid() and returns (gid_t)-1). */
 +   const char *explicit_dir = os_get_option("MESA_SHADER_CACHE_DIR");
 +   if (!__normal_user() &&
-+       !(explicit_dir && strstr(explicit_dir, "/m2v-WindowServer/") != NULL))
++       !(explicit_dir && strstr(explicit_dir, "/m2v-") != NULL &&
++         strstr(explicit_dir, "/panvk") != NULL &&
++         access(explicit_dir, W_OK) == 0))
 +      return false;
 +#else
     if (!__normal_user())

@@ -465,11 +465,32 @@
   | `m2v-com.apple.WebKit.GPU` | `panvk/` 空 | `panvk/mesa_shader_cache/` 已创建（仍 `0` 文件），`v1/` **`304` 文件** + `chunks/` **`106` 文件**（`hit=56/60` = **`93.3%`**，新 WebGL2 管线 `2 ms` 编译） |
   - 回归全绿：`mali-vk-bench`（`dlopen 2 ms`, `READY 236 ms`, `473.1 fps`, `PASS`）、`firefly-audio-bench`（3 设备, `underruns=0/overruns=0`, `PASS`）、`8/8 system_profiler`、`1.1.1.1` `0.0%` 丢包（`5.572 ms`）、`HTTPS=200`、Firewall `State = 1`、`launchctl list` 非零空、`DiagnosticReports` 空、`verify --quick` `PASS`（`41.6°C`, `fan_pwm=60/255`, `throttle_steps=0`, `0` USB 错, `FIPS-140-2 TRNG OK`）。
   - 截图目视：`v411_gh.png` / `v411_gl.png` 显示桌面、Wi-Fi 5G `-46dBm`、3D Chess 与 Safari (`WEBGL2_OK_FRAMES=30`) 正常运行（注：`Chess` 弹窗与 `bash` 截屏权限弹窗遮挡了部分区域；`gl_cache_test.html` 画布为黑但 `WEBGL2_OK_FRAMES=30` 已执行完成）。
+### Probe 412：根治 `com.apple.WebKit.GPU` PanVK 磁盘缓存空目录 + 真机目视验证 WebGL2 与 Safari `github.com`
+- **根因定位（临时 `.panvk_diag` 实测抓包，最终构建已彻底移除）**：
+  - `com.apple.WebKit.GPUProcess.sb` 沙盒拦截 `getegid()` 并返回 `(gid_t)-1` (`4294967295`)：`fail=enabled uid=501 euid=501 gid=20 egid=4294967295`。
+  - Mesa `u_debug.h` `__normal_user()` 判断 `geteuid() == getuid() && getegid() == getgid()` 返回 `false`，导致 `disk_cache_enabled()` 在 `com.apple.WebKit.GPU` 内静默关闭磁盘缓存。
+- **修复与重建（沿用冻结零膨胀内核 `v314`，`6.92 GiB` / `7,084 MiB`）**：
+  - `platform/drivers/core/Mali/patches/mesa-disk-cache-windowserver.patch`（同步 `build/sequoia-metal/mesa/src/util/disk_cache_os.c`）：在 `disk_cache_enabled()` 中允许 `NativeMaliMetal` 预创建并校验可写（`access(explicit_dir, W_OK) == 0`）的私有 `.../m2v-.../panvk` 缓存目录绕过 `__normal_user()` 误判。
+  - 重编干净版 `libvulkan_panfrost.dylib`（`15,388,200 B`, `imports=220`, `flat=0`, `cdhash=63db526d028de3b3af33d7c392ccab12898a57a7`），确认不含 `.panvk_diag`，更新 `NativeMaliMetal.bundle/`、`cdhashes.json`、`NativeMaliMetal.gpuaddon` 与 `trustcache`，打包 `sequoia-probe-412.img`（`sha256=f3594a62400e99b24e12c8a2f862935234a9d4d96269bc355dedac4801a86ee`）。
+- **实机验证（零手动复位）**：
+  | 指标 | Probe 411 (`v314`) | Probe 412 (`v314` + Clean PanVK) |
+  | --- | --- | --- |
+  | `m2v-com.apple.WebKit.GPU/panvk/mesa_shader_cache/` | `0` 文件（无 `index`） | **`23` 文件（含 `2,097,160 B` `index` + `22` 桶）** |
+  | `m2v-WindowServer/panvk/mesa_shader_cache/` | `85` 文件 | **`161` 文件** |
+  | `WebKit.GPU` 着色器缓存命中 | `hit=56/60` (`93.3%`) | **`hit=58/61` (`95.1%`)** |
+  | `WindowServer` 着色器缓存命中 | `hit=216/232` (`93.1%`) | **`hit=214/231` (`92.6%`)** |
+  | `gl_color_test.html` 真机目视截图 (`v412_gl.png`) | 黑画布（未读像素） | **红底蓝三角形清晰锐利，`LINK=true ERR=0 MID=26,128,255,255 BG=230,51,26,255`** |
+  | Safari `https://github.com` 真机目视截图 (`v412_gh2.png`) | 弹窗遮挡/首帧未完 | **完整首屏无遮挡清晰渲染** |
+  | `hw.memsize` / 并发压力 / Swap | `6.92 GiB` / `67` / `0.00M` | **`6.92 GiB` (`7,428,112,384 B`) / `69` / `0.00M`** |
+  - 回归全绿：`mali-vk-bench`（`dlopen 1 ms`, `READY 262 ms`, `compute 303.3 us`, `1080p 2,186.0 fps`, `YCbCr 111.2/111.3 fps`, `PASS`）、`firefly-audio-bench`（3 设备, `underruns=0/overruns=0`, `PASS`）、`8/8 system_profiler rc=0`、`1.1.1.1` `0.0%` 丢包（`4.766 ms` avg）、`HTTPS=200`、Firewall `State = 1`、`launchctl list` `0` 非零项、`DiagnosticReports` `0` 崩溃、`device-verify.sh --quick` `PASS`（`48.1°C`, `fan_pwm=100/255`, `throttle_steps=0`, `0` USB 错, `FIPS-140-2 TRNG OK`）。
+- **8 GiB LPDDR4x 物理内存核算与 `v315` 实验结论**：
+  - 已稳定解锁 **`6.92 GiB` (`7,084 MiB`)** / `7,936 MiB` 可寻址 DRAM（**`89.3%`**；`0xF0000000..0x100000000` 为 `256 MiB` SoC MMIO，物理上限 `7.75 GiB`）。
+  - 其余 `852 MiB` 构成：`<4 GiB` 静态硬件 DMA 保留区 `434 MiB` + `LOWRAM3` (`0x00800000..0x08400000`, `124 MiB`) + UEFI BootServicesCode `100 MiB` + DMA 间隙 `78 MiB` + `HIGH_EXTRA` `32 MiB` + TF-A/OP-TEE/SPL/GOP/Runtime/ACPI `~84 MiB`。
+  - 实验 `v315`（纳入 `LOWRAM3` + `GAP1..3` = `7,298 MiB` / `7.13 GiB`）：修正 `PTOV_TABLE_SIZE=8`（保持 `__TEXT=0x18c000`、`__TEXT_EXEC=0x994000`、`sites=310,344`）后可启动至 Darwin，但出现 7 个系统守护进程 `75–100%` CPU 风暴与 `/sbin/reboot -q` 时 `vnode_rele_ext` panic；因此安全回退并冻结验证通过的 `v314` (`6.92 GiB`)，工作树已还原。
 - **更新后诚实遗留缺口清单**：
-  1. **`m2v-com.apple.WebKit.GPU/panvk/mesa_shader_cache/` 仍为空（非阻塞）**：目录已由 `NativeMaliMetal` 创建，但 `com.apple.WebKit.GPU` 未写入 `index`/着色器文件（`dmesg` 可见 `deny syscall-unix 95` = `fsync`）；当前 `v1/`（`304` 文件）+ `chunks/`（`106` 文件）已覆盖 **`93.3%` 命中率**，新 WebGL2 管线仅需 `2 ms`。
-  2. **`System Settings -> Network` 的 `Firefly Wi-Fi` 状态圆点（闭源展示层边界）**：因 `Hardware=AirPort`，闭源 `Network.appex` 查询内核 `IO80211Controller`/`CoreWLAN` 显示红点 `Off`（顶栏与实际流量正常在线）。
-  3. **`QuickTime Player` `'&BGA'` 叠加平面探测日志**：保留 `IOMFBNumLayers=2` 导致视频期间 3 层探测交换回退 Mali-G610 合成（画面清晰）。
-  4. **空闲 `VTDecoderXPCService` 常驻缓存**：退出视频后保留 `~28–243 MB` RSS（`0.0%` CPU），属 CoreMedia XPC 默认行为。
-  5. **剩余 ~`1.08 GiB` 物理地址空间未纳入 OS**：`<0x09400000` (`124 MiB` free + TF-A/OP-TEE)、静态 `<4 GiB` 硬件 DMA 保留区 (`512 MiB`, `0x18000000..0x38000000`) 与 GOP/UEFI/MMIO (`0xE6000000..0x100004000`) 已安全排除。
-  6. **Apple 私有生态与精简服务边界**：`Photos` 空图库、`Finder Recents`（`mds` 禁用）为空、`WebGPU` 默认未开启、`iCloud`/`Siri`/`Location`/`Game Center`/语音识别资产下载依赖 Apple 私有账号/云服务。
-  7. **实体外设插接实测边界**：USB 3.0 U 盘、MicroSD、SATA 盘与 2.4 GHz 无线键鼠接收器驱动桥已就绪，待物理插接实测。
+  1. **`System Settings -> Network` 的 `Firefly Wi-Fi` 状态圆点（闭源展示层边界）**：因 `Hardware=AirPort`，闭源 `Network.appex` 查询内核 `IO80211Controller`/`CoreWLAN` 显示红点 `Off`（顶栏与实际流量正常在线）。
+  2. **`QuickTime Player` `'&BGA'` 叠加平面探测日志**：保留 `IOMFBNumLayers=2` 导致视频期间 3 层探测交换回退 Mali-G610 合成（画面清晰）。
+  3. **空闲 `VTDecoderXPCService` 常驻缓存**：退出视频后保留 `~28–243 MB` RSS（`0.0%` CPU），属 CoreMedia XPC 默认行为。
+  4. **剩余 `852 MiB` 物理地址空间未纳入 OS**：其中 `434 MiB` 为活跃 `<4 GiB` 硬件 DMA 保留区、`~84 MiB` 为固件/GOP/ACPI 必需区；`LOWRAM3` (`124 MiB`) 在 `v315` 中触发后台守护进程 CPU 风暴，其余 `GAP1..3` (`78 MiB`) / UEFI BootServicesCode (`100 MiB`) / `HIGH_EXTRA` (`32 MiB`) 可作为后续独立隔离验证增量。
+  5. **Apple 私有生态与精简服务边界**：`Photos` 空图库、`Finder Recents`（`mds` 禁用）为空、`WebGPU` 默认未开启、`iCloud`/`Siri`/`Location`/`Game Center`/语音识别资产下载依赖 Apple 私有账号/云服务。
+  6. **实体外设插接实测边界**：USB 3.0 U 盘、MicroSD、SATA 盘与 2.4 GHz 无线键鼠接收器驱动桥已就绪，待物理插接实测。
