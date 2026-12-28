@@ -417,6 +417,9 @@ static id openMaliDevice(unsigned port) {
         if (directProbe || sandboxAllowsDir(panvkCache)) {
             if (mkdir(panvkCache, 0700) == 0 || errno == EEXIST) {
                 if (access(panvkCache, W_OK) == 0) {
+                    char panvkSub[624];
+                    snprintf(panvkSub, sizeof(panvkSub), "%s/mesa_shader_cache", panvkCache);
+                    mkdir(panvkSub, 0700);
                     setenv("MESA_SHADER_CACHE_DIR", panvkCache, 1);
                     setenv("MESA_SHADER_CACHE_MAX_SIZE", "128M", 0);
                 }

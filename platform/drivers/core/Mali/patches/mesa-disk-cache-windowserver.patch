@@ -1,8 +1,22 @@
 diff --git a/src/util/disk_cache_os.c b/src/util/disk_cache_os.c
-index 66a3f5b..f0d99e8 100644
+index 66a3f5b..fea78dd 100644
 --- a/src/util/disk_cache_os.c
 +++ b/src/util/disk_cache_os.c
-@@ -1002,9 +1002,18 @@ disk_cache_generate_cache_dir(void *mem_ctx, const char *gpu_name,
+@@ -158,6 +158,13 @@ find_or_create_dir(const char *path, bool mkdir_with_parents_if_needed)
+    if (path[0] == '\0')
+       return -1;
+ 
++   /* Fast path: avoid walking parent directories from '/' (seatbelt profiles
++    * such as com.apple.WebKit.GPU may deny metadata stat() on /var while
++    * allowing direct access to the process's own cache directory). */
++   struct stat sb;
++   if (stat(path, &sb) == 0 && S_ISDIR(sb.st_mode))
++      return 0;
++
+    p = strdup(path);
+    end = p + strlen(p) + 1; /* end points to the \0 terminator */
+    for (char *q = p; q != end; q++) {
+@@ -1002,9 +1009,18 @@ disk_cache_generate_cache_dir(void *mem_ctx, const char *gpu_name,
  bool
  disk_cache_enabled()
  {
