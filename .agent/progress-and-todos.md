@@ -339,3 +339,21 @@
   4. **4 GiB 物理内存极压 jetsam**：同时冷启 10+ 款大型应用时触发系统 `-9` 回收后台代理与少量 swap（常规多标签 Safari + WebGL2 + 视频 + Maps 并发稳定）。
   5. **Apple 私有生态与精简服务边界**：`Photos` 空图库且因 `mobileassetd` 按 Probe 162 精简策略禁用导致 `mobileassetd.v2` 查表失败/主窗口空白；`Finder Recents` 因 Spotlight (`mds`) 禁用为空；`iCloud`/`Siri`/`Location` 等 Apple 私有云服务不可用。
   6. **实体外设插接实测边界**：USB 3.0 U 盘、MicroSD、SATA 盘与 2.4 GHz 无线键鼠接收器驱动桥已就绪，待物理插接实测。
+
+## Probe 400：全面收口官方沙盒 GUI 应用 Mali Metal 跳过缺陷 + 重新启用 `com.apple.mobileassetd` 恢复 `Photos.app`（kernel `v313` 不变）
+- **1h13m 浸泡审计（`sequoia-probe-399.img`）**：`uptime 1:13`、`load 1.75`、**`0.00M` swap**、**`power_mw=70 mW`**（`saved_pct=52%`）、`40.7°C`、`fan_pwm=60/255`、`throttle_steps=0`、`76,850` 次无线传输 `err=0`、`launchctl nonzero=0`、`DiagnosticReports` 零崩溃。
+- **本轮实测捕获并根除的两大日用缺口**：
+  1. **`Photos.app` 主窗口空白**：定位因 Probe 162 禁用了 `com.apple.mobileassetd` 导致 `mobileassetd.v2` 查表失败；实测持久化重新启用 `com.apple.mobileassetd` 后稳定 **`0.0%` CPU / `34–41 MB` RSS**（跨冷重启持久化 `running, runs=1`），完整恢复 **`What's New in Photos`** 原生界面及蓝色 `Get Started` 按钮，并消除后台 `axassetsd` 的 `MobileAsset:V2` 报错。
+  2. **大批官方沙盒 GUI 应用被跳过 Mali Metal 加速**：实测 `Chess`（卡在 `100.5%` CPU 未弹出棋盘窗口）、`Font Book`（`99.2%` CPU）、`Calculator`、`Calendar`、`Reminders`、`App Store` 均打印 `skipping Metal in tightly-sandboxed helper without writable cache`。在 [NativeMaliMetalPlugin.mm](platform/drivers/core/Mali/NativeMaliMetalPlugin.mm)（另存补丁 `patches/native-mali-plugin-gui-apps-metal.patch`）改为按 `NSBundle.mainBundle.bundlePath` 统一放行 `/System/Applications/*.app`、`/Applications/*.app` 与 Cryptex `Safari.app`（仅限 `.app` 主包，继续快速跳过无界面 `.xpc`/`.appex` 紧沙盒辅助进程）。
+- **打包与验收（`sequoia-probe-400.img`, `sha256=a9da02a6acfdfeb203a4f23c8ad2e440edbaad8926d508fadec4cec5bb3a9d48`, `NativeMaliMetal` `26,774,256 B`, `imports=421`, `cdhash=e932a48135a65573f27d8125639576b158a7a5cf`）**：
+  - **3D Apple `Chess`**：`READY (376 ms)`、`c24/0 d24 D40 F0 vkpipe=21/392ms`，目视确认完整 3D 木质棋盘、高光阴影金属/陶瓷棋子与 `Game Center` 表单流畅渲染，`sjeng.ChessEngine` 正常运行，`0` 崩溃、`0` `first problem`。
+  - **`Font Book` (`READY 381 ms`)、`Calculator` (`READY 346 ms`)、`Photos` (`READY 350 ms`)、`Calendar` (`READY 301 ms`)**：全部直接接入 `NativeBridgeMetalDevice`，**0 次 `skipping Metal`**、`0.00M` swap、`mobileassetd 0.0%` CPU；`Disk Utility`、`Activity Monitor`、`App Store`、`Music` 全部目视/运行正常。
+  - **正版 `Safari`（`stress2.html`）**：`ANGLE WebGL enabled: supportsFamily(Mac2)=YES`、`READY (329 ms)`、**`vkpipe=17/221ms`（均值 `13 ms/管线`）**、`c678/0 d677 D5925 F0`；目视确认 `C2D=OK | GL=OK | LINK=true | GL_DREW=1`（WebGL2 等离子着色器 + `Canvas2D OK f=157` + 720p H.264 `<video>`）。
+  - **全量回归**：`usbhci` / `wifixpcstub` / `wifista` / `netbiosd` / `mobileassetd` 全 `running (runs=1)`、`audiomxd` 按需启动稳定 `running`、`NONZERO_NON_JETSAM=0`、防火墙 `State = 1`、`1.1.1.1` `3/3 (0.0% loss, min 2.706 / avg 4.099 ms)`、`HTTPS=200 (1.191s)`、`8/8 system_profiler rc=0 (2–4s)`、`mali-vk-bench`（1080p Graphics `2,136.5 FPS`, YCbCr `114.1/107.9 FPS`, `PASS`）、`firefly-audio-bench`（3 设备、`0` underruns/overruns、`PASS`）、`verify --quick` `PASS`（`42.5°C`, `237 mW`, `fan_pwm=60/255`, `throttle_steps=0`, `0` USB 错误, FIPS-140-2 TRNG OK）、`prune --keep 1` 回收 `148.02 MiB`、`doctor 16/16`。
+- **更新后诚实遗留缺口清单（Probe 400，所有可修复的日用功能/崩溃/WebKit GPU/WebGL1+2/沙盒应用 Metal/`Photos` 缺口均已收口）**：
+  1. **极个别着色器冷编译尖峰（`com.apple.WebKit.GPU`）**：常规 17 条管线仅需 `221 ms`（`13 ms/条`）；偶发某条复杂 NIR/Bifrost 管线（`panvk_vX_shader.c` `0x487e1c -> 0x37b9cc`）在无磁盘缓存沙盒下冷编译约 `13–19s`（同进程内复用，零崩溃）。
+  2. **`QuickTime Player` `'&BGA'` 叠加平面探测日志**：保留 `IOMFBNumLayers=2`（VOP2 `Esmart3` 硬件光标平面）导致视频期间 3 层探测交换（`0x26424741`）按设计拒绝并回退 Mali-G610 合成（`verify_swap failed` 日志，画面清晰无异常）。
+  3. **空闲 `VTDecoderXPCService` 常驻缓存**：退出视频后保留 `~28–243 MB` RSS（`0.0%` CPU），属 macOS CoreMedia XPC 默认行为。
+  4. **4 GiB 物理内存极压 jetsam**：同时冷启 10+ 款大型应用时触发系统 `-9` 回收后台代理与少量 swap；常规 5 款日常应用或 Safari+WebGL2+视频+Maps 并发均 `0.00M` swap。
+  5. **Apple 私有生态与精简服务边界**：`Photos` 当前为空图库（`originals/` 无照片，界面已完整可用）；`Finder Recents` 因 Spotlight（`mds`）禁用为空；`iCloud`/`Siri`/`Location`/`Game Center`/语音识别资产下载等依赖 Apple 私有账号/云服务。
+  6. **实体外设插接实测边界**：USB 3.0 U 盘、MicroSD、SATA 盘与 2.4 GHz 无线键鼠接收器驱动桥已就绪，待物理插接实测。

@@ -1,0 +1,22 @@
+--- a/NativeMaliMetalPlugin.mm
++++ b/NativeMaliMetalPlugin.mm
+@@ -399,7 +399,19 @@
+     if (!device) {
+         const char *forceSb = getenv("NATIVE_METAL_FORCE_SANDBOX_GPU");
+         const char *prog = getprogname();
++        bool isGuiApp = false;
++        @autoreleasepool {
++            NSString *bp = NSBundle.mainBundle.bundlePath;
++            if (bp && [bp hasSuffix:@".app"]) {
++                if ([bp hasPrefix:@"/System/Applications/"] ||
++                    [bp hasPrefix:@"/Applications/"] ||
++                    [bp hasPrefix:@"/System/Volumes/Preboot/Cryptexes/App/System/Applications/"]) {
++                    isGuiApp = true;
++                }
++            }
++        }
+         const bool allowInMemoryCache = (forceSb && strcmp(forceSb, "1") == 0) ||
++            isGuiApp ||
+             (prog && (strcmp(prog, "com.apple.WebKit.GPU") == 0 ||
+                       strcmp(prog, "Safari") == 0 ||
+                       strcmp(prog, "Preview") == 0 ||
