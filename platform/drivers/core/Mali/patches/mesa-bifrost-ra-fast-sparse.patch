@@ -1,0 +1,305 @@
+diff --git a/src/panfrost/compiler/bifrost/bi_ra.c b/src/panfrost/compiler/bifrost/bi_ra.c
+index 5e8e9bc..449827a 100644
+--- a/src/panfrost/compiler/bifrost/bi_ra.c
++++ b/src/panfrost/compiler/bifrost/bi_ra.c
+@@ -141,28 +141,53 @@ lcra_test_linear(struct lcra_state *l, unsigned *solutions, unsigned i)
+    return true;
+ }
+ 
++static inline uint64_t
++lcra_forbidden_bits(nodearray_value constraint, unsigned sol_j)
++{
++   if (!constraint)
++      return 0;
++   uint64_t mask = (uint64_t)constraint;
++   return (sol_j >= 7) ? (mask << (sol_j - 7)) : (mask >> (7 - sol_j));
++}
++
+ static bool
+ lcra_solve(struct lcra_state *l)
+ {
+    for (unsigned step = 0; step < l->node_count; ++step) {
+       if (l->solutions[step] != ~0)
+          continue;
+-      if (l->affinity[step] == 0)
++      uint64_t allowed = l->affinity[step];
++      if (allowed == 0)
+          continue;
+ 
+-      bool succ = false;
+-
+-      u_foreach_bit64(r, l->affinity[step]) {
+-         l->solutions[step] = r;
+-
+-         if (lcra_test_linear(l, l->solutions, step)) {
+-            succ = true;
+-            break;
++      uint64_t avail = allowed;
++      if (nodearray_is_sparse(&l->linear[step])) {
++         nodearray_sparse_foreach(&l->linear[step], elem) {
++            unsigned j = nodearray_sparse_key(elem);
++            unsigned sol_j = l->solutions[j];
++            if (sol_j == ~0)
++               continue;
++            avail &= ~lcra_forbidden_bits(nodearray_sparse_value(elem), sol_j);
++            if (!avail)
++               break;
++         }
++      } else {
++         nodearray_value *row = l->linear[step].dense;
++         for (unsigned j = 0; j < l->node_count; ++j) {
++            unsigned sol_j = l->solutions[j];
++            if (sol_j == ~0)
++               continue;
++            avail &= ~lcra_forbidden_bits(row[j], sol_j);
++            if (!avail)
++               break;
+          }
+       }
+ 
+-      /* Out of registers - prepare to spill */
+-      if (!succ) {
++      if (avail) {
++         l->solutions[step] = (unsigned)__builtin_ctzll(avail);
++      } else {
++         /* Out of registers - prepare to spill */
++         l->solutions[step] = 63u - (unsigned)__builtin_clzll(allowed);
+          l->spill_node = step;
+          return false;
+       }
+@@ -319,12 +344,69 @@ bi_make_affinity(uint64_t clobber, unsigned count, bool split_file)
+    return ~clobbered;
+ }
+ 
++static void
++bi_live_set_add(uint32_t *live_list, uint32_t *live_pos, uint32_t *live_count,
++                unsigned v)
++{
++   if (live_pos[v] == UINT32_MAX) {
++      live_pos[v] = *live_count;
++      live_list[(*live_count)++] = v;
++   }
++}
++
++static void
++bi_live_set_remove(uint32_t *live_list, uint32_t *live_pos,
++                   uint32_t *live_count, unsigned v)
++{
++   uint32_t pos = live_pos[v];
++   if (pos == UINT32_MAX)
++      return;
++   uint32_t last = live_list[--(*live_count)];
++   live_list[pos] = last;
++   live_pos[last] = pos;
++   live_pos[v] = UINT32_MAX;
++}
++
++static void
++bi_liveness_ins_update_ra_sparse(uint8_t *live, uint32_t *live_list,
++                                 uint32_t *live_pos, uint32_t *live_count,
++                                 bi_instr *ins)
++{
++   bi_foreach_dest(ins, d) {
++      unsigned v = ins->dest[d].value;
++      live[v] &= ~bi_writemask(ins, d);
++      if (!live[v])
++         bi_live_set_remove(live_list, live_pos, live_count, v);
++   }
++
++   bi_foreach_ssa_src(ins, src) {
++      unsigned v = ins->src[src].value;
++      unsigned count = bi_count_read_registers(ins, src);
++      unsigned rmask = BITFIELD_MASK(count);
++
++      live[v] |= (rmask << ins->src[src].offset);
++      if (live[v])
++         bi_live_set_add(live_list, live_pos, live_count, v);
++   }
++}
++
+ static void
+ bi_mark_interference(bi_block *block, struct lcra_state *l, uint8_t *live,
++                     uint32_t *live_list, uint32_t *live_pos,
+                      uint64_t preload_live, unsigned node_count, bool is_blend,
+                      bool split_file, unsigned arch)
+ {
+    bool aligned_sr = arch >= 9;
++   uint32_t live_count = 0;
++   for (unsigned i = 0; i < node_count; ++i) {
++      if (live[i]) {
++         live_pos[i] = live_count;
++         live_list[live_count++] = i;
++      } else {
++         live_pos[i] = UINT32_MAX;
++      }
++   }
++
+    bi_foreach_instr_in_block_rev(block, ins) {
+       /* Mark all registers live after the instruction as
+        * interfering with the destination */
+@@ -348,7 +430,8 @@ bi_mark_interference(bi_block *block, struct lcra_state *l, uint8_t *live,
+ 
+          l->affinity[node] &= affinity;
+ 
+-         for (unsigned i = 0; i < node_count; ++i) {
++         for (uint32_t li = 0; li < live_count; ++li) {
++            unsigned i = live_list[li];
+             uint8_t r = live[i];
+ 
+             /* Nodes only interfere if they occupy
+@@ -393,15 +476,16 @@ bi_mark_interference(bi_block *block, struct lcra_state *l, uint8_t *live,
+             BITFIELD64_MASK(16) |
+             BITFIELD64_BIT(bi_preload_reg(BI_PRELOAD_BLEND_LINK, arch));
+ 
+-         for (unsigned i = 0; i < node_count; ++i) {
+-            if (live[i])
+-               l->affinity[i] &= ~clobber;
++         for (uint32_t li = 0; li < live_count; ++li) {
++            unsigned i = live_list[li];
++            l->affinity[i] &= ~clobber;
+          }
+       }
+ 
+       /* Update live_in */
+       preload_live = bi_postra_liveness_ins(preload_live, ins);
+-      bi_liveness_ins_update_ra(live, ins);
++      bi_liveness_ins_update_ra_sparse(live, live_list, live_pos, &live_count,
++                                       ins);
+    }
+ 
+    block->reg_live_in = preload_live;
+@@ -413,14 +497,21 @@ bi_compute_interference(bi_context *ctx, struct lcra_state *l, bool full_regs)
+    bi_compute_liveness_ra(ctx);
+    bi_postra_liveness(ctx);
+ 
++   uint32_t *live_list = malloc(ctx->ssa_alloc * sizeof(uint32_t));
++   uint32_t *live_pos = malloc(ctx->ssa_alloc * sizeof(uint32_t));
++
+    bi_foreach_block_rev(ctx, blk) {
+       uint8_t *live = mem_dup(blk->live_out, ctx->ssa_alloc);
+ 
+-      bi_mark_interference(blk, l, live, blk->reg_live_out, ctx->ssa_alloc,
+-                           ctx->inputs->is_blend, !full_regs, ctx->arch);
++      bi_mark_interference(blk, l, live, live_list, live_pos, blk->reg_live_out,
++                           ctx->ssa_alloc, ctx->inputs->is_blend, !full_regs,
++                           ctx->arch);
+ 
+       free(live);
+    }
++
++   free(live_pos);
++   free(live_list);
+ }
+ 
+ static struct lcra_state *
+@@ -1275,8 +1366,10 @@ bi_register_allocate(bi_context *ctx)
+    bi_coalesce_tied(ctx);
+    squeeze_index(ctx);
+ 
+-   /* Try with reduced register pressure to improve thread count */
+-   if (ctx->arch >= 7) {
++   /* Try with reduced register pressure to improve thread count. Skip if we
++    * already spilled in SSA to fit within the full register file, since 32
++    * registers is guaranteed to fail and wastes a full interference graph build. */
++   if (ctx->arch >= 7 && spill_count == ctx->info.tls_size) {
+       l = bi_allocate_registers(ctx, &success, false);
+ 
+       if (success) {
+diff --git a/src/panfrost/compiler/bifrost/bi_spill_ssa.c b/src/panfrost/compiler/bifrost/bi_spill_ssa.c
+index 201483f..6af881b 100644
+--- a/src/panfrost/compiler/bifrost/bi_spill_ssa.c
++++ b/src/panfrost/compiler/bifrost/bi_spill_ssa.c
+@@ -161,6 +161,9 @@ struct spill_ctx {
+ 
+    /* Set of values currently available in the register file */
+    BITSET_WORD *W;
++   uint32_t *w_list;
++   uint32_t *w_pos;
++   uint32_t w_count;
+ 
+    /* |W| = Current register pressure */
+    unsigned nW;
+@@ -453,6 +456,10 @@ insert_W(struct spill_ctx *ctx, unsigned v)
+    assert(!BITSET_TEST(ctx->W, v));
+ 
+    BITSET_SET(ctx->W, v);
++   if (ctx->w_list && ctx->w_pos[v] == UINT32_MAX) {
++      ctx->w_pos[v] = ctx->w_count;
++      ctx->w_list[ctx->w_count++] = v;
++   }
+    ctx->nW += node_size(ctx, v);
+ }
+ 
+@@ -464,6 +471,13 @@ remove_W(struct spill_ctx *ctx, unsigned v)
+    assert(BITSET_TEST(ctx->W, v));
+ 
+    BITSET_CLEAR(ctx->W, v);
++   if (ctx->w_list && ctx->w_pos[v] != UINT32_MAX) {
++      uint32_t pos = ctx->w_pos[v];
++      uint32_t last = ctx->w_list[--ctx->w_count];
++      ctx->w_list[pos] = last;
++      ctx->w_pos[last] = pos;
++      ctx->w_pos[v] = UINT32_MAX;
++   }
+    ctx->nW -= node_size(ctx, v);
+ }
+ 
+@@ -1160,8 +1174,8 @@ limit(struct spill_ctx *ctx, bi_instr *I, unsigned m)
+    struct candidate *candidates = alloca(ctx->nW * sizeof(struct candidate));
+    unsigned j = 0;
+ 
+-   int i;
+-   BITSET_FOREACH_SET(i, ctx->W, ctx->n_alloc) {
++   for (uint32_t wi = 0; wi < ctx->w_count; ++wi) {
++      unsigned i = ctx->w_list[wi];
+       assert(j < ctx->nW);
+ 
+       dist_t next_use = ctx->next_uses[i];
+@@ -1191,7 +1205,7 @@ limit(struct spill_ctx *ctx, bi_instr *I, unsigned m)
+    /* Evict what doesn't fit */
+    unsigned new_weight = 0;
+ 
+-   for (i = 0; i < j; ++i) {
++   for (unsigned i = 0; i < j; ++i) {
+       unsigned v = candidates[i].node;
+       unsigned comps = node_size(ctx, v);
+ 
+@@ -1510,6 +1524,9 @@ bi_spill_ssa(bi_context *ctx, unsigned k)
+    /* we may need to allocate some temporaries for spilling PHIs, hence the max_temps */
+    BITSET_WORD *W = ralloc_array(memctx, BITSET_WORD, BITSET_WORDS(n));
+    BITSET_WORD *S = ralloc_array(memctx, BITSET_WORD, BITSET_WORDS(n));
++   uint32_t *w_list = ralloc_array(memctx, uint32_t, n);
++   uint32_t *w_pos = ralloc_array(memctx, uint32_t, n);
++   memset(w_pos, 0xff, n * sizeof(uint32_t));
+    uint32_t *spill_map = ralloc_array(memctx, uint32_t, n);
+    uint32_t *mem_map = ralloc_array(memctx, uint32_t, n);
+    BITSET_WORD *spill_map_store = BITSET_RZALLOC(memctx, n);
+@@ -1539,6 +1556,9 @@ bi_spill_ssa(bi_context *ctx, unsigned k)
+          .blocks = blocks,
+          .k = k,
+          .W = W,
++         .w_list = w_list,
++         .w_pos = w_pos,
++         .w_count = 0,
+          .S = S,
+          .size = sizes,
+          .spill_max = 2*n,
+@@ -1556,6 +1576,8 @@ bi_spill_ssa(bi_context *ctx, unsigned k)
+       compute_w_entry(&sctx);
+       compute_s_entry(&sctx);
+       min_algorithm(&sctx);
++      for (uint32_t wi = 0; wi < sctx.w_count; ++wi)
++         w_pos[w_list[wi]] = UINT32_MAX;
+    }
+ 
+    /* Now that all blocks are processed separately, stitch it together */
+@@ -1569,6 +1591,9 @@ bi_spill_ssa(bi_context *ctx, unsigned k)
+          .blocks = blocks,
+          .k = k,
+          .W = W,
++         .w_list = w_list,
++         .w_pos = w_pos,
++         .w_count = 0,
+          .S = S,
+          .size = sizes,
+          .spill_max = 2*n,

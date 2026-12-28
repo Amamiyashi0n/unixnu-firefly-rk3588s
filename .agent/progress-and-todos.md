@@ -374,3 +374,36 @@
   5. **4 GiB 物理内存极压 jetsam**：同时冷启 10+ 款大型应用时触发系统 `-9` 回收后台代理与少量 swap；常规 5 款日常应用或 `Safari`+WebGL2+视频+`Maps` 并发均 `0.00M` swap。
   6. **Apple 私有生态与精简服务边界**：`Photos` 当前为空图库（界面完整可用）；`Finder Recents` 因 Spotlight（`mds`）禁用为空；`WebGPU` 默认未启用；`iCloud`/`Siri`/`Location`/`Game Center`/语音识别资产下载依赖 Apple 私有账号/云服务。
   7. **实体外设插接实测边界**：USB 3.0 U 盘、MicroSD、SATA 盘与 2.4 GHz 无线键鼠接收器驱动桥已就绪，待物理插接实测。
+
+## Probes 401–406：根除 Mesa Bifrost/Valhall 巨型着色器 RA O(N²) 瓶颈（`WindowServer` 冷编译提速 `5.7×`、`335 KiB` 着色器提速 `2.66×`、`WebKit.GPU` 提速 `~2×`，kernel `v313` 不变）
+- **实机 `[panvk-prof]` 精确拆解（Probes 401–402，临时探针已全部清除）**：
+  - 推翻“卡在 `nir_opt_algebraic`”的初步猜测，定位真正大头为 `WindowServer` 与 `com.apple.WebKit.GPU` 编译的两类巨型片元着色器（`st=4`）：
+    - **`335 KiB` 片元着色器**（`136,411 -> 38,109` NIR 指令，`nodes=40,713`, `tls=1920`）：基线 `compile=34,335 ms`；
+    - **`169–170 KiB` 片元着色器**（`37,357 -> 18,969` NIR 指令，`nodes=19,790`, `tls=960`）：基线 `WindowServer` `9,820 ms`（`ra=8,326 ms` 占 **85%**）、`WebKit.GPU` `13,952 ms`；
+    - `WindowServer` 冷启动 `vkpipe` 基线合计 **`91/57,606 ms`**。
+  - 进一步定位 `bi_ra.c` / `bi_spill_ssa.c` 三处 100% 数学等价的 O(N²) 热点：
+    1. `bi_register_allocate` 在 `bi_spill_ssa` 已溢出到 `64` 寄存器后仍无条件先尝试注定失败的 `32` 寄存器分配，白建一整遍干涉图；
+    2. `bi_mark_interference` 对每条指令全量扫描 `0..node_count`（`20k × 20k = 4 亿` 次遍历），而实际同时活跃节点仅数十个；
+    3. `lcra_solve` 对每个节点按候选寄存器反复扫描同一行（最多 `64×`），且 `bi_spill_ssa` 的 `limit()` 用 `BITSET_FOREACH_SET` 扫 `40k` 位寻找 ~52 个活跃寄存器。
+- **纯净增量补丁与实测收益（Probes 403–406，`platform/drivers/core/Mali/patches/mesa-bifrost-ra-fast-sparse.patch`，`10,500 B`，已通过基于 `mesa-bifrost-ra-headroom.patch` 的 `git apply --check`）**：
+  - `bi_ra.c`：引入稀疏活跃集（`live_list`/`live_pos`）、SSA 溢出后跳过 32 寄存器尝试、`lcra_solve` 单遍 64 位禁用掩码（`lcra_forbidden_bits`）；
+  - `bi_spill_ssa.c`：为 `ctx->W` 维护稀疏列表（`w_list`/`w_pos`）；
+  - 验证并回退：`bi_out_of_ssa` 64 步截断实验（Probe 405）因破坏 PHI 合并导致多溢出 1 个寄存器（`tls=960->976`, `it=1->2`, `lcra=1113->2532ms`），已彻底回退；
+  - 实测对比（**输出二进制 `169,472 B / tls=960 / regs=64` 与原版比特级一致**）：
+    - `335 KiB` 片元着色器：**`34,335 ms → 12,903 ms`（`2.66×`，省 `21.4 s`）**；
+    - `169 KiB` 片元着色器（`WindowServer`）：**`9,820 ms → 3,780 ms`（`2.60×`，省 `6.04 s`）**；
+    - `170 KiB` 片元着色器（`WebKit.GPU`）：**`13,952 ms → 6,977 ms`（`2.00×`）**；
+    - `WindowServer` 冷启动 `vkpipe`：**`91/57,606 ms → 58/10,107 ms`（`5.7×`）**，累计 115 条管线（含 335 KiB 着色器）仅 `31,073 ms`；
+    - `com.apple.WebKit.GPU` 冷启动 `vkpipe`：**`18,780–21,397 ms → 9,017–13,116 ms`（`~1.6×–2.37×`）**。
+- **最终洁净镜像验收（`sequoia-probe-406.img`, `sha256=22bc7837fb6ac42a48e20db7fb8ce70422770245016063f713582336269f6ee8`, 冻结内核 `v313` 不变）**：
+  - 全量移除临时 `[panvk-prof]` 代码，重编洁净 `libvulkan_panfrost.dylib`（**`15,353,864 B`, `imports=195`, `cdhash=7cd6cd84c0a31cf2bdeac328644c21bb596c06d8`**，与优化前字节数和导入数完全一致）。
+  - 目视验收全部通过：正版 `Safari`（`stress2.html`: `C2D=OK | GL=OK | LINK=true | GL_DREW=1`、WebGL2 等离子着色器、`Canvas2D OK f=476`、720p H.264 `<video>` 流畅播放，`c1897/0 d1894 D16376 F0`；`web_caps.html` CJK+Emoji/`WebAssembly`/`AudioContext` 清晰）、3D `Chess`（`c25/0 d25 p17 F0 vkpipe=21/392ms`）、`Photos`（`What's New in Photos` + 蓝色 `Get Started`）、`Maps` 3D 地球（`c112/0 d112 p24 D10822 F0 vkpipe=21/967ms`）。
+  - 基准与回归全绿：`mali-vk-bench`（1080p Graphics `1,193.4 FPS`, YCbCr `120.6/121.4 FPS`, `compute wrong=0`, `dlopen 1 ms`, `READY 202 ms`, `PASS`）、`firefly-audio-bench`（3 设备、`underruns=0/overruns=0`, `PASS`）、`8/8 system_profiler rc=0 (2–4s)`、Firewall `State = 1`、`1.1.1.1` `3/3 (0.0% loss, min 3.234 ms)`、`HTTPS=200 (1.19s)`、`DiagnosticReports` 空（0 崩溃）、`verify --quick` `PASS`（`45.3°C`, `fan_pwm=100/255`, `throttle_steps=0`, `0` USB 错误, FIPS-140-2 TRNG OK）、`prune --keep 1` 回收 `592.00 MiB`、`doctor 16/16`。
+- **更新后诚实遗留缺口清单（全部为上游巨型着色器固有规模/闭源组件/沙盒/硬件边界，无日用阻塞）**：
+  1. **巨型片元着色器首次冷编译余量**：`WindowServer`（`335 KiB` / `136K` NIR）已降至 `~12.9 s`、`com.apple.WebKit.GPU`（`170 KiB` / `37K` NIR）已降至 `~9–13 s`（此前为 `34.3 s` / `19–21 s`）；余量为 `bifrost_nir` 代数优化（`~3.5 s`）、`bi_ra` `nodearray_orr` 稀疏插入（受 4 GiB 内存安全阈值 `1024` 约束）及无磁盘缓存沙盒导致每次新进程首启需内存重编（同进程内复用，零崩溃）。
+  2. **`System Settings -> Network` 的 `Firefly Wi-Fi` 状态圆点**：闭源 `Network.appex` 查询内核 `IO80211Controller`/`CoreWLAN` 显示红点 `Off`（顶栏与实际流量正常在线）。
+  3. **`QuickTime Player` `'&BGA'` 叠加平面探测日志**：保留 `IOMFBNumLayers=2`（VOP2 硬件光标平面）导致视频期间 3 层探测交换拒绝并回退 Mali-G610 合成（画面清晰）。
+  4. **空闲 `VTDecoderXPCService` 常驻缓存**：退出视频后保留 `~28–243 MB` RSS（`0.0%` CPU）。
+  5. **4 GiB 物理内存极压 jetsam**：同时冷启 10+ 款大型应用时触发系统 `-9` 回收；常规日用并发 `0.00M` swap。
+  6. **Apple 私有生态与精简服务边界**：`Photos` 空图库（界面可用）、`Finder Recents`（`mds` 禁用）为空、`WebGPU` 默认未开启、`iCloud`/`Siri`/`Location`/`Game Center`/语音识别资产下载依赖 Apple 私有账号/云服务；`Books.app` 图标使用 `Assets.car` 渲染。
+  7. **实体外设插接实测边界**：USB 3.0 U 盘、MicroSD、SATA 盘与 2.4 GHz 无线键鼠接收器驱动桥已就绪，待物理插接实测。
