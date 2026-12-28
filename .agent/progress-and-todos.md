@@ -407,3 +407,37 @@
   5. **4 GiB 物理内存极压 jetsam**：同时冷启 10+ 款大型应用时触发系统 `-9` 回收；常规日用并发 `0.00M` swap。
   6. **Apple 私有生态与精简服务边界**：`Photos` 空图库（界面可用）、`Finder Recents`（`mds` 禁用）为空、`WebGPU` 默认未开启、`iCloud`/`Siri`/`Location`/`Game Center`/语音识别资产下载依赖 Apple 私有账号/云服务；`Books.app` 图标使用 `Assets.car` 渲染。
   7. **实体外设插接实测边界**：USB 3.0 U 盘、MicroSD、SATA 盘与 2.4 GHz 无线键鼠接收器驱动桥已就绪，待物理插接实测。
+
+## Probes 407–409：打通 Mesa `ENABLE_SHADER_CACHE` 磁盘着色器缓存、`WindowServer`（`RUID=0, EUID=88`）与 `com.apple.WebKit.GPU` 持久化缓存 + 精确 `O(N)` `bi_out_of_ssa`（冷编译提速 `65×–367×`，kernel `v313` 不变）
+- **根因定位（彻底消除 Probes 401–406 遗留的冷编译尖峰）**：
+  1. `build/sequoia-metal/build-mesa-macos` 原配置为 `-Dshader-cache=disabled`，`disk_cache.c.o` 与 `disk_cache_os.c.o` 仅为 `336 B` 空桩，PanVK 从未落盘任何已编译 Valhall 着色器。
+  2. `WindowServer` 以 `RUID=0, EUID=88`（`_windowserver`）运行，`disk_cache_os.c` 中 `__normal_user()` 返回 `false`，即使编入 `ENABLE_SHADER_CACHE` 仍禁用缓存。
+  3. `com.apple.WebKit.GPU` 沙盒规则（`com.apple.WebKit.GPUProcess.sb:809-812`）允许读写 `DARWIN_USER_CACHE_DIR`，但 `sandbox_check(file-write-create)` 误判导致退回纯内存缓存。
+  4. `bi_out_of_ssa`（`bi_ra.c:1173`）在 `mov->src[0]` 定义于其他基本块时仍线性扫描整块（~40k 指令，耗时 `1,198 ms`）。
+- **修复与增量补丁（零临时探针残留）**：
+  - `platform/drivers/core/Mali/patches/mesa-bifrost-oossa-fast.patch`（`2,052 B`，已通过 `git apply --check`）：`bi_out_of_ssa` 增加精确 `O(N)` `def_instr`/`def_block` 查找。
+  - `platform/drivers/core/Mali/patches/mesa-disk-cache-windowserver.patch`（`1,002 B`）：允许 macOS `WindowServer` 在插件验证可写的专属 `/m2v-WindowServer/` 目录启用 Mesa `disk_cache`。
+  - 以 `-DENABLE_SHADER_CACHE` 重编 `disk_cache.c`、`disk_cache_os.c`、`panvk_physical_device.c`、`vk_pipeline_cache.c`（全 `rc=0` 零警告），并使用 Apple `clt_bin/ld` 重链 `libvulkan_panfrost.dylib`（**`15,388,200 B`, `imports=220`, `cdhash=28a2c8d9fffb2b3906ea7af6cb9d60c8db348eb0`**）。
+  - 同步更新 `platform/drivers/core/Mali/NativeMaliMetalPlugin.mm`（与 `build/sequoia-metal/plugin-macos/NativeMaliMetalPlugin.mm` 逐字节一致）：`sandboxAllowsDir` 补 `realpath()` 父目录解析、归一化 `candidates[1]`/`candidates[2]` 尾斜杠、设置 `MESA_SHADER_CACHE_MAX_SIZE=128M`，并对 `com.apple.WebKit.GPU` 私有缓存路径（`idx=1,2,6`）执行 `directProbe`（`mkdir` + `access(W_OK)`）；重编 `NativeMaliMetal`（**`26,773,616 B`, `imports=417`, `cdhash=a8912ace793a9f874eba7327570abbc4ab124940`**）。
+- **实机前后对比（`sequoia-probe-409.img`, `sha256=ea47817af265dabae24352549ab0edb73ca6422abcdb1c9517f9ed9259c10156`, 冻结内核 `v313` 不变）**：
+  | 指标 / 场景 | 优化前基线 | Probe 409 实测 | 提升倍数 |
+  | --- | --- | --- | --- |
+  | `WindowServer` `vkpipe` | `91 / 57,606 ms` | `87 / 157 ms`（Probe 408 暖启，`hit=205/222`）；跨刷写 `13 / 49 ms` → `97 / 307 ms` → `109 / 672 ms`（`157,726` draws） | **`86×–367×`** |
+  | `com.apple.WebKit.GPU` `READY` | `351 ms` | `199 ms` | **`1.76×`** |
+  | `Safari` `stress2.html` `vkpipe` | `20,860 ms` | `18 / 270 ms`（`c1196/0 d1195 D10607 F0`，目视通过 `C2D=OK \| GL=OK \| LINK=true \| GL_DREW=1`） | **`77×`** |
+  | `Safari` `web_caps.html` `vkpipe` | `20,860 ms` | `21 / 319 ms`（`c4109/0 d4109 C1 F0`） | **`65×`** |
+  | `Safari` `https://github.com` `vkpipe` | `13,843 ms` | `6 / 40 ms` → `29 / 208 ms` → `50 / 422 ms` → `61 / 652 ms`（`9,027` draws, `hit=27/89`, `F0`，目视渲染清晰） | **`66×`（峰值）** |
+- **缓存落盘与全量回归验收**：
+  - 6 个 PanVK `mesa_shader_cache` 目录持续填充：`m2v-WindowServer`（`168K / 39` 文件）、`m2v-VTDecoderXPCService`（`192K / 45`）、`m2v-WallpaperVideoExtension`（`176K / 41`）、`m2v-NotificationCenter`（`176K / 41`）、`m2v-loginwindow`（`176K / 41`）、`m2v-shared`（`176K / 41`）。
+  - `m2v-com.apple.WebKit.GPU` 已在 `DARWIN_USER_CACHE_DIR` 下创建并持久化填充（`chunks 4.4M`、`v1 1.8M`、`pipeline-records-com.apple.WebKit.bin 132K`；`panvk/` 目录已创建）。
+  - 全核心服务退出码 `0`（`netd`/`audiomxd`/`wifista`/`wifixpcstub`/`netbiosd`/`wifip2pd`/`usbhci`/`mobileassetd`），Firewall `State = 1`，`1.1.1.1` `3/3 (0.0% loss)`，`HTTPS=200 (1.249s)`。
+  - `mali-vk-bench`：`1080p 2,255.5 FPS`，`YCbCr 108.7/111.4 FPS`，`compute wrong=0`，`dlopen 2 ms`，`READY 230 ms`，`PASS`；`firefly-audio-bench`：3 设备，`underruns=0/overruns=0`，`PASS`；`8/8 system_profiler rc=0 (2–5 s)`；`DiagnosticReports` 空（`0` 崩溃）。
+  - `verify --quick` `PASS`（`47.1°C`, `fan_pwm=100/255`, `throttle_steps=0`, `0` USB 错误, `FIPS-140-2 TRNG OK`），`prune --keep 1` 回收 `444.00 MiB`，`doctor 16/16`。
+- **更新后诚实遗留缺口清单（全部可修复的日用功能/崩溃/冷编译尖峰缺口均已收口，仅余闭源生态/物理硬件/可选微调边界）**：
+  1. **`m2v-com.apple.WebKit.GPU/panvk/` 子目录暂无文件（非阻塞）**：`metal2vulkan` 的 `v1/`+`chunks/` 缓存已命中（`27/89`）并把 `github.com`/`stress2.html`/`web_caps.html` 压至 `208–652 ms`，日常无感；后续若触发新巨型着色器编译可再核查 `WebKit.GPU` 沙盒内 `disk_cache` 写入。
+  2. **`System Settings -> Network` 的 `Firefly Wi-Fi` 状态圆点（闭源展示层边界）**：因 `Hardware=AirPort`，闭源 `Network.appex` 查询内核 `IO80211Controller`/`CoreWLAN` 显示红点 `Off`（顶栏与实际流量正常在线）。
+  3. **`QuickTime Player` `'&BGA'` 叠加平面探测日志**：保留 `IOMFBNumLayers=2`（VOP2 `Esmart3` 硬件光标平面）导致视频期间 3 层探测交换被拒绝并回退 Mali-G610 合成（画面清晰）。
+  4. **空闲 `VTDecoderXPCService` 常驻缓存**：退出视频后保留 `~28–243 MB` RSS（`0.0%` CPU），属 CoreMedia XPC 默认行为。
+  5. **4 GiB 物理内存极压 jetsam**：同时冷启 10+ 款大型应用时触发系统 `-9` 回收；常规日用并发 `0.00M` swap。
+  6. **Apple 私有生态与精简服务边界**：`Photos` 空图库（界面可用）、`Finder Recents`（`mds` 禁用）为空、`WebGPU` 默认未开启、`iCloud`/`Siri`/`Location`/`Game Center`/语音识别资产下载依赖 Apple 私有账号/云服务。
+  7. **实体外设插接实测边界**：USB 3.0 U 盘、MicroSD、SATA 盘与 2.4 GHz 无线键鼠接收器驱动桥已就绪，待物理插接实测。

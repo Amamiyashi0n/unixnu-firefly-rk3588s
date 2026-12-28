@@ -1,0 +1,57 @@
+diff --git a/src/panfrost/compiler/bifrost/bi_ra.c b/src/panfrost/compiler/bifrost/bi_ra.c
+index 449827a..fc461a0 100644
+--- a/src/panfrost/compiler/bifrost/bi_ra.c
++++ b/src/panfrost/compiler/bifrost/bi_ra.c
+@@ -1172,13 +1172,23 @@ bi_out_of_ssa(bi_context *ctx)
+     */
+    BITSET_WORD *used = BITSET_CALLOC(ctx->ssa_alloc);
+    BITSET_WORD *multiple_uses = BITSET_CALLOC(ctx->ssa_alloc);
++   bi_instr **def_instr = calloc(first_reg, sizeof(bi_instr *));
++   bi_block **def_block = calloc(first_reg, sizeof(bi_block *));
+ 
+-   bi_foreach_instr_global(ctx, I) {
+-      bi_foreach_ssa_src(I, s) {
+-         if (BITSET_TEST(used, I->src[s].value))
+-            BITSET_SET(multiple_uses, I->src[s].value);
+-         else
+-            BITSET_SET(used, I->src[s].value);
++   bi_foreach_block(ctx, block) {
++      bi_foreach_instr_in_block(block, I) {
++         bi_foreach_ssa_src(I, s) {
++            if (BITSET_TEST(used, I->src[s].value))
++               BITSET_SET(multiple_uses, I->src[s].value);
++            else
++               BITSET_SET(used, I->src[s].value);
++         }
++         bi_foreach_dest(I, d) {
++            if (bi_is_ssa(I->dest[d]) && I->dest[d].value < first_reg) {
++               def_instr[I->dest[d].value] = I;
++               def_block[I->dest[d].value] = block;
++            }
++         }
+       }
+    }
+ 
+@@ -1197,10 +1207,12 @@ bi_out_of_ssa(bi_context *ctx)
+             continue;
+          if (BITSET_TEST(multiple_uses, mov->src[0].value))
+             continue;
++         if (def_block[mov->src[0].value] != block || !def_instr[mov->src[0].value])
++            continue;
+ 
+          bool found = false;
+ 
+-         /* Look locally for the write of the SSA */
++         /* Look locally for the write of the SSA (exact: only scans when def is in this block) */
+          bi_foreach_instr_in_block_rev(block, I) {
+             bool bail = false;
+ 
+@@ -1236,6 +1248,8 @@ bi_out_of_ssa(bi_context *ctx)
+       }
+    }
+ 
++   free(def_block);
++   free(def_instr);
+    free(used);
+    free(multiple_uses);
+    return first_reg;

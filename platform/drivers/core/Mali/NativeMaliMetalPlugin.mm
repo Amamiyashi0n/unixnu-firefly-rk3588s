@@ -340,17 +340,37 @@ static id openMaliDevice(unsigned port) {
         if (!isSandboxed) return true;
         char probe[580] = {};
         snprintf(probe, sizeof(probe), "%s/.m2v-probe", dirPath);
-        if (sandbox_check(getpid(), "file-write-create", 1 | 0x40000000, dirPath) != 0 &&
-            sandbox_check(getpid(), "file-write-create", 1 | 0x40000000, probe) != 0) {
-            return false;
+        if (sandbox_check(getpid(), "file-write-create", 1 | 0x40000000, dirPath) == 0 ||
+            sandbox_check(getpid(), "file-write-create", 1 | 0x40000000, probe) == 0) {
+            return true;
         }
-        return true;
+        /* Resolve /var -> /private/var symlink on parent directory for seatbelt matching. */
+        char parent[512] = {};
+        strlcpy(parent, dirPath, sizeof(parent));
+        if (char *sl = strrchr(parent, '/'); sl && sl != parent) {
+            const char *base = sl + 1;
+            *sl = '\0';
+            char rparent[PATH_MAX] = {};
+            if (realpath(parent, rparent)) {
+                char rdir[PATH_MAX + 64] = {};
+                char rprobe[PATH_MAX + 80] = {};
+                snprintf(rdir, sizeof(rdir), "%s/%s", rparent, base);
+                snprintf(rprobe, sizeof(rprobe), "%s/.m2v-probe", rdir);
+                if (sandbox_check(getpid(), "file-write-create", 1 | 0x40000000, rdir) == 0 ||
+                    sandbox_check(getpid(), "file-write-create", 1 | 0x40000000, rprobe) == 0) {
+                    return true;
+                }
+            }
+        }
+        return false;
     };
 
     char candidates[7][512] = {};
     probeSharedUserCacheDir(candidates[0], sizeof(candidates[0]) - 32);
     if (!confstr(_CS_DARWIN_USER_CACHE_DIR, candidates[1], sizeof(candidates[1]) - 32)) candidates[1][0] = 0;
+    else if (size_t l = strlen(candidates[1]); l && candidates[1][l - 1] != '/') strlcat(candidates[1], "/", sizeof(candidates[1]));
     if (!confstr(_CS_DARWIN_USER_TEMP_DIR, candidates[2], sizeof(candidates[2]) - 32)) candidates[2][0] = 0;
+    else if (size_t l = strlen(candidates[2]); l && candidates[2][l - 1] != '/') strlcat(candidates[2], "/", sizeof(candidates[2]));
     if (const char *td = getenv("TMPDIR"); td && td[0]) {
         snprintf(candidates[6], sizeof(candidates[6]) - 32, "%s%s", td, td[strlen(td) - 1] == '/' ? "" : "/");
     }
@@ -368,6 +388,8 @@ static id openMaliDevice(unsigned port) {
     }
 
     id device = nil;
+    const char *progName = getprogname();
+    const bool isWebKitGpu = (progName && strcmp(progName, "com.apple.WebKit.GPU") == 0);
     const unsigned order[] = {0, 1, 2, 6, 5, 3, 4};
     for (unsigned idx : order) {
         if (device || !candidates[idx][0]) continue;
@@ -375,17 +397,29 @@ static id openMaliDevice(unsigned port) {
         if (idx == 0) {
             snprintf(cdir, sizeof(cdir), "%sm2v-shared", candidates[idx]);
         } else {
-            snprintf(cdir, sizeof(cdir), "%sm2v-%s", candidates[idx], getprogname());
+            snprintf(cdir, sizeof(cdir), "%sm2v-%s", candidates[idx], progName ? progName : "app");
         }
-        if (!sandboxAllowsDir(cdir)) continue;
-        mkdir(cdir, 0700);
-        if (access(cdir, W_OK) != 0) continue;
+        /* For com.apple.WebKit.GPU, its sandbox grants r/w on DARWIN_USER_CACHE_DIR/TEMP_DIR
+         * (idx=1,2,6) even when sandbox_check(file-write-create) is overly conservative; test
+         * real mkdir+open(.m2v-probe) directly for those private container paths. */
+        const bool directProbe = isWebKitGpu && (idx == 1 || idx == 2 || idx == 6);
+        if (!directProbe && !sandboxAllowsDir(cdir)) continue;
+        if (mkdir(cdir, 0700) != 0 && errno != EEXIST) {
+            if (isWebKitGpu) mlog("wk cache mkdir fail idx=%u e=%d %s", idx, errno, cdir);
+            continue;
+        }
+        if (access(cdir, W_OK) != 0) {
+            if (isWebKitGpu) mlog("wk cache access fail idx=%u e=%d %s", idx, errno, cdir);
+            continue;
+        }
         char panvkCache[592];
         snprintf(panvkCache, sizeof(panvkCache), "%s/panvk", cdir);
-        if (sandboxAllowsDir(panvkCache)) {
-            mkdir(panvkCache, 0700);
-            if (access(panvkCache, W_OK) == 0) {
-                setenv("MESA_SHADER_CACHE_DIR", panvkCache, 1);
+        if (directProbe || sandboxAllowsDir(panvkCache)) {
+            if (mkdir(panvkCache, 0700) == 0 || errno == EEXIST) {
+                if (access(panvkCache, W_OK) == 0) {
+                    setenv("MESA_SHADER_CACHE_DIR", panvkCache, 1);
+                    setenv("MESA_SHADER_CACHE_MAX_SIZE", "128M", 0);
+                }
             }
         }
         mlog("opening bridge regID=%#llx cache=%s", (unsigned long long)registryID, cdir);
@@ -426,6 +460,12 @@ static id openMaliDevice(unsigned port) {
         setenv("NATIVE_METAL_MEMORY_ONLY_CACHE", "1", 1);
         setenv("METAL2VULKAN_SHADER_CACHE_OPTIONAL", "1", 1);
         setenv("MESA_SHADER_CACHE_DISABLE", "1", 1);
+        if (prog && strcmp(prog, "com.apple.WebKit.GPU") == 0) {
+            mlog("wk cache miss c1=%s c2=%s c6=%s",
+                 candidates[1][0] ? candidates[1] : "-",
+                 candidates[2][0] ? candidates[2] : "-",
+                 candidates[6][0] ? candidates[6] : "-");
+        }
         mlog("opening bridge with pure in-memory shader cache");
         @try {
             device = native_bridge_metal_open(icd, "", registryID, missingSelector);
