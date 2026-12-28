@@ -357,3 +357,20 @@
   4. **4 GiB 物理内存极压 jetsam**：同时冷启 10+ 款大型应用时触发系统 `-9` 回收后台代理与少量 swap；常规 5 款日常应用或 Safari+WebGL2+视频+Maps 并发均 `0.00M` swap。
   5. **Apple 私有生态与精简服务边界**：`Photos` 当前为空图库（`originals/` 无照片，界面已完整可用）；`Finder Recents` 因 Spotlight（`mds`）禁用为空；`iCloud`/`Siri`/`Location`/`Game Center`/语音识别资产下载等依赖 Apple 私有账号/云服务。
   6. **实体外设插接实测边界**：USB 3.0 U 盘、MicroSD、SATA 盘与 2.4 GHz 无线键鼠接收器驱动桥已就绪，待物理插接实测。
+
+## Probe 400 深度全场景复测（无需重编内核/镜像，已核验 18+ 官方应用 / 系统设置 / Web 能力 / PDF / CJK / CLI 工具链）
+- **新增目视与实测通过矩阵（全部 `0.00M` swap、`0` `first problem`、`0` `skipping Metal`、`launchctl` 非零项 `0`）**：
+  - **18+ 官方 Apple 应用全部接入 Mali-G610 Metal**：`Font Book`（`READY 339 ms`, 稳态 `0.0%` CPU）、`Contacts`（`346 ms`）、`Clock`（`362 ms`）、`Dictionary`（`475 ms`）、`Stickies`（`411 ms`）、`Automator`（`256 ms`）、`Console`（`224 ms`）、`Image Capture`（`201 ms`）、`ColorSync Utility`（`200 ms`）、`Chess` 3D（`376 ms`）、`Calculator`（`346 ms`）、`Calendar`（`301 ms`）、`Photos`（`350 ms`）、`Disk Utility`、`Activity Monitor`、`App Store`、`Music`、`TV`、`Preview`、`TextEdit`、`QuickTime Player`、`Maps`、`Safari`（`openAndSavePanelService` `223 ms`）。
+  - **Web 现代能力实测（`web_caps.html`）**：中日韩 + Emoji（`中文/日本語/한국어 🚀✅🎨`）清晰渲染；`WebAssembly: true`、`AudioContext: true`、`WebGL2 lost=false maxTex=16384 maxPush/FragTex=16 extCount=31 floatTex=true`、`texImage2D+readPixels RGBA=[34,197,94,255] glErr=0`、H.264+AAC `<video>` 正常播放；`WebGPU`（`navigator.gpu`）默认关闭。
+  - **文档/缩略图/多语言**：`Preview` 打开矢量 PDF 清晰（`Firefly RK3588S PDF OK!`）；`qlmanage -t` 正常生成 PDF 缩略图；`TextEdit` 清晰渲染 `你好 / 日本語 / 한국어 / English`。
+  - **`System Settings` 核心面板**：`About`（`Rockchip RK3588S`、`3.97 GB`、`FFRK3588S008`、`macOS Sequoia 15.8.3`、`31-inch 1920 × 1080`）、`Displays`（`1920×1080` / `1600×900` / `1280×720` / `960×540 HiDPI`）、`Sound`（`3.5mm ES8388` + `HDMI0 Digital LPCM (I2S5)`）、`Network`（`Firewall Active` 绿点、`Ethernet Not connected`；`Firefly Wi-Fi` 因闭源 `Network.appex` 依赖内核 `IO80211Controller`/`CoreWLAN` 仍显示 `Off`，但顶栏/网络实际在线）。
+  - **CLI 开发工具链**：`Python 3.9.6`、`Apple Git 2.39.5`、`Apple clang 17.0.0`、`swift`、`bash`、`zsh`、`curl`、`ssh`、`open` 全部原生可用。
+  - **收尾核验**：`1.1.1.1` `3/3 (0.0% loss, min 3.958 ms)`、`HTTPS=200 (1.149s)`、`verify --quick` `PASS`（`41.6°C`、`184 mW`、`fan_pwm=60/255`、`throttle_steps=0`、`0` USB 错误、FIPS-140-2 TRNG OK）、`doctor 16/16`。
+- **更新后诚实遗留缺口清单（全部为闭源组件/沙盒/硬件物理边界，无日用阻塞）**：
+  1. **`System Settings -> Network` 的 `Firefly Wi-Fi` 状态圆点（新发现展示层边界）**：因 `Hardware=AirPort`（保证 `SPNetworkDataType` 正确显示 `Type: AirPort`），闭源 `Network.appex` 会查询 `CoreWLAN`/`IO80211Controller` 而显示红点 `Off`（实测注入 `utun1/Link` 与 `utun1/AirPort` 仍无效；顶栏 `FireflyStatusBar`、`networksetup -getinfo` 及实测流量均正常在线）。
+  2. **极个别着色器冷编译尖峰（`com.apple.WebKit.GPU`）**：常规 17 条管线仅 `221 ms`（`13 ms/条`）；偶发某条复杂 NIR/Bifrost 管线在无磁盘缓存沙盒下冷编译约 `13–20.6s`（同进程内复用，零崩溃）。
+  3. **`QuickTime Player` `'&BGA'` 叠加平面探测日志**：保留 `IOMFBNumLayers=2`（VOP2 `Esmart3` 硬件光标平面）导致视频期间 3 层探测交换（`0x26424741`）被拒绝并回退 Mali-G610 合成（`verify_swap failed` 日志，画面清晰）。
+  4. **空闲 `VTDecoderXPCService` 常驻缓存**：退出视频后保留 `~28–243 MB` RSS（`0.0%` CPU）。
+  5. **4 GiB 物理内存极压 jetsam**：同时冷启 10+ 款大型应用时触发系统 `-9` 回收后台代理与少量 swap；常规 5 款日常应用或 `Safari`+WebGL2+视频+`Maps` 并发均 `0.00M` swap。
+  6. **Apple 私有生态与精简服务边界**：`Photos` 当前为空图库（界面完整可用）；`Finder Recents` 因 Spotlight（`mds`）禁用为空；`WebGPU` 默认未启用；`iCloud`/`Siri`/`Location`/`Game Center`/语音识别资产下载依赖 Apple 私有账号/云服务。
+  7. **实体外设插接实测边界**：USB 3.0 U 盘、MicroSD、SATA 盘与 2.4 GHz 无线键鼠接收器驱动桥已就绪，待物理插接实测。
