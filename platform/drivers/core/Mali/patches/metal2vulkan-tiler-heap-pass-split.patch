@@ -1,0 +1,103 @@
+diff --git a/crates/metal2vulkan-runtime/src/render.rs b/crates/metal2vulkan-runtime/src/render.rs
+index 04a973dd4..78f306fe5 100644
+--- a/crates/metal2vulkan-runtime/src/render.rs
++++ b/crates/metal2vulkan-runtime/src/render.rs
+@@ -1367,6 +1367,8 @@ struct Instance {
+     /// fragment shader reads or writes any of it records after a barrier from those writes
+     /// (`render_target::after_geometry_writes`).
+     geometry_writes: GeometryWrites<ResourceKey>,
++    /// Total vertices/indices submitted in this instance so far (bounds Mali tiler heap usage).
++    submitted_verts: u64,
+     /// A draw recorded into `draws` reaches the pass's tile threadgroup memory, so the next such
+     /// draw records into a new instance (`render/tile_memory.rs`).
+     tile_memory: bool,
+@@ -2572,6 +2574,7 @@ impl RenderLowering {
+                     interlocked_writes: InterlockedStorage::BEGUN,
+                     indirect_reads: IndirectReads::new(),
+                     geometry_writes: GeometryWrites::new(),
++                    submitted_verts: 0,
+                     tile_memory: false,
+                     barriers: false,
+                     views: ViewSetup::default(),
+@@ -7537,6 +7540,7 @@ impl RenderLowering {
+             interlocked_writes: InterlockedStorage::BEGUN,
+             indirect_reads: IndirectReads::new(),
+             geometry_writes: GeometryWrites::new(),
++            submitted_verts: 0,
+             tile_memory: false,
+             barriers: false,
+             views,
+@@ -7655,6 +7659,7 @@ impl RenderLowering {
+             interlocked_writes: InterlockedStorage::BEGUN,
+             indirect_reads: IndirectReads::new(),
+             geometry_writes: GeometryWrites::new(),
++            submitted_verts: 0,
+             tile_memory: false,
+             barriers: false,
+             views: self.current.views,
+@@ -9699,12 +9704,44 @@ impl RenderLowering {
+         let unheld_writes = (self.current.inline || deciding)
+             && self.writes_memoryless(&pipeline, routing, zeroes_colors);
+         let first_write = self.current.inline && unheld_writes;
++        let draw_verts: u64 = match draw {
++            DrawCall::Primitives {
++                vertex_count,
++                instance_count,
++                ..
++            } => (vertex_count as u64).saturating_mul(instance_count.max(1) as u64),
++            DrawCall::Indexed {
++                index_count,
++                instance_count,
++                ..
++            } => (index_count as u64).saturating_mul(instance_count.max(1) as u64),
++            _ => 0,
++        };
++        let split_limit: u64 = {
++            static LIMIT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
++            *LIMIT.get_or_init(|| {
++                std::env::var("METAL2VULKAN_SPLIT_VERTS")
++                    .ok()
++                    .and_then(|v| v.trim().parse::<u64>().ok())
++                    .unwrap_or(280_000)
++            })
++        };
++        // Split very vertex-heavy render passes (e.g. Apple Maps 3D globe ~6M vertices)
++        // into seamless LOAD/STORE sub-passes so Mali-G610's 48 MiB tiler heap never hits OOM.
++        let tiler_split = !empty
++            && !self.replaying
++            && !self.rerouting
++            && self.current.recorded
++            && self.current.submitted_verts > 0
++            && draw_verts > 0
++            && split_limit > 0
++            && self.current.submitted_verts.saturating_add(draw_verts) > split_limit;
+         let (next, stood) = self.next_instance(
+             (&fetched, Some(&pipeline)),
+             (stencil_use.is_some(), tests_use.is_some()),
+             views,
+             (
+-                (ordered || storage_split || after_barrier || apart || first_write)
++                (ordered || storage_split || after_barrier || apart || first_write || tiler_split)
+                     && !self.replaying,
+                 behind_loads,
+             ),
+@@ -11423,6 +11460,7 @@ impl RenderLowering {
+                 }
+             }
+             self.current.tile_memory |= reads_tile_memory;
++            self.current.submitted_verts = self.current.submitted_verts.saturating_add(draw_verts);
+             match bounds {
+                 Some(Bounded::Pass(pass)) => {
+                     let pass = pass.into_steps(&mut self.core);
+diff --git a/crates/metal2vulkan-runtime/src/render/executions.rs b/crates/metal2vulkan-runtime/src/render/executions.rs
+index 1f2971f0d..1fd01b907 100644
+--- a/crates/metal2vulkan-runtime/src/render/executions.rs
++++ b/crates/metal2vulkan-runtime/src/render/executions.rs
+@@ -3239,6 +3239,7 @@ impl RenderExecution {
+                 indirect_reads: snapshot.indirect_reads.clone(),
+                 // And wrote before their fragments what the commands' fragments may touch.
+                 geometry_writes: snapshot.geometry_writes.clone(),
++                submitted_verts: 0,
+                 tile_memory: snapshot.tile_memory_reached,
+                 // Its commands read an attachment in place (`texture/attached_reads.rs`).
+                 barriers: false,

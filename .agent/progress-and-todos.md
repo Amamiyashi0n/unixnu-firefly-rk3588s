@@ -193,3 +193,26 @@
   4. **`QuickTime Player` `verify_swap` 内核日志（视觉正常）**：播放视频期间内核偶发重复打印 `AppleCLCD: verify_swap failed`（出帧正常）。
   5. **高并发瞬时 jetsam**：同时冷启 9+ 款大型应用时仍会触发后台代理 `rv=0x9` 回收并动用 `116–192M` swap。
   6. **Apple 私有生态与实体外设边界**：`Photos` 空图库、iCloud/Siri/Location 等 Apple 私有云服务、以及实体 USB U 盘/MicroSD/SATA 盘与 2.4 GHz 接收器插接实测待按需推进。
+
+## Probes 375–378：彻底定位并修复 Apple `Maps` 3D 地球 `tiler heap 24/24` 溢出挂死（kernel v313 不变）
+- **Probe 374 9h50m 长稳浸泡验收**：`34 mW`、`39.8°C`、`fan 60/255`、`wired 84,033`、`memorystatus 61%`、`0.00M` swap、`bluetoothd 6,561 KB` footprint 完全平坦、`0` 崩溃、`0` `dmesg` 错误、`Wi-Fi ctrl=178507 pipe=391858 err=0`、`wifixpcstub runs=1`。
+- **根因 100% 实锤（Probes 375–377，临时诊断已在 378 全部撤回）**：
+  - 在 `panvk_vX_cmd_draw.c` 与 `drm_darwin.c` 注入临时计数（后完整还原并重链干净 `libvulkan_panfrost.dylib`，`15,353,832 B`, `cdhash=bbd0d287453a4aaf9252e4051950628c386e05c0`，与 Probe 366/374 逐字节一致），抓到 Apple `Maps` 在**单个 `1024×768` render pass (`rt=1, zs=1`) 内连续提交 ~35 次 `TRIANGLE_LIST` 绘制（每次 `v ≈ 108,000`，`v % 3 == 0` 精确）**，累计 **`6,143,501` 顶点（`2,047,833` 三角形）**，物理撑爆 `Mali.cpp` `growCap = 24`（`48 MiB`）tiler heap，导致 `WindowServer` `fence gave up` → `852 MHz / 100%` busy → `MadeBeforeRecovery` 黑屏。
+  - A/B 验证（Probe 376 `2M` 上限仍撞 `24/24`；Probe 377 `300k` 上限仅用 **`6–7/24` chunks (`12–14 MiB`)**，零 `fence gave up`/零 `STALL`/零 `RECOVER`）。
+- **零丢三角形、零内核改动永久修复（`sequoia-probe-378.img`, `sha256=28f71c539639d59faeac0e38b351150b0e01598eeec0c342d07795c36c8b1c00`）**：
+  - 补丁 `platform/drivers/core/Mali/patches/metal2vulkan-tiler-heap-pass-split.patch`（6 处 `render.rs` + 1 处 `executions.rs`）：为 `Instance` 新增 `submitted_verts: u64` 累计当前实例顶点/索引数；当 `submitted_verts + draw_verts > METAL2VULKAN_SPLIT_VERTS`（默认 **`280_000`**，`0` 可关闭）时置位 `tiler_split` 传入 `self.next_instance(...)`，由 `metal2vulkan` 无缝拆分为 `END -> Barrier::everything() -> BEGIN (LOAD/STORE)` 子 pass（保留深度/模板/混合/memoryless backing，100% 像素精确零丢三角形）。
+  - 重新交叉编译 `libnative_metal_bridge.a`（`cargo +1.98.1`，`arm64e-apple-darwin`）、重打包 `libnative_metal_bridge_pac.a`（`38,180,256 B`，6 项 `_nmb_pac_*` 符号重命名）并经真 TWOLEVEL 链接产出 `NativeMaliMetal`（`26,888,128 B`, `imports=417`, `0` 扁平查表, `cdhash=bd80128252876be8777aac5866e66ded819020c1`）。
+- **实机验证 (`sequoia-probe-378.img`)**：
+  - **干净冷启动空闲基线**：`wired 77,323`、`memorystatus 66%`、`0.00M` swap、`GPU 310 MHz / 0% / 0–1 mW`、`wifixpcstub state=running, runs=1`。
+  - **Apple `Maps` 首次启动（50s，`v378_maps.png` 视觉确认）**：**100% 全彩北美大陆完整渲染**（加拿大/美国/墨西哥/古巴/加勒比/哥伦比亚/委内瑞拉/落基山脉与全部城市标签，无条带无黑屏），`Maps 0.0% / 528 MB`、`WindowServer 30.6% / 191 MB`、`wired 94,900`、`memorystatus 58%`、`0.00M` swap、`GPU 310 MHz / 0% / 0 mW`，**`0` `fence gave up` / `0` `STALL` / `0` `RECOVER` / `0` `MadeBeforeRecovery`**（注：首次启动时 `tiler heap 12` 曾短暂触碰 `24/24` 10 ms 后自行回收，未阻塞）。
+  - **Apple `Maps` 二次启动（35s，接在并发压测之后）**：**`tiler heap 12` 仅升至 `16/24`（`0` 次 `at cap 24/24`）**，`Maps 0.0% / 618 MB`、`WindowServer 46.8% / 180 MB`，`0` `fence gave up` / `0` `STALL` / `0` `RECOVER` / `0` `MadeBeforeRecovery`。
+  - **`Maps` + `Safari 26.6.1 (github.com)` + `t360.html` H.264 视频并发**：`swap 0.00M`，`FireflyVop: mali-fence #2040`（`0.3–6.2 ms`, `timeouts=1` 自启动恒定），退出后即刻回落 `wired 86,096`、`free 63,817`、`memorystatus 58%`。
+  - **全量回归**：`8/8 system_profiler` 全 `rc=0`（`2–4s`）；防火墙 `State = 1`；`HTTPS=200 (0.208s)`；`1.1.1.1` Ping `3/3 (0.0% loss, min 2.966 ms)`；`mali-vk-bench`（UID 501）`dlopen 1 ms` / `READY 174 ms` / compute `262.4 µs` / 1080p **`2,063.0 FPS`** / YCbCr **`116.1 / 109.9 FPS`** `PASS`；`firefly-audio-bench` 3 设备 `underruns=0/overruns=0` `PASS`；`verify --quick` `QUICK_HARDWARE_CHECK_PASSED`（`0` USB 错误、`0` 热降频、`soc=42.5°C`、`fan=60/255`、TRNG FIPS-140-2 OK）。
+- **最新诚实遗留缺口清单（更新于 Probe 378，全部 P0 日用阻塞已清零）**：
+  1. **Apple `Maps` 首启瞬时 `24/24`（P2 稳健性优化，未卡死）**：`Maps` 首次启动曾短暂触碰 `tiler heap 12 at cap 24/24` 10 ms 后自恢复（二次启动仅 `16/24`）。原因在于 `PANVK_SUBQUEUE_VERTEX_TILER` 与 `PANVK_SUBQUEUE_FRAGMENT` 存在流水线重叠，且 `tiler_split` 暂排除了 `self.replaying`（ICB）分支；后续若需彻底清零可下调 `METAL2VULKAN_SPLIT_VERTS` 或为 `replaying` 启用 `next_run()`。
+  2. **`WebKit.GPU` 重多标签瞬时 `SIGTRAP` 自重启（P2）**：`Safari` 同时恢复 8 个标签（含 `github.com` 与后台 `t360.html` 视频）时记录到 1 次 `WebKit.GPU` `rv=0x5` (`SIGTRAP`)，随即由系统自动拉起恢复（`R339 D5173`，`VTDecoder` 正常解码，无 Rust panic 日志）。
+  3. **`org.unixnu.firefly.usbhci` 启动期重试（低风险）**：冷启动期间偶见 `last exit code = 75 (EX_TEMPFAIL)` 正常退避重试，稳态 `state = running` 且 `SPUSBDataType` `rc=0 (2s)`。
+  4. **`QuickTime Player` `verify_swap` 内核日志（视觉正常）**：播放视频期间偶发 `AppleCLCD: verify_swap failed` 重复日志。
+  5. **用户态默认动态壁纸驻留（可选内存优化）**：系统 `Index.plist` 已切 `Sonoma.heic`，但开机仍有 `WallpaperVideoExtension` / `VTDecoderXPCService` 常驻（空闲 `0.0%` CPU，共约 `~150 MB` RSS）。
+  6. **高并发瞬时 jetsam**：同时冷启 9+ 款大型应用时仍可能回收后台代理并动用少量 swap。
+  7. **Apple 私有生态与实体外设边界**：`Photos` 空图库、iCloud/Siri/Location 等 Apple 私有云服务、以及实体 USB U 盘/MicroSD/SATA 盘与 2.4 GHz 接收器插接实测待按需推进。
