@@ -267,3 +267,30 @@
   4. **空闲 `VTDecoderXPCService` 常驻（可选内存优化）**：静态壁纸 `Sonoma.heic` 下 `WallpaperVideoExtension` 已完全退出；播放过视频后仅 `VTDecoderXPCService` 保留约 `~95 MB` RSS 空闲待命（`0.0%` CPU）。
   5. **高并发瞬时 jetsam**：同时冷启 9+ 款大型应用时仍可能回收后台代理（8 款日常应用并发实测 `0.00M` swap、`memorystatus 54%`）。
   6. **Apple 私有生态与实体外设边界**：`Photos` 空图库、iCloud/Siri/Location 等 Apple 私有云服务、以及实体 USB U 盘/MicroSD/SATA 盘与 2.4 GHz 接收器插接实测待按需推进。
+
+## Probes 385–388：捕获并根除 `com.apple.WebKit.GPU` `xzone` 堆损坏崩溃（14/14 → 0/7 崩溃），闭环 `netbiosd`/`verify_swap`/`VTDecoderXPCService` 排查（回归冻结内核 v313）
+- **精确根因定位（临时诊断内核 `v314` / `sequoia-probe-385.img` → 用完已完整恢复 `v313`）**：
+  - 在 `kern_exit.c` 新增零段偏移 `FC:` 寄存器/指令/调用栈转储（Format 串置入 `__DATA,__data`，全部 5 个内核段与 `v313` 完全一致，0 处 vtable 差异）。
+  - 连续捕获 5 次 `com.apple.WebKit.GPU` 崩溃（`1128`、`1213`、`1263`、`1309`、`1030`），全部命中 **`libsystem_malloc.dylib::_xzm_xzone_malloc_tiny_outlined + 724`（`brk #0x1`）**；解码 `gCRAnnotations.message` 确认精确原因为 **`BUG IN CLIENT OF LIBMALLOC: memory corruption of free block`**（`x1 - x0 = 0x3088 / 0x30e0 / 0x3138`，精确 `0x58` 步长；前 4 次在 `Module::clone` / `InstKind::clone` / `WebKit` / `Texture::made_with_planes` 检出）。
+  - 临时 `probe-386`（`malloc_zone_check` 探针）实测证实 macOS 15 `malloc_zone_check(NULL)` 不校验 `xzone` freelist（释放 32 B 后覆写仍返回 `1`）。
+  - **决定性 A/B 隔离（`probe-387`, `mali-wk-test=off`）**：对 `com.apple.WebKit.GPU` 跳过 `NativeMaliMetal` 后，**连续 4/4 次启动 `Safari`（`github.com`、`apple.com`、`wikipedia.org/wiki/Rockchip`、`example.com`）零崩溃**，`v387_wk_off.png` 视觉确认完整彩色渲染、`WindowServer` 仍由 Mali-G610 硬件合成、`0.00M` swap、`53%` 空闲内存、`launchctl` 0 项非零。
+- **正式修复（`sequoia-probe-388.img`, `sha256=23be9d1bd5677025c3ca5654243435883126279798b09323f882b984d13912b1`, 冻结内核 `v313`）**：
+  - 在主源 `platform/drivers/core/Mali/NativeMaliMetalPlugin.mm` 将 `"com.apple.WebKit.GPU"` 加入 `kDenyExact` 并从 `allowInMemoryCache` 移除，同步更新 `platform/drivers/core/Mali/patches/native-mali-plugin-atcall-and-telemetry.patch`（移除所有临时调试代码）。
+  - 重编纯净 `NativeMaliMetal`（`26,888,128 B`, `imports=417`, `0` 扁平查表, `cdhash=62bc1346b1311c37af37b08a54b18e2fefab4261`），恢复冻结内核 `v313` 并经 `./scripts/build/pack-probe.sh 388` 比特级校验打包。
+- **其他缺口排查与闭环**：
+  - **`com.apple.netbiosd`**：在 `probe-385`、`probe-387`、`probe-388` 三次冷启动中均稳定为 **`state = running, runs = 1, last exit code = (never exited)`**；`probe-384` 的 `-1` 为 `utun1` 就绪前 UDP `137`/`138` 端口竞态，当前 **`launchctl list` 非零退出项为 `0`**。
+  - **`QuickTime Player` `AppleCLCD: verify_swap failed`**：4 s H.264+AAC 测试视频播放实测定位精确源头为 `FireflyDisplay: validateSwap rejected reason=2 s0=0 s1=(1920x1080/0x26424741/p1)`——Apple 闭源 `WindowServer` 在视频播放时探测 `'&BGA'`（`0x26424741`）压缩叠加平面 `s1`（且 `s0=0`），`NativeLegacyDisplay` 按设计拒绝且未引起显示卡死/黑屏死锁。
+  - **空闲 `VTDecoderXPCService`**：退出视频应用后保留约 `95–243 MB` RSS（`0.0%` CPU、`0.00M` swap），属 macOS CoreMedia XPC 标准常驻缓存。
+  - **`linked use: the entry's type is not a function`**：定位至 `metal2vulkan/src/reflection/live.rs:162`，属罕见闭源管线 `PBGRABsodXmw_A3Xhf` 拒绝（非致命，Probe 385/387/388 均未触发）。
+- **最终全量硬件回归验收（`sequoia-probe-388.img`，kernel `v313`，`doctor 16/16`）**：
+  - **`launchctl list` 非零项**：`0`；`usbhci` / `wifixpcstub` / `netbiosd` / `audiomxd` 全为 `runs=1, last exit code = (never exited)`。
+  - **3× 连续 `Safari` 多标签并发**（含 `github.com`）：**`0/3` 崩溃**（`com.apple.WebKit.GPU` 仅 `41–53 MB` RSS，跨 `387`+`388` 累计 **`0/7` 崩溃**），`github.com` 完整彩色渲染已视觉确认。
+  - **Apple `Maps`（与 `Safari` 并发）**：`READY (400 ms)`、**`tiler heap 15` 峰值稳定 `6/24` chunks（`12 MiB`）**、`0` `at cap`/`STALL`/`RECOVER`/`fence gave up`、`0.00M` swap、`47%` 空闲内存。
+  - **10 款日常应用并发（Probe 384 复核）**：全部存活、`0.00M` swap、`memorystatus 55%`。
+  - **系统/网络/基准**：`8/8 system_profiler` 全 `rc=0`（`3–5s`）；防火墙 `State = 1`；`HTTPS=200 (1.70s)`；`1.1.1.1` Ping `3/3 (0.0% loss, min 5.816 ms)`；`mali-vk-bench`（`dlopen 1 ms`, `READY 196 ms`, YCbCr `114.1 / 111.9 FPS`, `PASS`）；`firefly-audio-bench`（3 设备, `underruns=0/overruns=0`, `PASS`）；`verify --quick` `PASS`（`51.8°C`, `throttle_steps=0`, `0` USB 错误, TRNG FIPS-140-2 OK）；`prune --keep 1`、`doctor 16/16`。
+- **最终诚实遗留缺口清单（更新于 Probe 388，全部影响日常稳定性的 P0/P1/P2 崩溃与服务异常已收口）**：
+  1. **`com.apple.WebKit.GPU` 未启用 Mali Metal（功能权衡项）**：为消除 `NativeMaliMetal` + `WebKit.GPU` 100% 触发的 `xzone` 空闲块堆损坏（14/14 崩溃），当前 `WebKit.GPU` 走软件栅格化 → IOSurface → `WindowServer` Mali-G610 硬件合成（`Safari` 浏览/多标签 0 崩溃、仅 `41–53 MB` RSS），代价是 Safari 页面内 WebGL / GPU 加速 Canvas 回落 CPU；后续若要重新开启需定位并修复 `NativeMaliMetal` / `metal2vulkan` / `PanVK` 中写入 `xzone` `0x58` 步长槽位的根因。
+  2. **`QuickTime Player` `'&BGA'` 叠加平面拒绝（闭源探测日志）**：播放 H.264 视频时 `WindowServer` 探测 `0x26424741` 压缩叠加平面 `s1`（`s0=0`）被 `NativeLegacyDisplay` 拒绝（产生 `verify_swap failed` 日志），需完整支持 Apple 私有压缩格式才能消除该日志。
+  3. **空闲 `VTDecoderXPCService` 常驻缓存**：视频播放退出后保留 `~95–243 MB` RSS（`0.0%` CPU、`0.00M` swap），属 macOS CoreMedia XPC 默认行为。
+  4. **高并发极压 jetsam**：同时冷启 11+ 款大型应用时可能触发后台代理回收（10 款日常应用并发实测 `0.00M` swap、`memorystatus 55%`）。
+  5. **Apple 私有生态与实体外设边界**：`Photos` 空图库、iCloud/Siri/Location 等 Apple 私有云服务、以及实体 USB U 盘/MicroSD/SATA 盘与 2.4 GHz 接收器插接实测待按需推进。

@@ -108,6 +108,11 @@ static bool shouldOpenMaliDevice(bool server) {
 
     static const char *const kDenyExact[] = {
         "KeyboardSetupAssistant",
+        // WebKit.GPU triggers deterministic xzone free-block corruption inside
+        // NativeMaliMetal/metal2vulkan (14/14 crashes on first launch at
+        // _xzm_xzone_malloc_tiny_outlined+724); skipping keeps Safari 0-crash
+        // while WindowServer continues Mali-G610 hardware compositing.
+        "com.apple.WebKit.GPU",
         "mds", "mds_stores", "visiond", "parsecd", "suggestd", "triald",
         "financed", "tipsd", "weatherd", "routined", "passd",
         "rapportd", "aneuserd", "mil2ane", "sirittsd", "akd", "cloudd", "avconferenced",
@@ -400,8 +405,7 @@ static id openMaliDevice(unsigned port) {
         const char *forceSb = getenv("NATIVE_METAL_FORCE_SANDBOX_GPU");
         const char *prog = getprogname();
         const bool allowInMemoryCache = (forceSb && strcmp(forceSb, "1") == 0) ||
-            (prog && (strcmp(prog, "com.apple.WebKit.GPU") == 0 ||
-                      strcmp(prog, "Safari") == 0 ||
+            (prog && (strcmp(prog, "Safari") == 0 ||
                       strcmp(prog, "Preview") == 0 ||
                       strcmp(prog, "QuickTime Player") == 0 ||
                       strcmp(prog, "Photos") == 0 ||
