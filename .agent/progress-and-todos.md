@@ -512,3 +512,22 @@
   - `mali-vk-bench`: `READY 215 ms`, compute `281.2 us`, `1080p 1947.4 FPS`, YCbCr `115.4/116.5 FPS` PASS; 9 active `mesa_shader_cache` dirs (`WebKit.GPU=22`, `WindowServer=120`).
   - `firefly-audio-bench`: 3 CoreAudio devices, `underruns=0 overruns=0` PASS.
   - `system_profiler`: `8/8 rc=0` (`7.44 GB LPDDR4`); `1.1.1.1` `0.0%` loss (`4.759 ms`), `HTTPS=200`, Firewall `State=1`, `launchctl` 0 nonzero, `DiagnosticReports` empty, `device-verify.sh --quick` PASS (`50.8°C`, `throttle_steps=0`, `0` USB errors, `FIPS-140-2 TRNG OK`).
+
+### Probe 417–418 (v316/v317, 7.65 GiB RAM = 98.7% + Dynamic 40-Bit VeriSilicon vsi-iommu for AV1D)
+- **Kernel:** `24H241-soft-pauth-apfs-v317.macho` (`__TEXT=0x18c000`, `__DATA_CONST=0x1e0000`, `__TEXT_EXEC=0x994000`, `__DATA=0x160000`, `PTOV_TABLE_SIZE=8`, `missed=0`, `248/248` IOMFB PAC diversities exact `deltas=0x0`, `sites=310455`, `orig_sha256=5f37fce08bc8589c3c030dcbc445d244d9b3a73eadb23efbcd364c986a0b0174`, `translated_sha256=4711cdfee755bb425a702e46dd3b02e642a286e9710e64c38f28f139c9b5c687`).
+- **AV1D Dynamic 40-Bit VeriSilicon IOMMU 1.2 (`vsi-iommu`):**
+  - `Rk3588Av1d.cpp`: implemented upstream Linux `drivers/iommu/vsi-iommu.c` register sequence (`0x38c` PTA, `0x1ac` `OUT_OF_BOUND`, `0x380`/`0x388` enable, `0x184` flush) and 40-bit PTE encoding `(pa & 0xfffff000) | ((pa & 0xff00000000) >> 28) | 5u`. Converted `96 MiB` (`0x32000000..0x38000000`) DMA and `112 KiB` `<4 GiB` `PTA+DT+24xPT` to lazy `IOBufferMemoryDescriptor` (`0 B` at boot; live proof `pta=0x257c8000 pg=24576 pt0=0x6d490005 min=0x671ac000 max=0x6d4bf000 cfg=0x10000000 ctl=0x1`), merging `GAP3 + AV1D + LOWRAM1` into one contiguous `2,902 MiB` bank (`0x31600000..0xE6C00000`).
+- **RAM Accounting (`8,192 MiB` LPDDR4 @ 2112 MHz; `7,936 MiB` physically addressable after `256 MiB` SoC MMIO):**
+  - 5 expanded banks (`LOWRAM3` `0x01000000..0x08000000` `112 MiB` with `8 MiB/4 MiB` TF-A/OP-TEE guards + `LOWRAM2` `0x09400000..0x30000000` `620 MiB` + `LOWRAM1` `0x31600000..0xE6C00000` `2,902 MiB` + `LOWRAM_UEFI` `0xE8540000..0xEE900000` `99.75 MiB` + `HIGH_EXTRA` `0x1FE004000..0x200000000` `31.98 MiB`) = **`+3,765.73 MiB` -> `hw.memsize=8210071552` (`7,829.7 MiB` / `7.65 GiB`, `98.7%` of addressable DRAM!)**, `hw.memsize_usable=8210071552`, `vm.swapusage=0.00M`.
+  - Remaining `106 MiB` is purely mandatory firmware/HW carveouts + safety guards (`6 MiB` TF-A + `8 MiB/4 MiB` guards + `16 MiB` OP-TEE + `22 MiB` misc HW DMA/Arena + `25.25 MiB` GOP/UEFI + `23 MiB` runtime/ACPI/FDT).
+- **Live Verification (`sequoia-probe-418.img`, `sha256=df601614c5737225ec5846c07b42034385e6f8f67e4aca876afd2d825a77d0f2`):**
+  - `firefly-venc-bench`: `RC=0` (dual-core 1080p HEVC `414.9 FPS`, GOP4 `401.4 FPS` `2.06x` SMP).
+  - `firefly-vdec-bench`: `RC=0` (dual-core 1080p H.264 `775.0 FPS` / HEVC `1,122.5 FPS`, `2,327 MPix/s`).
+  - `firefly-av1d-bench`: `RC=0` (1080p Intra `110.9 FPS` / GOP4 `213.3 FPS`, `0` byte mismatches vs `dav1d`, AV1->HEVC transcode & 3-silicon pipeline PASS).
+  - `firefly-4k-codec-bench`: `RC=0` (4K H.264 `108.2/200.3 FPS`, 4K HEVC `105.5/308.5 FPS`, 4K AV1 GOP4 `92.1 FPS`, `iso_mism=0/49766400`, zero-copy `'420v'` -> Mali-G610 `113.3 FPS` `8.83 ms/frame`).
+  - `firefly-drivers-e2e`: `23/23` domains, `136/136` DTS nodes, `fails=0`.
+  - `mali-vk-bench`: `READY 177 ms`, compute `269.7 us`, `1080p 1,502.7 FPS`, YCbCr `121.4/110.6 FPS`; 9 active `mesa_shader_cache` dirs (`WebKit.GPU=31`, `WindowServer=123`).
+  - `firefly-audio-bench`: 3 CoreAudio devices, `underruns=0 overruns=0`.
+  - 11 concurrent official Apple apps: `kern.memorystatus_level=66`, `vm.swapusage=0.00M`, whisper-quiet idle (`43.5°C`, `fan_pwm=60/255`, `558 mW`, top `runningboardd 6.9%`, `firefly-wifi-sta 2.5%`, `FireflyStatusBar 2.4%`, `launchd 2.0%`), `DiagnosticReports` empty, `launchctl` 0 nonzero, `8/8 system_profiler rc=0` (`7.65 GB LPDDR4`), `1.1.1.1` `0.0%` loss (`3.706 ms`), `HTTPS=200`, Firewall `State=1`, `device-verify.sh --quick` PASS (`0` USB errors, `0` throttle steps, `FIPS-140-2 TRNG OK`).
+  - WebGL2 visual verification: `gl_color_test.html` (`LINK=true ERR=0 MID=26,128,255,255 BG=230,51,26,255`), `github.com` homepage crisp.
+  - Note: reverse-engineered `Network.appex` (`ANPServiceGenericVPN`, `State:/Network/Interface/<dev>/Link`, `IOConnected`); setting `State:/Network/Interface/utun1/Link = TRUE` still shows red `Off` because `utun` is not an Apple `IO80211Controller` / `IOEthernetInterface` / `NEVPN`.

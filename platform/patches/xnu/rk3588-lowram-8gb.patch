@@ -1,9 +1,9 @@
 diff --git a/osfmk/arm/firefly_boot_probe.h b/osfmk/arm/firefly_boot_probe.h
 new file mode 100644
-index 0000000..fd17bd7
+index 0000000..8e4bd33
 --- /dev/null
 +++ b/osfmk/arm/firefly_boot_probe.h
-@@ -0,0 +1,59 @@
+@@ -0,0 +1,56 @@
 +#ifndef FIREFLY_BOOT_PROBE_H
 +#define FIREFLY_BOOT_PROBE_H
 +
@@ -14,30 +14,27 @@ index 0000000..fd17bd7
 +#endif
 +/* RK3588S 8 GiB LPDDR4x expanded DRAM banks (boot-arg rk3588-lowram=1):
 + *   Physically addressable DRAM = 7,936 MiB (256 MiB [0xF0000000..0x100000000) is SoC MMIO).
++ *   LOWRAM3:     0x01000000..0x08000000 (  112.00 MiB: bisected below OP-TEE w/ 8 MiB/4 MiB guards)
 + *   LOWRAM2:     0x09400000..0x30000000 (  620.00 MiB: merges Venc/Vdec dynamic 40-bit DMA + GAP1/2 + CPU stages)
-+ *   LOWRAM_GAP3: 0x31600000..0x32000000 (   10.00 MiB: unused between /dev/rk* & Av1d WC)
-+ *   LOWRAM1:     0x38000000..0xE6C00000 (2,796.00 MiB: above Av1d WC, below GOP FB 0xE6ED0000)
++ *   LOWRAM1:     0x31600000..0xE6C00000 (2,902.00 MiB: merges GAP3 + Av1d vsi-iommu 96 MiB + LOWRAM1 below GOP FB)
 + *   LOWRAM_UEFI: 0xE8540000..0xEE900000 (   99.75 MiB: pure UEFI boot services code post-EBS)
 + *   HIGH_EXTRA:  0x1FE004000..0x200000000 ( 31.98 MiB: free above owned=0xFE000000)
-+ *   Total extra = 3,557.73 MiB -> ~7,622 MiB (7.44 GiB, 96.0% of addressable DRAM).
-+ *   Strictly excluded: <0x09400000 (SPL/TF-A/OP-TEE/LOWRAM3), 0x30000000..0x31600000 (22 MiB misc HW DMA
-+ *   incl. Venc/Vdec IOMMUv2 DT+PT at 0x31520000/0x31550000), 0x32000000..0x38000000 (96 MiB Av1d WC),
-+ *   0xE6C00000..0xE8540000 (GOP FB + UEFI runtime/ACPI), and 0xEE900000..0x100004000 (runtime + MMIO).
++ *   Total extra = 3,765.73 MiB -> ~7,830 MiB (7.65 GiB, 98.7% of addressable DRAM).
 + */
++#define FIREFLY_LOWRAM3_BASE        0x01000000ULL
++#define FIREFLY_LOWRAM3_SIZE        0x07000000ULL
 +#define FIREFLY_LOWRAM2_BASE        0x09400000ULL
 +#define FIREFLY_LOWRAM2_SIZE        0x26C00000ULL
-+#define FIREFLY_LOWRAM_GAP3_BASE    0x31600000ULL
-+#define FIREFLY_LOWRAM_GAP3_SIZE    0x00A00000ULL
-+#define FIREFLY_LOWRAM1_BASE        0x38000000ULL
-+#define FIREFLY_LOWRAM1_SIZE        0xAEC00000ULL
++#define FIREFLY_LOWRAM1_BASE        0x31600000ULL
++#define FIREFLY_LOWRAM1_SIZE        0xB5600000ULL
 +#define FIREFLY_LOWRAM_UEFI_BASE    0xE8540000ULL
 +#define FIREFLY_LOWRAM_UEFI_SIZE    0x063C0000ULL
 +#define FIREFLY_HIGH_EXTRA_BASE     0x1FE004000ULL
 +#define FIREFLY_HIGH_EXTRA_SIZE     0x01FFC000ULL
-+#define FIREFLY_LOWRAM_TOTAL_SIZE   (FIREFLY_LOWRAM2_SIZE + FIREFLY_LOWRAM_GAP3_SIZE + \
++#define FIREFLY_LOWRAM_TOTAL_SIZE   (FIREFLY_LOWRAM3_SIZE + FIREFLY_LOWRAM2_SIZE + \
 +	                             FIREFLY_LOWRAM1_SIZE + FIREFLY_LOWRAM_UEFI_SIZE + \
 +	                             FIREFLY_HIGH_EXTRA_SIZE)
-+#define FIREFLY_LOWRAM_FIRST_PHYS   FIREFLY_LOWRAM2_BASE
++#define FIREFLY_LOWRAM_FIRST_PHYS   FIREFLY_LOWRAM3_BASE
 +#define FIREFLY_LOWRAM_LAST_PHYS    0x200000000ULL
 +#define FIREFLY_LOWRAM_BANK_COUNT   5
 +#define FIREFLY_MMIO_HOLE_START     0xE6C00000ULL
@@ -65,7 +62,7 @@ index 0000000..fd17bd7
 +#endif
 
 diff --git a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
-index a5de704..bb3d211 100644
+index a5de704..af76867 100644
 --- a/osfmk/arm/pmap/pmap.c
 +++ b/osfmk/arm/pmap/pmap.c
 @@ -79,13 +79,20 @@
@@ -96,8 +93,8 @@ index a5de704..bb3d211 100644
 +#if defined(FIREFLY_MACOS_16K)
 +static struct { pmap_paddr_t lo, hi; } firefly_pa_holes[4]
 +    __attribute__((section("__DATA,__data"))) = {
++	{ 0x08000000ULL, 0x09400000ULL },
 +	{ 0x30000000ULL, 0x31600000ULL },
-+	{ 0x32000000ULL, 0x38000000ULL },
 +	{ 0xE6C00000ULL, 0xE8540000ULL },
 +	{ 0xEE900000ULL, 0x100004000ULL },
 +};
@@ -315,7 +312,7 @@ index 0657906..d96b535 100644
  
  /**
 diff --git a/osfmk/arm64/arm_vm_init.c b/osfmk/arm64/arm_vm_init.c
-index e050e53..2fce4ed 100644
+index e050e53..e09ebde 100644
 --- a/osfmk/arm64/arm_vm_init.c
 +++ b/osfmk/arm64/arm_vm_init.c
 @@ -51,6 +51,13 @@
@@ -341,7 +338,7 @@ index e050e53..2fce4ed 100644
 +    __attribute__((section("__DATA,__data"))) = {
 +	{ FIREFLY_LOWRAM1_BASE, FIREFLY_LOWRAM1_SIZE },
 +	{ FIREFLY_LOWRAM2_BASE, FIREFLY_LOWRAM2_SIZE },
-+	{ FIREFLY_LOWRAM_GAP3_BASE, FIREFLY_LOWRAM_GAP3_SIZE },
++	{ FIREFLY_LOWRAM3_BASE, FIREFLY_LOWRAM3_SIZE },
 +	{ FIREFLY_LOWRAM_UEFI_BASE, FIREFLY_LOWRAM_UEFI_SIZE },
 +	{ FIREFLY_HIGH_EXTRA_BASE, FIREFLY_HIGH_EXTRA_SIZE },
 +};
@@ -359,7 +356,7 @@ index e050e53..2fce4ed 100644
 +    __attribute__((section("__DATA,__data"))) = {
 +	{ FIREFLY_LOWRAM1_BASE, FIREFLY_LOWRAM1_SIZE },
 +	{ FIREFLY_LOWRAM2_BASE, FIREFLY_LOWRAM2_SIZE },
-+	{ FIREFLY_LOWRAM_GAP3_BASE, FIREFLY_LOWRAM_GAP3_SIZE },
++	{ FIREFLY_LOWRAM3_BASE, FIREFLY_LOWRAM3_SIZE },
 +	{ FIREFLY_LOWRAM_UEFI_BASE, FIREFLY_LOWRAM_UEFI_SIZE },
 +	{ FIREFLY_HIGH_EXTRA_BASE, FIREFLY_HIGH_EXTRA_SIZE },
 +};
@@ -609,7 +606,7 @@ index e050e53..2fce4ed 100644
  	va_l1 = dynamic_memory_begin;
  	va_l1_end = va_l1 + ((2 + (mem_segments * 10)) << 20);
 diff --git a/osfmk/vm/vm_resident.c b/osfmk/vm/vm_resident.c
-index bd4bb7f..c66a0a5 100644
+index bd4bb7f..1e02309 100644
 --- a/osfmk/vm/vm_resident.c
 +++ b/osfmk/vm/vm_resident.c
 @@ -82,6 +82,9 @@
@@ -643,8 +640,8 @@ index bd4bb7f..c66a0a5 100644
 +		extern pmap_paddr_t avail_end;
 +		static struct { pmap_paddr_t lo, hi; } kLowBanks[5]
 +		    __attribute__((section("__DATA,__data"))) = {
++			{ FIREFLY_LOWRAM3_BASE, FIREFLY_LOWRAM3_BASE + FIREFLY_LOWRAM3_SIZE },
 +			{ FIREFLY_LOWRAM2_BASE, FIREFLY_LOWRAM2_BASE + FIREFLY_LOWRAM2_SIZE },
-+			{ FIREFLY_LOWRAM_GAP3_BASE, FIREFLY_LOWRAM_GAP3_BASE + FIREFLY_LOWRAM_GAP3_SIZE },
 +			{ FIREFLY_LOWRAM1_BASE, FIREFLY_LOWRAM1_BASE + FIREFLY_LOWRAM1_SIZE },
 +			{ FIREFLY_LOWRAM_UEFI_BASE, FIREFLY_LOWRAM_UEFI_BASE + FIREFLY_LOWRAM_UEFI_SIZE },
 +			{ FIREFLY_HIGH_EXTRA_BASE, FIREFLY_HIGH_EXTRA_BASE + FIREFLY_HIGH_EXTRA_SIZE },
