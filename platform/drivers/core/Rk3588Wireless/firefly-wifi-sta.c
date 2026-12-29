@@ -2139,7 +2139,7 @@ static void ensure_sc_wifi_service_registered(const char *ifname) {
              "-c 'Add :NetworkServices:%s:IPv6:ConfigMethod string Automatic' "
              "-c 'Add :NetworkServices:%s:Interface dict' "
              "-c 'Add :NetworkServices:%s:Interface:DeviceName string %s' "
-             "-c 'Add :NetworkServices:%s:Interface:Hardware string AirPort' "
+             "-c 'Add :NetworkServices:%s:Interface:Hardware string Ethernet' "
              "-c 'Add :NetworkServices:%s:Interface:Type string Ethernet' "
              "-c 'Add :NetworkServices:%s:Interface:UserDefinedName string \"Firefly Wi-Fi\"' "
              "-c 'Add :NetworkServices:%s:Proxies dict' "
@@ -2157,10 +2157,13 @@ static void ensure_sc_wifi_service_registered(const char *ifname) {
              set_id, FIREFLY_WIFI_SVC_UUID, plist);
     (void)system(reg_cmd);
   } else {
-    char upd_cmd[320];
+    char upd_cmd[512];
     snprintf(upd_cmd, sizeof(upd_cmd),
-             "/usr/libexec/PlistBuddy -c 'Set :NetworkServices:%s:Interface:DeviceName %s' %s >/dev/null 2>&1",
-             FIREFLY_WIFI_SVC_UUID, ifname, plist);
+             "/usr/libexec/PlistBuddy "
+             "-c 'Set :NetworkServices:%s:Interface:DeviceName %s' "
+             "-c 'Set :NetworkServices:%s:Interface:Hardware Ethernet' "
+             "%s >/dev/null 2>&1",
+             FIREFLY_WIFI_SVC_UUID, ifname, FIREFLY_WIFI_SVC_UUID, plist);
     (void)system(upd_cmd);
   }
 }
@@ -2353,7 +2356,7 @@ static void configure_wifi_utun_and_dns(WifiStaCtx *s) {
                                                        &kCFTypeDictionaryKeyCallBacks,
                                                        &kCFTypeDictionaryValueCallBacks);
         const void *ifk[4] = { CFSTR("DeviceName"), CFSTR("Hardware"), CFSTR("Type"), CFSTR("UserDefinedName") };
-        const void *ifv[4] = { if_cf, CFSTR("AirPort"), CFSTR("Ethernet"), CFSTR("Firefly Wi-Fi") };
+        const void *ifv[4] = { if_cf, CFSTR("Ethernet"), CFSTR("Ethernet"), CFSTR("Firefly Wi-Fi") };
         CFDictionaryRef if_dict = CFDictionaryCreate(kCFAllocatorDefault, ifk, ifv, 4,
                                                      &kCFTypeDictionaryKeyCallBacks,
                                                      &kCFTypeDictionaryValueCallBacks);

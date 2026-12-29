@@ -220,6 +220,7 @@ struct Dwc3State {
   IOLock  *lock;
   bool     userspaceOpen;
   bool     wantReconnect;
+  bool     wantAbortEp1In;
   bool     sessionConfigured;
   bool     sessionDisconnected;
 
@@ -330,8 +331,8 @@ void ep1ArmOut() {
   }
 }
 
-void ep1SendIn(const void *data, uint32_t len) {
-  if (!gUsb.configured || gUsb.ep1InBusy || len > kEp1BufSize) return;
+bool ep1SendIn(const void *data, uint32_t len) {
+  if (!gUsb.configured || gUsb.ep1InBusy || len > kEp1BufSize) return false;
   if (len) memcpy(gUsb.dmaVirt + kOffEp1InBuf, data, len);
   dmaCleanInv(gUsb.dmaVirt + kOffEp1InBuf, len ? len : 64);
   auto *trb = reinterpret_cast<Dwc3Trb *>(gUsb.dmaVirt + kOffTrbEp1In);
@@ -344,7 +345,9 @@ void ep1SendIn(const void *data, uint32_t len) {
   if (epCmd(3, kCMD_STARTTRANSFER, 0, gUsb.dmaBus + kOffTrbEp1In, 0, &res)) {
     gUsb.ep1InRsc = static_cast<uint8_t>((res >> 16) & 0x7f);
     gUsb.ep1InBusy = true;
+    return true;
   }
+  return false;
 }
 
 void ep1Disable();
@@ -826,15 +829,17 @@ int adbDevWrite(dev_t, struct uio *uio, int) {
   gUsb.txErr = 0;
 
   uint64_t txDeadline = 0;
-  clock_interval_to_deadline(3000, kMillisecondScale, &txDeadline);
+  clock_interval_to_deadline(5000, kMillisecondScale, &txDeadline);
   while (!gUsb.txDone && gUsb.userspaceOpen && !gUsb.sessionDisconnected) {
     int w = IOLockSleepDeadline(gUsb.lock, &gUsb.txDone, txDeadline, THREAD_INTERRUPTIBLE);
     if (w == THREAD_TIMED_OUT) {
-      // Host stopped draining EP1 IN (e.g. adb kill-server / flaky cable): break deadlock & trigger clean reconnect.
+      // Host stopped draining EP1 IN (e.g. adb pull timeout / flaky cable): abort EP1 IN & trigger clean reconnect.
       gUsb.txPending = false;
       gUsb.txDone = true;
       gUsb.txErr = kErrIO;
       gUsb.sessionDisconnected = true;
+      gUsb.wantAbortEp1In = true;
+      gUsb.wantReconnect = true;
       gUsb.txWriting = false;
       IOLockWakeup(gUsb.lock, &gUsb.rxHead, false);
       IOLockWakeup(gUsb.lock, &gUsb.txDone, false);
@@ -970,13 +975,18 @@ void usbPollThread(void *, wait_result_t) {
   uint32_t idleSpins = 0;
   while (true) {
     ++gUsb.pollHeartbeat;
-    // 1. Check reconnect request from open("/dev/firefly_adb")
+    // 1. Check reconnect / abort request from open("/dev/firefly_adb") or TX timeout
     bool reconnect = false;
+    bool abortIn = false;
     bool needRearmRx = false;
     bool kickTx = false;
     uint32_t txLen = 0;
 
     IOLockLock(gUsb.lock);
+    if (gUsb.wantAbortEp1In) {
+      gUsb.wantAbortEp1In = false;
+      abortIn = true;
+    }
     if (gUsb.wantReconnect) {
       gUsb.wantReconnect = false;
       reconnect = true;
@@ -992,6 +1002,11 @@ void usbPollThread(void *, wait_result_t) {
     }
     IOLockUnlock(gUsb.lock);
 
+    if (abortIn && gUsb.ep1InBusy && gUsb.ep1InRsc) {
+      epCmd(3, kCMD_ENDTRANSFER | kCMD_HIPRI_FORCERM | (static_cast<uint32_t>(gUsb.ep1InRsc) << 16), 0, 0, 0);
+      gUsb.ep1InBusy = false;
+      gUsb.ep1InRsc = 0;
+    }
     if (reconnect) {
       doSoftReconnect();
       idleSpins = 0;
@@ -1002,7 +1017,16 @@ void usbPollThread(void *, wait_result_t) {
       idleSpins = 0;
     }
     if (kickTx) {
-      ep1SendIn(gUsb.txBuf, txLen);
+      if (!ep1SendIn(gUsb.txBuf, txLen)) {
+        IOLockLock(gUsb.lock);
+        if (gUsb.txPending) {
+          gUsb.txPending = false;
+          gUsb.txDone = true;
+          gUsb.txErr = kErrIO;
+          IOLockWakeup(gUsb.lock, &gUsb.txDone, false);
+        }
+        IOLockUnlock(gUsb.lock);
+      }
       idleSpins = 0;
     }
 

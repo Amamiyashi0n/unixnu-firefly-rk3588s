@@ -531,3 +531,22 @@
   - 11 concurrent official Apple apps: `kern.memorystatus_level=66`, `vm.swapusage=0.00M`, whisper-quiet idle (`43.5°C`, `fan_pwm=60/255`, `558 mW`, top `runningboardd 6.9%`, `firefly-wifi-sta 2.5%`, `FireflyStatusBar 2.4%`, `launchd 2.0%`), `DiagnosticReports` empty, `launchctl` 0 nonzero, `8/8 system_profiler rc=0` (`7.65 GB LPDDR4`), `1.1.1.1` `0.0%` loss (`3.706 ms`), `HTTPS=200`, Firewall `State=1`, `device-verify.sh --quick` PASS (`0` USB errors, `0` throttle steps, `FIPS-140-2 TRNG OK`).
   - WebGL2 visual verification: `gl_color_test.html` (`LINK=true ERR=0 MID=26,128,255,255 BG=230,51,26,255`), `github.com` homepage crisp.
   - Note: reverse-engineered `Network.appex` (`ANPServiceGenericVPN`, `State:/Network/Interface/<dev>/Link`, `IOConnected`); setting `State:/Network/Interface/utun1/Link = TRUE` still shows red `Off` because `utun` is not an Apple `IO80211Controller` / `IOEthernetInterface` / `NEVPN`.
+
+### Probe 419 (v318, System Settings -> Network Green Dot "Connected" + DWC3 ADB TX-Timeout Recovery)
+- **Kernel:** `24H241-soft-pauth-apfs-v318.macho` (`__TEXT=0x18c000`, `__DATA_CONST=0x1e0000`, `__TEXT_EXEC=0x994000`, `__DATA=0x160000`, `missed=0`, `248/248` IOMFB PAC diversities synced strictly inside `0x146500..0x14ee00`, `sites=310451`, `orig_sha256=d1dc53796dec0a173f1ab025bbb26c76253dd2257374b3e60491a3f0de1be7cb`, `translated_sha256=798ac8fddc6a0b404542b72be4e3420516f0b7f27daf3af6742ecceaf3a28c28`).
+- **Reverse-Engineered & Fixed `System Settings -> Network` Red Dot (`Network.appex`):**
+  - Disassembled `ANPService::refreshState` (`0x100028234`), `ANPServiceAirport::linkState` (`0x10002c20a`), and `ANPInterface::hasLink` (`0x100011e7a`). Root causes: (1) `Hardware = "AirPort"` instantiated `ANPServiceAirport`, querying closed-source `CoreWLAN` `powerState` (`0` -> `Off`); (2) `ANPInterface::hasLink` checks `State:/Network/Interface/<bsd>/Link` key `"Active"`.
+  - Patched `firefly-wifi-sta.c` (`Hardware = "Ethernet"` in both `preferences.plist` create/update paths and `Setup:/Network/Service/<UUID>/Interface`), rebuilt `NativeMaliMetal.gpuaddon` (`178` entries, `own_cdhashes=108`).
+  - Live visual proof (`net_v419.png`): `System Settings -> Network` now promotes **`Firefly Wi-Fi`** to the top primary row with green dot **`Connected`** alongside `Firewall Active` (`Ethernet` honestly `Not connected` with no cable).
+- **Fixed `Rk3588Dwc3Adb.cpp` TX-Timeout Deadlock on Large `adb pull`:**
+  - `ep1SendIn()` now returns `bool` and immediately wakes `txDone` with `kErrIO` on `STARTTRANSFER` failure; `adbDevWrite` timeout (`5000 ms`) now sets `wantAbortEp1In = true` and `wantReconnect = true` so `usbPollThread` executes `ENDTRANSFER` and cleanly recovers DWC3 without reboot.
+  - Verified live: `3.1 MiB` `adb pull` at **`5.8 MB/s` (`0.517s`)**, `1.6 MiB` screenshot pull at **`8.5 MB/s` (`0.184s`)**, ADB remains online afterward.
+- **Full `v419` Live Verification (`sequoia-probe-419.img`, `sha256=5c1e92e260563968e78eab4d4c9ec12f8d74dfbf94d179219ea8db3e687d96f7`):**
+  - `hw.memsize=8210071552` / `hw.memsize_usable=8210071552` (`7.65 GiB`, `98.7%` of `7,936 MiB`), `vm.swapusage=0.00M`, `kern.memorystatus_level=71`.
+  - `device-verify.sh --quick`: `QUICK_HARDWARE_CHECK_PASSED` (`0` USB errors, `0` thermal throttle steps, `FIPS-140-2 TRNG OK`).
+  - `firefly-drivers-e2e`: `23/23` domains, `136/136` DTS nodes, `fails=0`.
+  - `mali-vk-bench`: `READY 205 ms`, `ALL_MALI_VULKAN_ACCELERATION_CHECKS_PASSED`.
+  - `firefly-audio-bench`: 3 CoreAudio devices, `13,075,059` delta frames, `underruns=0 overruns=0`.
+  - `firefly-4k-codec-bench`: `4K H.264 108.3/200.6 FPS`, `4K HEVC 105.7/309.5 FPS`, `4K AV1 GOP4 92.1 FPS`, zero-copy `'420v'` -> Mali-G610 `101.9 FPS` (`9.82 ms/frame`).
+  - `ping 1.1.1.1` `0.0%` loss (`4.652 ms`), `HTTPS=200`, `Firewall State=1`, `DiagnosticReports` empty.
+  - Note: verified all CLT tools (`python3 3.9.6`, `git 2.39.5`, `Apple clang 17.0.0`, `strings`) are real and working on the board; verified `0x30000000..0x31600000` (`22 MiB`) owner-by-owner (5 early-boot DMA + 13 lazy/wireless DMA + 2 MiB Dual-Arena/Pstore/Summary).
