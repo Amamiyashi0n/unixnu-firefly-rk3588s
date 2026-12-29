@@ -1,9 +1,9 @@
 diff --git a/osfmk/arm/firefly_boot_probe.h b/osfmk/arm/firefly_boot_probe.h
 new file mode 100644
-index 0000000..ee9ad60
+index 0000000..2c0557e
 --- /dev/null
 +++ b/osfmk/arm/firefly_boot_probe.h
-@@ -0,0 +1,56 @@
+@@ -0,0 +1,62 @@
 +#ifndef FIREFLY_BOOT_PROBE_H
 +#define FIREFLY_BOOT_PROBE_H
 +
@@ -17,9 +17,11 @@ index 0000000..ee9ad60
 + *   LOWRAM3:     0x01000000..0x08000000 (  112.00 MiB: bisected below OP-TEE w/ 8 MiB/4 MiB guards)
 + *   LOWRAM2:     0x09400000..0x31400000 (  640.00 MiB: merges Venc/Vdec + 18 dynamic low4g DMA drivers, 0 static below 0x31400000)
 + *   LOWRAM1:     0x31600000..0xE6C00000 (2,902.00 MiB: merges GAP3 + Av1d vsi-iommu 96 MiB + LOWRAM1 below GOP FB)
-+ *   LOWRAM_UEFI: 0xE8540000..0xEE900000 (   99.75 MiB: pure UEFI boot services code post-EBS)
++ *   LOWRAM_E774: 0xE7740000..0xE7B80000 (    4.25 MiB: pure UEFI boot services data above GOP FB, guarded)
++ *   LOWRAM_UEFI: 0xE8400000..0xEE900000 (  101.00 MiB: pure UEFI boot services code post-EBS)
++ *   LOWRAM_EFID: 0xEF100000..0xEFF60000 (   14.38 MiB: pure UEFI boot services data, guarded)
 + *   HIGH_EXTRA:  0x1FE004000..0x200000000 ( 31.98 MiB: free above owned=0xFE000000)
-+ *   Total extra = 3,785.73 MiB -> ~7,850 MiB (7.67 GiB, 98.9% of addressable DRAM).
++ *   Total extra = 3,805.61 MiB -> ~7,870 MiB (7.69 GiB, 99.2% of addressable DRAM).
 + */
 +#define FIREFLY_LOWRAM3_BASE        0x01000000ULL
 +#define FIREFLY_LOWRAM3_SIZE        0x07000000ULL
@@ -27,16 +29,20 @@ index 0000000..ee9ad60
 +#define FIREFLY_LOWRAM2_SIZE        0x28000000ULL
 +#define FIREFLY_LOWRAM1_BASE        0x31600000ULL
 +#define FIREFLY_LOWRAM1_SIZE        0xB5600000ULL
-+#define FIREFLY_LOWRAM_UEFI_BASE    0xE8540000ULL
-+#define FIREFLY_LOWRAM_UEFI_SIZE    0x063C0000ULL
++#define FIREFLY_LOWRAM_E774_BASE    0xE7740000ULL
++#define FIREFLY_LOWRAM_E774_SIZE    0x00440000ULL
++#define FIREFLY_LOWRAM_UEFI_BASE    0xE8400000ULL
++#define FIREFLY_LOWRAM_UEFI_SIZE    0x06500000ULL
++#define FIREFLY_LOWRAM_EFID_BASE    0xEF100000ULL
++#define FIREFLY_LOWRAM_EFID_SIZE    0x00E60000ULL
 +#define FIREFLY_HIGH_EXTRA_BASE     0x1FE004000ULL
 +#define FIREFLY_HIGH_EXTRA_SIZE     0x01FFC000ULL
 +#define FIREFLY_LOWRAM_TOTAL_SIZE   (FIREFLY_LOWRAM3_SIZE + FIREFLY_LOWRAM2_SIZE + \
-+	                             FIREFLY_LOWRAM1_SIZE + FIREFLY_LOWRAM_UEFI_SIZE + \
++	                             FIREFLY_LOWRAM1_SIZE + FIREFLY_LOWRAM_E774_SIZE + FIREFLY_LOWRAM_UEFI_SIZE + FIREFLY_LOWRAM_EFID_SIZE + \
 +	                             FIREFLY_HIGH_EXTRA_SIZE)
 +#define FIREFLY_LOWRAM_FIRST_PHYS   FIREFLY_LOWRAM3_BASE
 +#define FIREFLY_LOWRAM_LAST_PHYS    0x200000000ULL
-+#define FIREFLY_LOWRAM_BANK_COUNT   5
++#define FIREFLY_LOWRAM_BANK_COUNT   7
 +#define FIREFLY_MMIO_HOLE_START     0xE6C00000ULL
 +#define FIREFLY_MMIO_HOLE_END       0x100004000ULL
 +
@@ -61,7 +67,7 @@ index 0000000..ee9ad60
 +
 +#endif
 diff --git a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
-index a5de704..75a8c20 100644
+index a5de704..0786dec 100644
 --- a/osfmk/arm/pmap/pmap.c
 +++ b/osfmk/arm/pmap/pmap.c
 @@ -79,13 +79,20 @@
@@ -85,22 +91,24 @@ index a5de704..75a8c20 100644
  
  #if defined(KERNEL_INTEGRITY_KTRR) || defined(KERNEL_INTEGRITY_CTRR)
  #include <arm64/amcc_rorgn.h>
-@@ -492,6 +499,25 @@ SIMPLE_LOCK_DECLARE(phys_backup_lock, 0);
+@@ -492,6 +499,27 @@ SIMPLE_LOCK_DECLARE(phys_backup_lock, 0);
  
  SECURITY_READ_ONLY_LATE(pmap_paddr_t)   vm_first_phys = (pmap_paddr_t) 0;
  SECURITY_READ_ONLY_LATE(pmap_paddr_t)   vm_last_phys = (pmap_paddr_t) 0;
 +#if defined(FIREFLY_MACOS_16K)
-+static struct { pmap_paddr_t lo, hi; } firefly_pa_holes[4]
++static struct { pmap_paddr_t lo, hi; } firefly_pa_holes[6]
 +    __attribute__((section("__DATA,__data"))) = {
 +	{ 0x08000000ULL, 0x09400000ULL },
 +	{ 0x31400000ULL, 0x31600000ULL },
-+	{ 0xE6C00000ULL, 0xE8540000ULL },
-+	{ 0xEE900000ULL, 0x100004000ULL },
++	{ 0xE6C00000ULL, 0xE7740000ULL },
++	{ 0xE7B80000ULL, 0xE8400000ULL },
++	{ 0xEE900000ULL, 0xEF100000ULL },
++	{ 0xEFF60000ULL, 0x100004000ULL },
 +};
 +bool
 +firefly_pa_is_hole(pmap_paddr_t pa)
 +{
-+	for (unsigned i = 0; i < 4; ++i) {
++	for (unsigned i = 0; i < 6; ++i) {
 +		if (pa >= firefly_pa_holes[i].lo && pa < firefly_pa_holes[i].hi) {
 +			return true;
 +		}
@@ -111,7 +119,7 @@ index a5de704..75a8c20 100644
  
  SECURITY_READ_ONLY_LATE(boolean_t)      pmap_initialized = FALSE;       /* Has pmap_init completed? */
  
-@@ -919,6 +945,8 @@ PMAP_SUPPORT_PROTOTYPES(
+@@ -919,6 +947,8 @@ PMAP_SUPPORT_PROTOTYPES(
  	vm_prot_t allow_mode,
  	int options), ARM_FORCE_FAST_FAULT_INDEX);
  
@@ -120,7 +128,7 @@ index a5de704..75a8c20 100644
  MARK_AS_PMAP_TEXT static boolean_t
  arm_force_fast_fault_with_flush_range(
  	ppnum_t ppnum,
-@@ -2305,6 +2333,14 @@ pmap_bootstrap(
+@@ -2305,6 +2335,14 @@ pmap_bootstrap(
  	}
  #endif /* HAS_SPECRES_DEBUGGING */
  
@@ -135,7 +143,7 @@ index a5de704..75a8c20 100644
  	/**
  	 * Bootstrap the core pmap data structures (e.g., pv_head_table,
  	 * pp_attr_table, etc). This function will use `avail_start` to allocate
-@@ -2315,13 +2351,17 @@ pmap_bootstrap(
+@@ -2315,13 +2353,17 @@ pmap_bootstrap(
  	/**
  	 * Bootstrap any necessary UAT data structures and values needed from the device tree.
  	 */
@@ -153,7 +161,7 @@ index a5de704..75a8c20 100644
  
  	/**
  	 * Don't make any assumptions about the alignment of avail_start before this
-@@ -2336,9 +2376,6 @@ pmap_bootstrap(
+@@ -2336,9 +2378,6 @@ pmap_bootstrap(
  
  	memset((char *)phystokv(pmap_struct_start), 0, avail_start - pmap_struct_start);
  
@@ -163,7 +171,7 @@ index a5de704..75a8c20 100644
  	queue_init(&map_pmap_list);
  	queue_enter(&map_pmap_list, kernel_pmap, pmap_t, pmaps);
  	free_page_size_tt_list = TT_FREE_ENTRY_NULL;
-@@ -2829,7 +2866,7 @@ pmap_init(
+@@ -2829,7 +2868,7 @@ pmap_init(
  	 *	structures for pages we allocate to be page tables in
  	 *	pmap_expand().
  	 */
@@ -172,7 +180,7 @@ index a5de704..75a8c20 100644
  	pmap_object->copy_strategy = MEMORY_OBJECT_COPY_NONE;
  
  	/*
-@@ -4915,13 +4952,13 @@ pmap_page_protect_options_with_flush_range(
+@@ -4915,13 +4954,13 @@ pmap_page_protect_options_with_flush_range(
  		if (pvh_ptep_is_iommu(pte_p)) {
  #if XNU_MONITOR
  			if (__improbable(pvh_flags & PVH_FLAG_LOCKDOWN_MASK)) {
@@ -190,7 +198,7 @@ index a5de704..75a8c20 100644
  			}
  			goto protect_skip_pve_pass1;
  		}
-@@ -5925,7 +5962,11 @@ wimg_to_pte(unsigned int wimg, pmap_paddr_t pa)
+@@ -5925,7 +5964,11 @@ wimg_to_pte(unsigned int wimg, pmap_paddr_t pa)
  		// AP, while preserving the security benefits of using device
  		// mapping against side-channel attacks. On pre-H14 platforms,
  		// the accesses will still be strongly ordered.
@@ -202,7 +210,7 @@ index a5de704..75a8c20 100644
  			pte = ARM_PTE_ATTRINDX(CACHE_ATTRINDX_POSTED_COMBINED_REORDERED);
  		} else {
  			pte = ARM_PTE_ATTRINDX(CACHE_ATTRINDX_DISABLE);
-@@ -5943,7 +5984,11 @@ wimg_to_pte(unsigned int wimg, pmap_paddr_t pa)
+@@ -5943,7 +5986,11 @@ wimg_to_pte(unsigned int wimg, pmap_paddr_t pa)
  		pte |= ARM_PTE_NX | ARM_PTE_PNX;
  		break;
  	case VM_WIMG_POSTED:
@@ -214,7 +222,7 @@ index a5de704..75a8c20 100644
  			pte = ARM_PTE_ATTRINDX(CACHE_ATTRINDX_POSTED_COMBINED_REORDERED);
  		} else {
  			pte = ARM_PTE_ATTRINDX(CACHE_ATTRINDX_POSTED);
-@@ -5951,7 +5996,11 @@ wimg_to_pte(unsigned int wimg, pmap_paddr_t pa)
+@@ -5951,7 +5998,11 @@ wimg_to_pte(unsigned int wimg, pmap_paddr_t pa)
  		pte |= ARM_PTE_NX | ARM_PTE_PNX;
  		break;
  	case VM_WIMG_POSTED_REORDERED:
@@ -226,7 +234,7 @@ index a5de704..75a8c20 100644
  			pte = ARM_PTE_ATTRINDX(CACHE_ATTRINDX_POSTED_COMBINED_REORDERED);
  		} else {
  			pte = ARM_PTE_ATTRINDX(CACHE_ATTRINDX_POSTED_REORDERED);
-@@ -5961,7 +6010,11 @@ wimg_to_pte(unsigned int wimg, pmap_paddr_t pa)
+@@ -5961,7 +6012,11 @@ wimg_to_pte(unsigned int wimg, pmap_paddr_t pa)
  	case VM_WIMG_POSTED_COMBINED_REORDERED:
  		pte = ARM_PTE_ATTRINDX(CACHE_ATTRINDX_POSTED_COMBINED_REORDERED);
  #if HAS_FEAT_XS
@@ -238,7 +246,7 @@ index a5de704..75a8c20 100644
  			pte = ARM_PTE_ATTRINDX(CACHE_ATTRINDX_POSTED_COMBINED_REORDERED_XS);
  		}
  #endif /* HAS_FEAT_XS */
-@@ -7163,7 +7216,9 @@ void
+@@ -7163,7 +7218,9 @@ void
  pmap_sync_page_attributes_phys(
  	ppnum_t pp)
  {
@@ -249,7 +257,7 @@ index a5de704..75a8c20 100644
  }
  
  #if CONFIG_COREDUMP
-@@ -9504,6 +9559,10 @@ pmap_trim(
+@@ -9504,6 +9561,10 @@ pmap_trim(
  void *
  pmap_sign_user_ptr_internal(void *value, ptrauth_key key, uint64_t discriminator, uint64_t jop_key)
  {
@@ -260,7 +268,7 @@ index a5de704..75a8c20 100644
  	if ((key != ptrauth_key_asia) && (key != ptrauth_key_asda)) {
  		panic("attempt to sign user pointer without process independent key");
  	}
-@@ -9542,6 +9601,10 @@ pmap_sign_user_ptr(void *value, ptrauth_key key, uint64_t discriminator, uint64_
+@@ -9542,6 +9603,10 @@ pmap_sign_user_ptr(void *value, ptrauth_key key, uint64_t discriminator, uint64_
  void *
  pmap_auth_user_ptr_internal(void *value, ptrauth_key key, uint64_t discriminator, uint64_t jop_key)
  {
@@ -271,7 +279,7 @@ index a5de704..75a8c20 100644
  	if ((key != ptrauth_key_asia) && (key != ptrauth_key_asda)) {
  		panic("attempt to auth user pointer without process independent key");
  	}
-@@ -12186,6 +12249,7 @@ pmap_unpin_kernel_pages(vm_offset_t kva __unused, size_t nbytes __unused)
+@@ -12186,6 +12251,7 @@ pmap_unpin_kernel_pages(vm_offset_t kva __unused, size_t nbytes __unused)
  #endif /* !XNU_MONITOR */
  
  
@@ -279,7 +287,7 @@ index a5de704..75a8c20 100644
  MARK_AS_PMAP_TEXT static inline void
  pmap_cs_lockdown_pages(vm_address_t kva, vm_size_t size, bool ppl_writable)
  {
-@@ -12206,6 +12270,8 @@ pmap_cs_unlockdown_pages(vm_address_t kva, vm_size_t size, bool ppl_writable)
+@@ -12206,6 +12272,8 @@ pmap_cs_unlockdown_pages(vm_address_t kva, vm_size_t size, bool ppl_writable)
  #endif
  }
  
@@ -311,7 +319,7 @@ index 0657906..d96b535 100644
  
  /**
 diff --git a/osfmk/arm64/arm_vm_init.c b/osfmk/arm64/arm_vm_init.c
-index e050e53..e09ebde 100644
+index e050e53..0a427ee 100644
 --- a/osfmk/arm64/arm_vm_init.c
 +++ b/osfmk/arm64/arm_vm_init.c
 @@ -51,6 +51,13 @@
@@ -328,7 +336,16 @@ index e050e53..e09ebde 100644
  #if __ARM_KERNEL_PROTECT__
  /*
   * If we want to support __ARM_KERNEL_PROTECT__, we need a sufficient amount of
-@@ -1545,6 +1552,17 @@ arm_vm_physmap_slide(ptov_table_entry *temp_ptov_table, vm_map_address_t orig_va
+@@ -366,7 +373,7 @@ typedef struct {
+ 	vm_size_t len;
+ } ptov_table_entry;
+ 
+-#define PTOV_TABLE_SIZE 8
++#define PTOV_TABLE_SIZE 10
+ 
+ SECURITY_READ_ONLY_LATE(static ptov_table_entry)        ptov_table[PTOV_TABLE_SIZE];
+ SECURITY_READ_ONLY_LATE(static boolean_t)               kva_active = FALSE;
+@@ -1545,6 +1552,19 @@ arm_vm_physmap_slide(ptov_table_entry *temp_ptov_table, vm_map_address_t orig_va
  
  SECURITY_READ_ONLY_LATE(static boolean_t) keep_linkedit = FALSE;
  
@@ -338,7 +355,9 @@ index e050e53..e09ebde 100644
 +	{ FIREFLY_LOWRAM1_BASE, FIREFLY_LOWRAM1_SIZE },
 +	{ FIREFLY_LOWRAM2_BASE, FIREFLY_LOWRAM2_SIZE },
 +	{ FIREFLY_LOWRAM3_BASE, FIREFLY_LOWRAM3_SIZE },
++	{ FIREFLY_LOWRAM_E774_BASE, FIREFLY_LOWRAM_E774_SIZE },
 +	{ FIREFLY_LOWRAM_UEFI_BASE, FIREFLY_LOWRAM_UEFI_SIZE },
++	{ FIREFLY_LOWRAM_EFID_BASE, FIREFLY_LOWRAM_EFID_SIZE },
 +	{ FIREFLY_HIGH_EXTRA_BASE, FIREFLY_HIGH_EXTRA_SIZE },
 +};
 +#endif
@@ -346,7 +365,7 @@ index e050e53..e09ebde 100644
  static void
  arm_vm_physmap_init(boot_args *args)
  {
-@@ -1616,6 +1634,17 @@ arm_vm_physmap_init(boot_args *args)
+@@ -1616,6 +1636,19 @@ arm_vm_physmap_init(boot_args *args)
  
  #else
  
@@ -356,7 +375,9 @@ index e050e53..e09ebde 100644
 +	{ FIREFLY_LOWRAM1_BASE, FIREFLY_LOWRAM1_SIZE },
 +	{ FIREFLY_LOWRAM2_BASE, FIREFLY_LOWRAM2_SIZE },
 +	{ FIREFLY_LOWRAM3_BASE, FIREFLY_LOWRAM3_SIZE },
++	{ FIREFLY_LOWRAM_E774_BASE, FIREFLY_LOWRAM_E774_SIZE },
 +	{ FIREFLY_LOWRAM_UEFI_BASE, FIREFLY_LOWRAM_UEFI_SIZE },
++	{ FIREFLY_LOWRAM_EFID_BASE, FIREFLY_LOWRAM_EFID_SIZE },
 +	{ FIREFLY_HIGH_EXTRA_BASE, FIREFLY_HIGH_EXTRA_SIZE },
 +};
 +#endif
@@ -364,7 +385,7 @@ index e050e53..e09ebde 100644
  static void
  arm_vm_physmap_init(boot_args *args)
  {
-@@ -1625,12 +1654,81 @@ arm_vm_physmap_init(boot_args *args)
+@@ -1625,12 +1658,81 @@ arm_vm_physmap_init(boot_args *args)
  	// Will be handed back to VM layer through ml_static_mfree() in arm_vm_prot_finalize()
  	arm_vm_physmap_slide(temp_ptov_table, gVirtBase, segLOWEST - gVirtBase, AP_RWNA,
  	    ARM64_GRANULE_ALLOW_BLOCK | ARM64_GRANULE_ALLOW_HINT);
@@ -446,7 +467,7 @@ index e050e53..e09ebde 100644
  
  	assert((temp_ptov_table[ptov_index - 1].va + temp_ptov_table[ptov_index - 1].len) <= physmap_end);
  
-@@ -1679,7 +1777,12 @@ arm_vm_prot_finalize(boot_args * args __unused)
+@@ -1679,7 +1781,12 @@ arm_vm_prot_finalize(boot_args * args __unused)
  
  	cpu_stack_alloc(&BootCpuData);
  	arm64_replace_bootstack(&BootCpuData);
@@ -459,7 +480,7 @@ index e050e53..e09ebde 100644
  
  #if __ARM_KERNEL_PROTECT__
  	arm_vm_populate_kernel_el0_mappings();
-@@ -1841,6 +1944,12 @@ init_ptpages(tt_entry_t *tt, vm_map_address_t start, vm_map_address_t end, bool
+@@ -1841,6 +1948,12 @@ init_ptpages(tt_entry_t *tt, vm_map_address_t start, vm_map_address_t end, bool
  
  #define ARM64_PHYSMAP_SLIDE_RANGE (1ULL << 30) // 1 GB
  #define ARM64_PHYSMAP_SLIDE_MASK  (ARM64_PHYSMAP_SLIDE_RANGE - 1)
@@ -472,7 +493,7 @@ index e050e53..e09ebde 100644
  
  void
  arm_vm_init(uint64_t memory_size, boot_args * args)
-@@ -1860,6 +1969,7 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
+@@ -1860,6 +1973,7 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
  	 */
  	gVirtBase = args->virtBase;
  	gPhysBase = args->physBase;
@@ -480,7 +501,7 @@ index e050e53..e09ebde 100644
  #if KASAN
  	real_phys_size = args->memSize + (shadow_ptop - shadow_pbase);
  #else
-@@ -1891,9 +2001,18 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
+@@ -1891,9 +2005,18 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
  #endif
  
  #if defined(ARM_LARGE_MEMORY)
@@ -500,7 +521,7 @@ index e050e53..e09ebde 100644
  	physmap_base = phystokv(args->topOfKernelData);
  #endif
  
-@@ -1910,14 +2029,14 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
+@@ -1910,14 +2033,14 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
  #else
  	static_memory_end = physmap_base + mem_size;
  #endif // ARM_LARGE_MEMORY
@@ -517,7 +538,7 @@ index e050e53..e09ebde 100644
  #else
  	static_memory_end = physmap_base + mem_size + (PTOV_TABLE_SIZE * ARM_TT_TWIG_SIZE); // worst possible case for block alignment
  	physmap_end = physmap_base + real_phys_size + (PTOV_TABLE_SIZE * ARM_TT_TWIG_SIZE);
-@@ -1972,6 +2091,7 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
+@@ -1972,6 +2095,7 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
  	 * to trampoline to KVA. this requires only 3 pages to stay resident.
  	 */
  	first_avail_phys = avail_start = args->topOfKernelData;
@@ -525,7 +546,7 @@ index e050e53..e09ebde 100644
  
  #if defined(KERNEL_INTEGRITY_KTRR) || defined(KERNEL_INTEGRITY_CTRR)
  	arm_replace_identity_map();
-@@ -1990,6 +2110,7 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
+@@ -1990,6 +2114,7 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
  	bzero(cpu_tte, ARM_PGBYTES);
  	avail_end = gPhysBase + mem_size;
  	assert(!(avail_end & PAGE_MASK));
@@ -533,7 +554,7 @@ index e050e53..e09ebde 100644
  
  #if KASAN
  	real_avail_end = gPhysBase + real_phys_size;
-@@ -2005,6 +2126,7 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
+@@ -2005,6 +2130,7 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
  	 *   the so called physical aperture should be statically mapped
  	 */
  	init_ptpages(cpu_tte, gVirtBase, dynamic_memory_begin, TRUE, ARM_TTE_TABLE_AP(ARM_TTE_TABLE_AP_USER_NA));
@@ -541,7 +562,7 @@ index e050e53..e09ebde 100644
  
  #if defined(ARM_LARGE_MEMORY)
  	/*
-@@ -2013,6 +2135,7 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
+@@ -2013,6 +2139,7 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
  	 *   the rest of the kernel virtual address space
  	 */
  	init_ptpages(cpu_tte, physmap_base, ROUND_L1(physmap_end), TRUE, ARM_DYNAMIC_TABLE_XN | ARM_TTE_TABLE_AP(ARM_TTE_TABLE_AP_USER_NA));
@@ -549,7 +570,7 @@ index e050e53..e09ebde 100644
  #endif
  
  
-@@ -2129,6 +2252,7 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
+@@ -2129,6 +2256,7 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
  	vm_prelink_edata = segPRELINKDATAB + segSizePRELINKDATA;
  
  	arm_vm_prot_init(args);
@@ -557,7 +578,7 @@ index e050e53..e09ebde 100644
  
  	/*
  	 * Initialize the page tables for the low globals:
-@@ -2141,6 +2265,7 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
+@@ -2141,6 +2269,7 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
  	ptpage_vaddr = alloc_ptpage(TRUE);
  	*cpu_l2_tte = (kvtophys(ptpage_vaddr) & ARM_TTE_TABLE_MASK) | ARM_TTE_TYPE_TABLE | ARM_TTE_VALID | ARM_TTE_TABLE_PXN | ARM_TTE_TABLE_XN;
  	bzero((void *)ptpage_vaddr, ARM_PGBYTES);
@@ -565,7 +586,7 @@ index e050e53..e09ebde 100644
  
  	/*
  	 * Initialize l2 page table pages :
-@@ -2174,10 +2299,15 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
+@@ -2174,10 +2303,15 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
  
  	arm_set_user_tbi();
  
@@ -581,7 +602,7 @@ index e050e53..e09ebde 100644
  
  	set_mmu_ttb(invalid_ttep & TTBR_BADDR_MASK);
  
-@@ -2234,8 +2364,11 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
+@@ -2234,8 +2368,11 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
  		flush_mmu_tlb();
  	}
  
@@ -595,7 +616,7 @@ index e050e53..e09ebde 100644
  	vm_kernel_slid_base = segLOWESTTEXT;
  	// vm_kernel_slide is set by arm_init()->arm_slide_rebase_and_sign_image()
  	vm_kernel_stext = segTEXTB;
-@@ -2288,7 +2421,7 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
+@@ -2288,7 +2425,7 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
  	 *    2MB + FrameBuffer size + 10MB for each 256MB segment
  	 */
  
@@ -605,7 +626,7 @@ index e050e53..e09ebde 100644
  	va_l1 = dynamic_memory_begin;
  	va_l1_end = va_l1 + ((2 + (mem_segments * 10)) << 20);
 diff --git a/osfmk/vm/vm_resident.c b/osfmk/vm/vm_resident.c
-index bd4bb7f..1e02309 100644
+index bd4bb7f..5e6008a 100644
 --- a/osfmk/vm/vm_resident.c
 +++ b/osfmk/vm/vm_resident.c
 @@ -82,6 +82,9 @@
@@ -630,19 +651,21 @@ index bd4bb7f..1e02309 100644
  
  		vm_page_bucket_count = 1;
  		while (vm_page_bucket_count < npages) {
-@@ -2379,6 +2387,69 @@ pmap_startup(
+@@ -2379,6 +2387,71 @@ pmap_startup(
  #else
  	mem_sz  = ptoa(pmap_free_pages());
  #endif
 +#if defined(FIREFLY_MACOS_16K)
 +	if (firefly_lowram_enabled) {
 +		extern pmap_paddr_t avail_end;
-+		static struct { pmap_paddr_t lo, hi; } kLowBanks[5]
++		static struct { pmap_paddr_t lo, hi; } kLowBanks[7]
 +		    __attribute__((section("__DATA,__data"))) = {
 +			{ FIREFLY_LOWRAM3_BASE, FIREFLY_LOWRAM3_BASE + FIREFLY_LOWRAM3_SIZE },
 +			{ FIREFLY_LOWRAM2_BASE, FIREFLY_LOWRAM2_BASE + FIREFLY_LOWRAM2_SIZE },
 +			{ FIREFLY_LOWRAM1_BASE, FIREFLY_LOWRAM1_BASE + FIREFLY_LOWRAM1_SIZE },
++			{ FIREFLY_LOWRAM_E774_BASE, FIREFLY_LOWRAM_E774_BASE + FIREFLY_LOWRAM_E774_SIZE },
 +			{ FIREFLY_LOWRAM_UEFI_BASE, FIREFLY_LOWRAM_UEFI_BASE + FIREFLY_LOWRAM_UEFI_SIZE },
++			{ FIREFLY_LOWRAM_EFID_BASE, FIREFLY_LOWRAM_EFID_BASE + FIREFLY_LOWRAM_EFID_SIZE },
 +			{ FIREFLY_HIGH_EXTRA_BASE, FIREFLY_HIGH_EXTRA_BASE + FIREFLY_HIGH_EXTRA_SIZE },
 +		};
 +		const pmap_paddr_t low_first = FIREFLY_LOWRAM_FIRST_PHYS;
@@ -669,7 +692,7 @@ index bd4bb7f..1e02309 100644
 +			vm_page_init(m, pn);
 +			bool ok = (pa >= high_free_start && pa < avail_end);
 +			if (!ok) {
-+				for (unsigned b = 0; b < 5; ++b) {
++				for (unsigned b = 0; b < 7; ++b) {
 +					if (pa >= kLowBanks[b].lo && pa < kLowBanks[b].hi) {
 +						ok = true;
 +						break;
@@ -700,7 +723,7 @@ index bd4bb7f..1e02309 100644
  	mem_sz += round_page(virtual_space_start) - virtual_space_start;   /* Account for any slop */
  	divisor = PAGE_SIZE + sizeof(struct vm_page);
  	npages  = (uint32_t)((mem_sz + divisor - 1) / divisor); /* scaled to include the vm_page_ts */
-@@ -2493,6 +2564,7 @@ pmap_startup(
+@@ -2493,6 +2566,7 @@ pmap_startup(
  			}
  		}
  	}

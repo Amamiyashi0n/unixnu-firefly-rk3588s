@@ -17,10 +17,10 @@ FIREFLY_LLVM_CLANG="${FIREFLY_LLVM_CLANG:-/opt/unixnu-linux/llvm/bin/clang-24}"
 FIREFLY_CLT_BIN="${FIREFLY_CLT_BIN:-/opt/unixnu-linux/CommandLineTools/usr/bin}"
 FIREFLY_SDK_STUBS="$REPO_ROOT/build/sequoia-metal/sdk-stubs"
 
-# Frozen Prelinked Kernel Invariants (Probe 305 + v306 perflevels + v307 Mali bundle mmap + v308 FJCVTZS + v309 FRINTTS/FlagM2 + v313 CS_TILER_OOM + v315-v317 7.65 GiB 5-bank lowram & dynamic 40-bit Venc/Vdec/Av1d IOMMUs + v318 DWC3 ADB recovery + v319 dynamic 512MB VRAM + v320 957MHz@850mV GPU + v324 13 dynamic low4g WC DMA drivers + v325 7.67 GiB 5-bank merged LOWRAM2 & 0 static DMA below 0x31400000)
-FROZEN_KERNEL_REL="build/sequoia-xnu/arm64-fileset/24H241-soft-pauth-apfs-v325.macho"
-FROZEN_KERNEL_ORIG_SHA256="dc4f4fb47ca5b10c061249ca74fde606b0e8a9fe257405bbc10652fd488eba41"
-FROZEN_KERNEL_TRANSLATED_SHA256="9808abe4a79a8a7835d1e9d01712ff4db4214f521216ecb94ee90cdc4d4e5df8"
+# Frozen Prelinked Kernel Invariants (Probe 305 + v306 perflevels + v307 Mali bundle mmap + v308 FJCVTZS + v309 FRINTTS/FlagM2 + v313 CS_TILER_OOM + v315-v317 7.65 GiB 5-bank lowram & dynamic 40-bit Venc/Vdec/Av1d IOMMUs + v318 DWC3 ADB recovery + v319 dynamic 512MB VRAM + v320 957MHz@850mV GPU + v324 13 dynamic low4g WC DMA drivers + v325 7.67 GiB 5-bank merged LOWRAM2 & 0 static DMA below 0x31400000 + v326 7.69 GiB / 99.16% 7-bank UEFI BootServices reclaim)
+FROZEN_KERNEL_REL="build/sequoia-xnu/arm64-fileset/24H241-soft-pauth-apfs-v326.macho"
+FROZEN_KERNEL_ORIG_SHA256="00d8f0bbb3b505865ec97cf486ae69ef4793531e0d3b0c11db7c378086124286"
+FROZEN_KERNEL_TRANSLATED_SHA256="0b7e82a7047425c3d29c15ed2280afd009dd2a228b2e2b3fb91e512e1ae8111b"
 FROZEN_ADT_BYTES=15304
 
 AGENT_FILES=(
