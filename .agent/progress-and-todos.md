@@ -550,3 +550,20 @@
   - `firefly-4k-codec-bench`: `4K H.264 108.3/200.6 FPS`, `4K HEVC 105.7/309.5 FPS`, `4K AV1 GOP4 92.1 FPS`, zero-copy `'420v'` -> Mali-G610 `101.9 FPS` (`9.82 ms/frame`).
   - `ping 1.1.1.1` `0.0%` loss (`4.652 ms`), `HTTPS=200`, `Firewall State=1`, `DiagnosticReports` empty.
   - Note: verified all CLT tools (`python3 3.9.6`, `git 2.39.5`, `Apple clang 17.0.0`, `strings`) are real and working on the board; verified `0x30000000..0x31600000` (`22 MiB`) owner-by-owner (5 early-boot DMA + 13 lazy/wireless DMA + 2 MiB Dual-Arena/Pstore/Summary).
+
+### Probe 420–422 (v319, 4-Pillar GPU/CPU/Disk/Memory Convergence + mali-pool=512 Dynamic VRAM)
+- **Kernel:** `24H241-soft-pauth-apfs-v319.macho` (`__TEXT=0x18c000`, `__DATA_CONST=0x1e0000`, `__TEXT_EXEC=0x994000`, `__DATA=0x160000`, `missed=0`, `248/248` IOMFB PAC diversities synced `deltas={'0x220': 248}`, `sites=310451`, `orig_sha256=00e986acfb80ac69bc9ccb857e54ec33f4f4c15427595870be30dc240ed061c3`, `translated_sha256=93b248d939e0182bb725a700838b86e90a7f75feebb04c5d1e152a918c973fd8`).
+- **4-Pillar Hardware Convergence (measured live via `clang -O3` + `mali-vk-bench` + `firefly-4k-codec-bench`):**
+  - **GPU (`Mali-G610 MC4`)**:
+    - Probe 420 tested `rk3588-gpu-max=900` (`957 MHz @ 800 mV`) -> unstable on this silicon bin (triggered `RECOVERING wedged GPU/MCU #14` & `AS3 fault 0x7cc003c2`). Reverted cleanly to `rk3588-gpu-max=800` (`852 MHz @ 750 mV`, `0` recoveries in Probe 421/422).
+    - Upgraded `mali-pool=320 -> 512` (`256 x 2 MiB` contiguous granules, eliminating `pool 160/160` exhaustion: UART2 `pool 237/256, miss=21`, down `-90%` from `206`, `WindowServer` shader cache `hit=214/227` `94.3%`). Updated `FireflyDisplayProbe.cpp` so `VRAM,totalMB` / `IOFBMemorySize` read `mali-pool` dynamically (`SPDisplaysDataType` now reports **`VRAM (Total): 512 MB`**); synced `scripts/build/pack-probe.sh`.
+    - Zero-copy 4K `'420v'` -> Mali-G610 improved to **`114.9 FPS` (`8.70 ms/frame`)** (+12.8% vs Probe 419 `101.9 FPS`); `mali-vk-bench` `1080p 2,223.2 FPS (0.45 ms)`.
+  - **CPU (`4xA76 @ 2.4 GHz + 4xA55 @ 1.8 GHz`)**: `CPU_1T_300M = 0.985 s`, `CPU_8T_300Mx8 = 1.180 s` (`6.68x` scaling), `DSU` tracks `bigMhz * 3 / 4` (`1800 MHz` under boost, drops to `675 mV` idle), `154 mW` idle / `42.5°C` / `0` throttle steps.
+  - **Disk (`HS400ES 8-bit ADMA2 eMMC`)**: `F_NOCACHE` seq read **`208.9 MB/s`**, seq write+`fsync` **`139.5 MB/s`**, 4K random read **`2,694 IOPS (0.37 ms/op)`**, 4K random write+`fsync` **`702 IOPS`** (at physical eMMC 5.1 ceiling; `IOMaximumBlockCountRead/Write = 1024`).
+  - **Memory (`8 GiB LPDDR4 @ 2112 MHz`)**: `MEMCPY_1T_128M = 7.34 GB/s (R+W=14.67 GB/s)`, `MEMSET_1T = 26.29 GB/s`, `MEMREAD_4T = 20.88 GB/s`; `hw.memsize=hw.memsize_usable=8210071552` (`7.65 GiB`, `98.7%` of `7,936 MiB`), `vm.swapusage=0.00M`, `Swapins=0 Swapouts=0`, `kern.memorystatus_level=77`.
+- **Live Verification (`sequoia-probe-422.img`, `sha256=4fb1b04a376600f377beac647da72490a8f3de9fb462f3b546eebdaded4599bd`):**
+  - `SPDisplaysDataType`: `VRAM (Total): 512 MB`, `Metal: Supported`, `1920 x 1080 @ 60.00Hz`.
+  - `firefly-4k-codec-bench`: `4K H.264 107.6/200.5 FPS`, `4K HEVC 105.5/308.5 FPS`, `4K AV1 GOP4 91.7 FPS`, `AV1->HEVC P3_PSNR_Y=54.97dB`, zero-copy Mali-G610 `114.9 FPS` (`8.70 ms/frame`).
+  - `firefly-audio-bench`: 3 CoreAudio devices, `underruns=0 overruns=0`.
+  - `firefly-drivers-e2e`: `23/23` domains, `136/136` DTS nodes, `fails=0`.
+  - `1.1.1.1` `0.0%` loss (`2.912 ms`), `HTTPS=200`, `DiagnosticReports` empty.

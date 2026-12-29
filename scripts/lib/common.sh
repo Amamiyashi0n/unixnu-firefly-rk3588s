@@ -17,10 +17,10 @@ FIREFLY_LLVM_CLANG="${FIREFLY_LLVM_CLANG:-/opt/unixnu-linux/llvm/bin/clang-24}"
 FIREFLY_CLT_BIN="${FIREFLY_CLT_BIN:-/opt/unixnu-linux/CommandLineTools/usr/bin}"
 FIREFLY_SDK_STUBS="$REPO_ROOT/build/sequoia-metal/sdk-stubs"
 
-# Frozen Prelinked Kernel Invariants (Probe 305 + v306 perflevels + v307 Mali bundle mmap + v308 FJCVTZS + v309 FRINTTS/FlagM2 + v313 CS_TILER_OOM + v315/v316/v317 7.65 GiB 5-bank lowram & dynamic 40-bit Venc/Vdec/Av1d IOMMUs + v318 DWC3 ADB TX-timeout EP1-IN abort/reconnect)
-FROZEN_KERNEL_REL="build/sequoia-xnu/arm64-fileset/24H241-soft-pauth-apfs-v318.macho"
-FROZEN_KERNEL_ORIG_SHA256="d1dc53796dec0a173f1ab025bbb26c76253dd2257374b3e60491a3f0de1be7cb"
-FROZEN_KERNEL_TRANSLATED_SHA256="798ac8fddc6a0b404542b72be4e3420516f0b7f27daf3af6742ecceaf3a28c28"
+# Frozen Prelinked Kernel Invariants (Probe 305 + v306 perflevels + v307 Mali bundle mmap + v308 FJCVTZS + v309 FRINTTS/FlagM2 + v313 CS_TILER_OOM + v315/v316/v317 7.65 GiB 5-bank lowram & dynamic 40-bit Venc/Vdec/Av1d IOMMUs + v318 DWC3 ADB recovery + v319 dynamic VRAM mali-pool=512)
+FROZEN_KERNEL_REL="build/sequoia-xnu/arm64-fileset/24H241-soft-pauth-apfs-v319.macho"
+FROZEN_KERNEL_ORIG_SHA256="00e986acfb80ac69bc9ccb857e54ec33f4f4c15427595870be30dc240ed061c3"
+FROZEN_KERNEL_TRANSLATED_SHA256="93b248d939e0182bb725a700838b86e90a7f75feebb04c5d1e152a918c973fd8"
 FROZEN_ADT_BYTES=15304
 
 AGENT_FILES=(

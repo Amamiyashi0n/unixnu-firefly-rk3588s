@@ -744,8 +744,12 @@ void native_legacy_display_late_probe(void) {
                 if (OSData *d = OSData::withBytes(&vendId, 4))             { sgx->setProperty("vendor-id", d); d->release(); }
                 if (OSData *d = OSData::withBytes(&devId, 4))              { sgx->setProperty("device-id", d); d->release(); }
                 if (OSData *d = OSData::withBytes(&builtIn, 1))            { sgx->setProperty("built-in", d); d->release(); }
-                sgx->setProperty("VRAM,totalMB", 320ULL, 32);
-                sgx->setProperty("IOFBMemorySize", 335544320ULL, 32);
+                uint32_t poolMib = 512u;
+                PE_parse_boot_argn("mali-pool", &poolMib, sizeof(poolMib));
+                if (!poolMib) poolMib = 512u;
+                const uint64_t vramBytes = static_cast<uint64_t>(poolMib) << 20;
+                sgx->setProperty("VRAM,totalMB", static_cast<uint64_t>(poolMib), 32);
+                sgx->setProperty("IOFBMemorySize", vramBytes, 32);
                 sgx->setProperty("MetalPluginName", "NativeMaliMetal");
                 sgx->setProperty("MetalPluginClassName", "NativeMaliMetalDevice");
                 if (sgx->attach(plat)) {
@@ -758,8 +762,8 @@ void native_legacy_display_late_probe(void) {
                     if (agxSvc) {
                         agxSvc->setProperty("model", "Arm Mali-G610 MC4");
                         agxSvc->setProperty("gpu-core-count", 4ULL, 32);
-                        agxSvc->setProperty("VRAM,totalMB", 320ULL, 32);
-                        agxSvc->setProperty("IOFBMemorySize", 335544320ULL, 32);
+                        agxSvc->setProperty("VRAM,totalMB", static_cast<uint64_t>(poolMib), 32);
+                        agxSvc->setProperty("IOFBMemorySize", vramBytes, 32);
                         if (agxSvc->attach(sgx)) {
                             agxSvc->detach(plat);
                         }
