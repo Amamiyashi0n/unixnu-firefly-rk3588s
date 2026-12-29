@@ -567,3 +567,16 @@
   - `firefly-audio-bench`: 3 CoreAudio devices, `underruns=0 overruns=0`.
   - `firefly-drivers-e2e`: `23/23` domains, `136/136` DTS nodes, `fails=0`.
   - `1.1.1.1` `0.0%` loss (`2.912 ms`), `HTTPS=200`, `DiagnosticReports` empty.
+
+### Probe 423 (v320, GPU 957 MHz @ 850 mV Unlocked + Zero Recoveries + 5x Soak Verified)
+- **Kernel:** `24H241-soft-pauth-apfs-v320.macho` (`__TEXT=0x18c000`, `__DATA_CONST=0x1e0000`, `__TEXT_EXEC=0x994000`, `__DATA=0x160000`, `missed=0`, `248/248` IOMFB PAC diversities synced `deltas={'0x590': 248}`, `sites=310449`, `orig_sha256=6f214c80bc37c92c972af759b65abc9a50b736e6685cf79124442d4d73092042`, `translated_sha256=9aca276cf63d39e3d08f0a4384268bb5b038b5d7554879a32c565d2e23cb2156`).
+- **Root Cause & Fix (`Rk3588Gpu.cpp`):** `kOpp[7]` (`900` setting / `957 MHz` measured) previously used `800 mV` (typical-die column), which caused GPU/MCU recovery `#14` on this die (`lkg_ma=27`). Raised `kOpp[7].uv` to `850000` (`850 mV`, matching the vendor worst-die column and `Rk3588Gpu.cpp:137` sweep ceiling; still `100 mV` below `RK806` `950 mV` limit). Re-enabled `rk3588-gpu-max=900` in `unixnu.toml` and `scripts/build/pack-probe.sh`.
+- **5x Sustained GPU Soak & Live Verification (`sequoia-probe-423.img`, `sha256=6d893260594be319def8ead9325e6489db5004e7c6ba82cea6c5a0a89e39e08a`):**
+  - UART2 residency during soak: `900:68%` (`mean 760 MHz`, idle returns cleanly to `310 MHz @ 675 mV`), **`0` GPU/MCU recoveries**, **`0` faults**, **`0` thermal throttle steps** (`gpu_mc=51.7°C`, `fan_pwm=140/255 auto`).
+  - `mali-vk-bench` (5x back-to-back PASS): compute best **`241.7 us`** (`-24.4%` latency vs `852 MHz` `319.9 us`), `1080p` best **`2,179.2 FPS (0.46 ms)`**, `YCbCr bt709-420v-srgb` best **`136.2 FPS (7.34 ms)`** (`+20.5%` FPS vs `852 MHz` `113.0 FPS`).
+  - `mali-pool=512`: `pool 103/256, miss=0` at boot, `WindowServer` shader cache `hit=171/171`, `SPDisplaysDataType` `VRAM (Total): 512 MB`.
+  - `firefly-4k-codec-bench`: `4K H.264 108.1/200.3 FPS`, `4K HEVC 105.6/308.3 FPS`, `4K AV1 GOP4 91.9 FPS`, all PASS.
+  - `firefly-audio-bench`: 3 CoreAudio devices, `underruns=0 overruns=0`.
+  - `firefly-drivers-e2e`: `23/23` domains, `136/136` DTS nodes, `fails=0`.
+  - `HTTPS=200`, `hw.memsize=8210071552` (`7.65 GiB`, `98.7%`), `vm.swapusage=0.00M`.
+  - Also audited all 13 remaining static DMA drivers in `0x30480000..0x31400000` (`15.5 MiB`, 3–15 `pa_refs`/driver) and confirmed `Rk3588SramCpuTopo.cpp` reads raw hardware `CCSIDR_EL1` (`sel=4`, reporting `4096KB`) while XNU `hw.perflevel0.l3cachesize` reports `3145728` (`3 MiB`).

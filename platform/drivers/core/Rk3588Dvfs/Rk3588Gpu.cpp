@@ -237,7 +237,7 @@ struct GpuOpp {
   uint32_t uv;
 };
 constexpr GpuOpp kOpp[] = {{200, 198, 675000}, {300, 310, 675000}, {400, 396, 675000}, {500, 502, 675000},
-                           {600, 598, 675000}, {700, 719, 700000}, {800, 852, 750000}, {900, 957, 800000}};
+                           {600, 598, 675000}, {700, 719, 700000}, {800, 852, 750000}, {900, 957, 850000}};
 constexpr unsigned kOpps = sizeof kOpp / sizeof kOpp[0];
 constexpr unsigned kNone = ~0u;
 // what the Mali driver leaves: CPLL / 2 at the 750 mV the firmware sets; the model compares with it
