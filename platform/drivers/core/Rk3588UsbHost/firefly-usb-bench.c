@@ -32,6 +32,19 @@ int main(void) {
     return 2;
   }
   int hs_wifi_ok = (!info.ehci1_companion_safe && info.ehci1_hciver == 0x0100u && wireless_hs_ready());
+  /* Wait up to 5s if Rk3588Wireless is mid-handoff from OHCI1 to EHCI1 during early boot. */
+  if (!info.ehci1_companion_safe && info.ehci1_hciver == 0x0100u && !hs_wifi_ok) {
+    for (int wait_i = 0; wait_i < 25; ++wait_i) {
+      usleep(200000);
+      if (wireless_hs_ready()) {
+        hs_wifi_ok = 1;
+        break;
+      }
+      if (ioctl(fd, FIREFLY_USB_IOC_INFO, &info) == 0 && info.ehci1_companion_safe == 1u) {
+        break;
+      }
+    }
+  }
   if (info.magic != FIREFLY_USB_MAGIC || info.controller_mask != 0x1fu ||
       !info.xhci_ready || (!info.ehci1_companion_safe && !hs_wifi_ok)) {
     fprintf(stderr, "USB5 info invalid: magic=0x%08x mask=0x%x xhci=%u ehci1_ver=0x%04x ehci1_safe=%u hs_wifi=%d\n",

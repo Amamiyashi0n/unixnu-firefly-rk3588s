@@ -59,6 +59,19 @@ int main(void) {
     ub.iters = 32u;
     int info_ok = (fd >= 0 && ioctl(fd, FIREFLY_USB_IOC_INFO, &ui) == 0);
     int ehci1_hs_wifi = (info_ok && !ui.ehci1_companion_safe && ui.ehci1_hciver == 0x0100u && wireless_hs_ready());
+    /* Rk3588Wireless briefly holds CONFIGFLAG=1 before wifi=[ready:1] publishes during boot handoff. */
+    if (info_ok && !ui.ehci1_companion_safe && ui.ehci1_hciver == 0x0100u && !ehci1_hs_wifi) {
+      for (int wait_i = 0; wait_i < 25; ++wait_i) {
+        usleep(200000);
+        if (wireless_hs_ready()) {
+          ehci1_hs_wifi = 1;
+          break;
+        }
+        if (ioctl(fd, FIREFLY_USB_IOC_INFO, &ui) == 0 && ui.ehci1_companion_safe == 1u) {
+          break;
+        }
+      }
+    }
     int ok = (info_ok && ui.controller_mask == 0x1fu &&
               (ui.ehci1_companion_safe == 1u || ehci1_hs_wifi) &&
               ioctl(fd, FIREFLY_USB_IOC_TRB_BENCH, &ub) == 0 && ub.completed == 32u);
