@@ -9,6 +9,7 @@
 
 #include "Rk3588Vpu.h"
 #include <IOKit/IOLib.h>
+#include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/IOLocks.h>
 #include <kern/clock.h>
@@ -90,8 +91,10 @@ constexpr uint32_t kPmuMemStatus = 0x1f0;
 constexpr uint32_t kPmuRepair    = 0x290;
 
 // Dedicated <4 GiB DMA carveout: 0x30700000..0x307fffff (1 MiB, inside DTE[193] 0x30400000..0x307fffff)
-constexpr uint32_t kVpuDmaPhys   = 0x30700000u;
 constexpr uint32_t kVpuDmaSize   = 0x00100000u;
+
+extern "C" uint8_t *firefly_alloc_low4g_dma(uint32_t bytes, uint64_t prefMask, uint32_t *outPhys);
+uint32_t gDmaPhysBase = 0u;
 constexpr uint32_t kOffIommuDt   = 0x000000u; // 4 KiB Directory Table (0x30700000)
 constexpr uint32_t kOffIommuPt   = 0x001000u; // 4 KiB Page Table for 0x30400000..0x307fffff (0x30701000)
 constexpr uint32_t kOffCoreBase  = 0x010000u; // 0x30710000 + core * 0x30000 (192 KiB per core)
@@ -377,15 +380,16 @@ void step3InitIommus() {
   dmaZero(const_cast<uint32_t *>(dt), 4096);
   dmaZero(const_cast<uint32_t *>(pt), 4096);
 
-  const uint32_t ptPhys = kVpuDmaPhys + kOffIommuPt;
-  dt[0x30400000u >> 22] = (ptPhys & 0xfffff000u) | 1u;
+  const uint32_t ptPhys = gDmaPhysBase + kOffIommuPt;
+  const uint32_t winBase = gDmaPhysBase & ~0x3fffffu;
+  dt[winBase >> 22] = (ptPhys & 0xfffff000u) | 1u;
   for (uint32_t i = 0; i < 1024u; ++i) {
-    const uint32_t pagePa = 0x30400000u + (i << 12);
+    const uint32_t pagePa = winBase + (i << 12);
     pt[i] = (pagePa & 0xfffff000u) | 7u;
   }
   dsb();
 
-  const uint32_t dteAddrReg = ((kVpuDmaPhys + kOffIommuDt) & 0xfffff000u) | 1u;
+  const uint32_t dteAddrReg = ((gDmaPhysBase + kOffIommuDt) & 0xfffff000u) | 1u;
   gReadyMask = 0u;
   for (unsigned c = 0; c < 4u; ++c) {
     gMmuStatus[c] = programOneIommu(gVepuMmu[c], dteAddrReg);
@@ -561,7 +565,7 @@ bool runSingleJpegEncode(unsigned core, uint32_t quality, uint32_t &outJpegBytes
   }
   dsb();
 
-  const uint32_t slotIova  = kVpuDmaPhys + kOffCoreBase + core * kCoreStride;
+  const uint32_t slotIova  = gDmaPhysBase + kOffCoreBase + core * kCoreStride;
   const uint32_t srcYIova  = slotIova + kSlotSrcY;
   const uint32_t srcUvIova = slotIova + kSlotSrcUV;
   const uint32_t dstIova   = slotIova + kSlotDstJpg;
@@ -977,7 +981,7 @@ void vpuInitMain(void *, wait_result_t) {
   gBenchMutex = IOLockAlloc();
   gWorkerLock = IOLockAlloc();
   gSampleHeap = static_cast<uint8_t *>(IOMalloc(kSampleCap + 4096u));
-  gDmaVirt = reinterpret_cast<uint8_t *>(mapPhysKernelVa(kVpuDmaPhys, kVpuDmaSize, kIOMapWriteCombineCache));
+  gDmaVirt = firefly_alloc_low4g_dma(kVpuDmaSize, 0x000000ffffe00000ULL, &gDmaPhysBase);
   if (!gBenchMutex || !gWorkerLock || !gSampleHeap || !gDmaVirt) {
     printf("rk3588-vpu: failed to allocate heap or map DMA carveout\n");
     thread_terminate(current_thread());

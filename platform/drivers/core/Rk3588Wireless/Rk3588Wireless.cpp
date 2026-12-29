@@ -5,6 +5,7 @@
 #include "Rk3588Wireless.h"
 #include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>
+#include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <kern/clock.h>
 #include <kern/task.h>
@@ -67,8 +68,10 @@ const char __attribute__((section("__DATA_CONST,__const"))) kWlStrFmt[]   = "rea
 constexpr uint64_t kEhci1Phys       = 0xfc880000ULL;
 constexpr uint64_t kOhci1Phys       = 0xfc8c0000ULL;
 constexpr uint32_t kOhciMmioSize    = 0x00001000u;
-constexpr uint32_t kDmaPhysBase     = 0x30d00000u;
 constexpr uint32_t kDmaPhysSize     = 0x00040000u; // 256 KiB WC carveout on kernel_map (0 B in g_io_map)
+
+extern "C" uint8_t *firefly_alloc_low4g_dma(uint32_t bytes, uint64_t prefMask, uint32_t *outPhys);
+uint32_t gDmaPhysBase = 0u;
 
 // DMA offsets inside 0x30d00000..0x30d3ffff
 constexpr uint32_t kOffEd           = 0x00000u;
@@ -203,7 +206,7 @@ bool ensureMappedLocked() {
   if (gMapped) return true;
   vm_offset_t ohciVa = mapPhysKernelVa(kOhci1Phys, kOhciMmioSize, kIOMapInhibitCache);
   vm_offset_t ehciVa = mapPhysKernelVa(kEhci1Phys, kOhciMmioSize, kIOMapInhibitCache);
-  vm_offset_t dmaVa  = mapPhysKernelVa(kDmaPhysBase, kDmaPhysSize, kIOMapWriteCombineCache);
+  vm_offset_t dmaVa  = reinterpret_cast<vm_offset_t>(firefly_alloc_low4g_dma(kDmaPhysSize, 0x000000fffffff000ULL, &gDmaPhysBase));
   if (!ohciVa || !dmaVa) {
     printf(kWlStrFail);
     return false;
@@ -221,7 +224,7 @@ bool ensureMappedLocked() {
   dmaCleanInv(gDmaVirt, 0x8000u);
 
   gInfo.magic         = FIREFLY_WL_MAGIC;
-  gInfo.dma_phys_base = kDmaPhysBase;
+  gInfo.dma_phys_base = gDmaPhysBase;
   gInfo.dma_phys_size = kDmaPhysSize;
   gInfo.usb_addr      = kDefaultDevAddr;
   gInfo.ep0_mps       = kDefaultEp0Mps;
@@ -257,7 +260,7 @@ __attribute__((noinline)) void ehciRunQhLocked(EhciQh *qh, EhciQtd *qtdLast, uin
   const uint32_t savedLink = qhHead->horizLink;
   qh->horizLink = savedLink;
   dmaCleanInv(gDmaVirt + kOffEhciQhWork, 0x140u);
-  qhHead->horizLink = (kDmaPhysBase + kOffEhciQhWork) | 2u;
+  qhHead->horizLink = (gDmaPhysBase + kOffEhciQhWork) | 2u;
   dmaCleanInv(qhHead, sizeof(EhciQh));
 
   bool stop = false;
@@ -301,17 +304,17 @@ __attribute__((noinline)) int ehciControlXferLocked(uint8_t addr, uint8_t mps, c
     dmaCleanInv(gDmaVirt + kOffDataBuf, len);
   }
 
-  q0->nextQtd    = (len > 0u) ? (kDmaPhysBase + kOffEhciQtd1) : (kDmaPhysBase + kOffEhciQtd2);
+  q0->nextQtd    = (len > 0u) ? (gDmaPhysBase + kOffEhciQtd1) : (gDmaPhysBase + kOffEhciQtd2);
   q0->altNextQtd = 1u;
   q0->token      = (8u << 16) | (3u << 10) | (2u << 8) | 0x80u; // DT=0, SETUP, Active
-  ehciFillQtdBufs(q0, kDmaPhysBase + kOffSetupBuf, 8u);
+  ehciFillQtdBufs(q0, gDmaPhysBase + kOffSetupBuf, 8u);
 
   if (len > 0u) {
-    q1->nextQtd    = kDmaPhysBase + kOffEhciQtd2;
-    q1->altNextQtd = kDmaPhysBase + kOffEhciQtd2; // Short IN advances cleanly to Status stage
+    q1->nextQtd    = gDmaPhysBase + kOffEhciQtd2;
+    q1->altNextQtd = gDmaPhysBase + kOffEhciQtd2; // Short IN advances cleanly to Status stage
     q1->token      = (1u << 31) | (static_cast<uint32_t>(len) << 16) | (3u << 10) |
                      (dirIn ? (1u << 8) : 0u) | 0x80u;
-    ehciFillQtdBufs(q1, kDmaPhysBase + kOffDataBuf, len);
+    ehciFillQtdBufs(q1, gDmaPhysBase + kOffDataBuf, len);
   }
 
   q2->nextQtd    = 1u;
@@ -319,11 +322,11 @@ __attribute__((noinline)) int ehciControlXferLocked(uint8_t addr, uint8_t mps, c
   q2->token      = (1u << 31) | (3u << 10) | ((len > 0u && dirIn) ? 0u : (1u << 8)) | 0x80u;
   ehciFillQtdBufs(q2, 0u, 0u);
 
-  qh->horizLink  = (kDmaPhysBase + kOffEhciQhHead) | 2u;
+  qh->horizLink  = (gDmaPhysBase + kOffEhciQhHead) | 2u;
   qh->epChar     = (static_cast<uint32_t>(mps) << 16) | (1u << 14) | (2u << 12) | (addr & 0x7fu);
   qh->epCap      = (1u << 30);
   qh->currQtd    = 0u;
-  qh->nextQtd    = kDmaPhysBase + kOffEhciQtd0;
+  qh->nextQtd    = gDmaPhysBase + kOffEhciQtd0;
   qh->altNextQtd = 1u;
   qh->token      = 0u;
 
@@ -387,7 +390,7 @@ __attribute__((noinline)) int ehciPipeXferLocked(uint8_t addr, uint8_t epAddr, u
   q0->altNextQtd = 1u;
   q0->token      = (tog ? (1u << 31) : 0u) | (len << 16) | (3u << 10) |
                    (dirIn ? (1u << 8) : 0u) | 0x80u;
-  ehciFillQtdBufs(q0, (len > 0u) ? (kDmaPhysBase + kOffDataBuf) : 0u, len);
+  ehciFillQtdBufs(q0, (len > 0u) ? (gDmaPhysBase + kOffDataBuf) : 0u, len);
 
   // Zero-IAAD Persistent-QH Fastpath for HS Bulk EPs (0x84, 0x05, 0x08) on addr=4
   int fastSlot = -1;
@@ -406,7 +409,7 @@ __attribute__((noinline)) int ehciPipeXferLocked(uint8_t addr, uint8_t epAddr, u
     auto *prevQh = reinterpret_cast<EhciQh *>(gDmaVirt + prevOff);
 
     dmaCleanInv(q0, sizeof(EhciQtd));
-    qh->nextQtd = kDmaPhysBase + kOffEhciQtd0;
+    qh->nextQtd = gDmaPhysBase + kOffEhciQtd0;
     dmaCleanInv(qh, sizeof(EhciQh));
 
     bool done = false;
@@ -443,14 +446,14 @@ __attribute__((noinline)) int ehciPipeXferLocked(uint8_t addr, uint8_t epAddr, u
                      (static_cast<uint32_t>(epNum) << 8) | (addr & 0x7fu);
     qh->epCap      = (1u << 30);
     qh->currQtd    = 0u;
-    qh->nextQtd    = kDmaPhysBase + kOffEhciQtd0;
+    qh->nextQtd    = gDmaPhysBase + kOffEhciQtd0;
     qh->altNextQtd = 1u;
     qh->token      = 0u;
     ehciRunQhLocked(qh, q0, timeoutMs);
   }
 
   const bool retired = ((q0->token & 0x80u) == 0u);
-  const bool inOverlay = (qh->currQtd == (kDmaPhysBase + kOffEhciQtd0));
+  const bool inOverlay = (qh->currQtd == (gDmaPhysBase + kOffEhciQtd0));
   const uint32_t tok = retired ? q0->token : (inOverlay ? qh->token : q0->token);
   const uint32_t rem = (tok >> 16) & 0x7fffu;
   const uint32_t actual = (rem <= len) ? (len - rem) : 0u;
@@ -467,7 +470,7 @@ __attribute__((noinline)) int ehciPipeXferLocked(uint8_t addr, uint8_t epAddr, u
     qh->altNextQtd = 1u;
     qh->token      = 0u;
     dmaCleanInv(qh, sizeof(EhciQh));
-    prevQh->horizLink = (kDmaPhysBase + qhOff) | 2u;
+    prevQh->horizLink = (gDmaPhysBase + qhOff) | 2u;
     dmaCleanInv(prevQh, sizeof(EhciQh));
   }
   if (dirIn && actual > 0u) {
@@ -523,7 +526,7 @@ __attribute__((noinline)) void ehciRxStreamStopLocked() {
     qhRx->altNextQtd = 1u;
     qhRx->token      = 0u;
     dmaCleanInv(qhRx, sizeof(EhciQh));
-    qhHead->horizLink = (kDmaPhysBase + kOffEhciQhBulk0) | 2u;
+    qhHead->horizLink = (gDmaPhysBase + kOffEhciQhBulk0) | 2u;
     dmaCleanInv(qhHead, sizeof(EhciQh));
   }
 }
@@ -543,11 +546,11 @@ __attribute__((noinline)) int ehciRxStreamStartLocked() {
   // altNextQtd == nextQtd -> EHCI hardware advances across short packets in <1 us with ZERO CPU/IAAD!
   for (uint32_t i = 0; i < kEhciRxSlots; ++i) {
     auto *q = reinterpret_cast<EhciQtd *>(gDmaVirt + kOffEhciRxQtd0 + i * 64u);
-    const uint32_t nextPhys = kDmaPhysBase + kOffEhciRxQtd0 + ((i + 1u) & (kEhciRxSlots - 1u)) * 64u;
+    const uint32_t nextPhys = gDmaPhysBase + kOffEhciRxQtd0 + ((i + 1u) & (kEhciRxSlots - 1u)) * 64u;
     if (i < kEhciRxSlots - 1u) {
       q->nextQtd    = nextPhys;
       q->altNextQtd = nextPhys;
-      ehciFillQtdBufs(q, kDmaPhysBase + kOffEhciRxBuf0 + i * FIREFLY_WL_MAX_PIPE16_BYTES,
+      ehciFillQtdBufs(q, gDmaPhysBase + kOffEhciRxBuf0 + i * FIREFLY_WL_MAX_PIPE16_BYTES,
                       FIREFLY_WL_MAX_PIPE16_BYTES);
       q->token = (FIREFLY_WL_MAX_PIPE16_BYTES << 16) | (3u << 10) | (1u << 8) | 0x80u;
     } else {
@@ -563,7 +566,7 @@ __attribute__((noinline)) int ehciRxStreamStartLocked() {
   qhRx->epChar     = (512u << 16) | (2u << 12) | (4u << 8) | kDefaultDevAddr;
   qhRx->epCap      = (1u << 30);
   qhRx->currQtd    = 0u;
-  qhRx->nextQtd    = kDmaPhysBase + kOffEhciRxQtd0;
+  qhRx->nextQtd    = gDmaPhysBase + kOffEhciRxQtd0;
   qhRx->altNextQtd = 1u;
   qhRx->token      = gToggleIn[4] ? (1u << 31) : 0u;
   dmaCleanInv(qhRx, sizeof(EhciQh));
@@ -571,7 +574,7 @@ __attribute__((noinline)) int ehciRxStreamStartLocked() {
   gRxHead = 0u;
   gRxTail = kEhciRxSlots - 1u;
   gRxStreamActive = true;
-  qhHead->horizLink = (kDmaPhysBase + kOffEhciQhBulk0) | 2u;
+  qhHead->horizLink = (gDmaPhysBase + kOffEhciQhBulk0) | 2u;
   dmaCleanInv(qhHead, sizeof(EhciQh));
   return 0;
 }
@@ -635,8 +638,8 @@ __attribute__((noinline)) int ehciRxDeqLocked(uint64_t ubuf, uint32_t maxLen, ui
   // Recycle consumed slot as new dummy sentinel & activate previous dummy sentinel
   const uint32_t oldHead = gRxHead;
   const uint32_t oldTail = gRxTail;
-  const uint32_t newDummyPhys = kDmaPhysBase + kOffEhciRxQtd0 + oldHead * 64u;
-  const uint32_t oldTailPhys  = kDmaPhysBase + kOffEhciRxQtd0 + oldTail * 64u;
+  const uint32_t newDummyPhys = gDmaPhysBase + kOffEhciRxQtd0 + oldHead * 64u;
+  const uint32_t oldTailPhys  = gDmaPhysBase + kOffEhciRxQtd0 + oldTail * 64u;
   auto *qNewDummy = qHead;
   auto *qActivate = reinterpret_cast<EhciQtd *>(gDmaVirt + kOffEhciRxQtd0 + oldTail * 64u);
 
@@ -647,7 +650,7 @@ __attribute__((noinline)) int ehciRxDeqLocked(uint64_t ubuf, uint32_t maxLen, ui
 
   qActivate->nextQtd    = newDummyPhys;
   qActivate->altNextQtd = newDummyPhys;
-  ehciFillQtdBufs(qActivate, kDmaPhysBase + kOffEhciRxBuf0 + oldTail * FIREFLY_WL_MAX_PIPE16_BYTES,
+  ehciFillQtdBufs(qActivate, gDmaPhysBase + kOffEhciRxBuf0 + oldTail * FIREFLY_WL_MAX_PIPE16_BYTES,
                   FIREFLY_WL_MAX_PIPE16_BYTES);
   __asm__ volatile("dsb st" ::: "memory");
   qActivate->token = (FIREFLY_WL_MAX_PIPE16_BYTES << 16) | (3u << 10) | (1u << 8) | 0x80u;
@@ -696,7 +699,7 @@ __attribute__((noinline)) int ehciSwitchHighSpeedLocked(bool enable) {
 
   auto *qhHead = reinterpret_cast<EhciQh *>(gDmaVirt + kOffEhciQhHead);
   for (uint32_t o = 0; o < 0x280u; o += 4u) *reinterpret_cast<uint32_t *>(gDmaVirt + kOffEhciQhHead + o) = 0u;
-  qhHead->horizLink  = (kDmaPhysBase + kOffEhciQhHead) | 2u;
+  qhHead->horizLink  = (gDmaPhysBase + kOffEhciQhHead) | 2u;
   qhHead->epChar     = (1u << 15);
   qhHead->nextQtd    = 1u;
   qhHead->altNextQtd = 1u;
@@ -705,7 +708,7 @@ __attribute__((noinline)) int ehciSwitchHighSpeedLocked(bool enable) {
 
   wr32(gEhci1, gEhciOp + 0x08u, 0u);
   wr32(gEhci1, gEhciOp + 0x10u, 0u);
-  wr32(gEhci1, gEhciOp + 0x18u, kDmaPhysBase + kOffEhciQhHead);
+  wr32(gEhci1, gEhciOp + 0x18u, gDmaPhysBase + kOffEhciQhHead);
   wr32(gEhci1, gEhciOp + 0x00u, (1u << 16) | (1u << 5) | 1u);
   for (int i = 0; i < 50 && (rd32(gEhci1, gEhciOp + 0x04u) & (1u << 15)) == 0u; ++i) IOSleep(1);
 
@@ -761,7 +764,7 @@ __attribute__((noinline)) int ehciSwitchHighSpeedLocked(bool enable) {
     const uint32_t qhOff = kOffEhciQhBulk0 + static_cast<uint32_t>(i) * 0x40u;
     auto *bqh = reinterpret_cast<EhciQh *>(gDmaVirt + qhOff);
     const uint32_t nextOff = (i < 2) ? (qhOff + 0x40u) : kOffEhciQhHead;
-    bqh->horizLink  = (kDmaPhysBase + nextOff) | 2u;
+    bqh->horizLink  = (gDmaPhysBase + nextOff) | 2u;
     bqh->epChar     = (512u << 16) | (1u << 14) | (2u << 12) |
                       (static_cast<uint32_t>(kFastBulkEps[i] & 0x0fu) << 8) | kDefaultDevAddr;
     bqh->epCap      = (1u << 30);
@@ -771,7 +774,7 @@ __attribute__((noinline)) int ehciSwitchHighSpeedLocked(bool enable) {
     bqh->token      = 0u;
     dmaCleanInv(bqh, sizeof(EhciQh));
   }
-  qhHead->horizLink = (kDmaPhysBase + kOffEhciQhBulk0) | 2u;
+  qhHead->horizLink = (gDmaPhysBase + kOffEhciQhBulk0) | 2u;
   dmaCleanInv(qhHead, sizeof(EhciQh));
   gEhciFastQhs = true;
   gHighSpeed = true;
@@ -922,16 +925,16 @@ int doControlXferLocked(uint8_t addr, uint8_t mps, const uint8_t setup[8],
   tdDum->info = 0u; tdDum->cbp = 0u; tdDum->nextTD = 0u; tdDum->be = 0u;
 
   td0->info   = (0xfu << 28) | (2u << 24) | (0u << 19) | (1u << 18); // SETUP, DATA0
-  td0->cbp    = kDmaPhysBase + kOffSetupBuf;
-  td0->be     = kDmaPhysBase + kOffSetupBuf + 7u;
-  td0->nextTD = (len > 0u) ? (kDmaPhysBase + kOffTd1) : (kDmaPhysBase + kOffTd2);
+  td0->cbp    = gDmaPhysBase + kOffSetupBuf;
+  td0->be     = gDmaPhysBase + kOffSetupBuf + 7u;
+  td0->nextTD = (len > 0u) ? (gDmaPhysBase + kOffTd1) : (gDmaPhysBase + kOffTd2);
 
   if (len > 0u) {
     const uint32_t pid = dirIn ? (2u << 19) : (1u << 19);
     td1->info   = (0xfu << 28) | (3u << 24) | pid | (1u << 18); // DATA1 + bufferRounding
-    td1->cbp    = kDmaPhysBase + kOffDataBuf;
-    td1->be     = kDmaPhysBase + kOffDataBuf + len - 1u;
-    td1->nextTD = kDmaPhysBase + kOffTd2;
+    td1->cbp    = gDmaPhysBase + kOffDataBuf;
+    td1->be     = gDmaPhysBase + kOffDataBuf + len - 1u;
+    td1->nextTD = gDmaPhysBase + kOffTd2;
   } else {
     td1->info = 0u; td1->cbp = 0u; td1->nextTD = 0u; td1->be = 0u;
   }
@@ -940,15 +943,15 @@ int doControlXferLocked(uint8_t addr, uint8_t mps, const uint8_t setup[8],
   td2->info   = (0xfu << 28) | (3u << 24) | stPid; // Status stage, DATA1
   td2->cbp    = 0u;
   td2->be     = 0u;
-  td2->nextTD = kDmaPhysBase + kOffTdDummy;
+  td2->nextTD = gDmaPhysBase + kOffTdDummy;
 
   ed->info   = (static_cast<uint32_t>(mps) << 16) | (static_cast<uint32_t>(addr) & 0x7fu);
-  ed->tailP  = kDmaPhysBase + kOffTdDummy;
-  ed->headP  = kDmaPhysBase + kOffTd0;
+  ed->tailP  = gDmaPhysBase + kOffTdDummy;
+  ed->headP  = gDmaPhysBase + kOffTd0;
   ed->nextED = 0u;
 
   dmaCleanInv(gDmaVirt + kOffEd, 0x240u);
-  const bool ok = runBulkHeadEdLocked(ed, kDmaPhysBase + kOffEd, timeoutMs);
+  const bool ok = runBulkHeadEdLocked(ed, gDmaPhysBase + kOffEd, timeoutMs);
   dmaCleanInv(gDmaVirt + kOffTd0, 0x100u);
 
   uint32_t cc = (td2->info >> 28) & 0xfu;
@@ -964,7 +967,7 @@ int doControlXferLocked(uint8_t addr, uint8_t mps, const uint8_t setup[8],
   uint16_t actual = 0u;
   if (ok) {
     if (len > 0u) {
-      actual = (td1->cbp == 0u) ? len : static_cast<uint16_t>(td1->cbp - (kDmaPhysBase + kOffDataBuf));
+      actual = (td1->cbp == 0u) ? len : static_cast<uint16_t>(td1->cbp - (gDmaPhysBase + kOffDataBuf));
       if (actual > len) actual = len;
       if (dirIn && data && actual > 0u) {
         dmaCleanInv(gDmaVirt + kOffDataBuf, actual);
@@ -1028,26 +1031,26 @@ int doPipeXferLocked(uint8_t addr, uint8_t epAddr, uint16_t mps,
   for (int attempt = 0; attempt < 2; ++attempt) {
     tdDum->info = 0u; tdDum->cbp = 0u; tdDum->nextTD = 0u; tdDum->be = 0u;
     td0->info   = (0xfu << 28) | (0u << 24) | pid | (dirIn ? (1u << 18) : 0u);
-    td0->cbp    = (len > 0u) ? (kDmaPhysBase + kOffDataBuf) : 0u;
-    td0->be     = (len > 0u) ? (kDmaPhysBase + kOffDataBuf + len - 1u) : 0u;
-    td0->nextTD = kDmaPhysBase + kOffTdDummy;
+    td0->cbp    = (len > 0u) ? (gDmaPhysBase + kOffDataBuf) : 0u;
+    td0->be     = (len > 0u) ? (gDmaPhysBase + kOffDataBuf + len - 1u) : 0u;
+    td0->nextTD = gDmaPhysBase + kOffTdDummy;
 
     ed->info   = (static_cast<uint32_t>(mps) << 16) |
                  (static_cast<uint32_t>(epNum) << 7) |
                  (static_cast<uint32_t>(addr) & 0x7fu);
-    ed->tailP  = kDmaPhysBase + kOffTdDummy;
-    ed->headP  = (kDmaPhysBase + kOffTd0) | (tog ? 2u : 0u);
+    ed->tailP  = gDmaPhysBase + kOffTdDummy;
+    ed->headP  = (gDmaPhysBase + kOffTd0) | (tog ? 2u : 0u);
     ed->nextED = 0u;
 
     dmaCleanInv(gDmaVirt + kOffEd, 0x200u);
-    const bool done = runBulkHeadEdLocked(ed, kDmaPhysBase + kOffEd, timeoutMs);
+    const bool done = runBulkHeadEdLocked(ed, gDmaPhysBase + kOffEd, timeoutMs);
     dmaCleanInv(td0, sizeof(OhciTd));
 
     cc = (td0->info >> 28) & 0xfu;
     if (done && (cc == 0u || cc == 9u)) {
       tog = static_cast<uint8_t>((ed->headP >> 1) & 1u);
       if (len > 0u) {
-        actual = (td0->cbp == 0u) ? len : static_cast<uint16_t>(td0->cbp - (kDmaPhysBase + kOffDataBuf));
+        actual = (td0->cbp == 0u) ? len : static_cast<uint16_t>(td0->cbp - (gDmaPhysBase + kOffDataBuf));
         if (actual > len) actual = len;
         if (dirIn && data && actual > 0u) {
           dmaCleanInv(gDmaVirt + kOffDataBuf, actual);
@@ -1063,10 +1066,10 @@ int doPipeXferLocked(uint8_t addr, uint8_t epAddr, uint16_t mps,
     if ((ed->headP & 1u) != 0u && cc == 3u) {
       tog ^= 1u; // DataToggleMismatch: resync and immediately retry once seamlessly
       if (attempt == 0) continue;
-    } else if (td0->cbp > (kDmaPhysBase + kOffDataBuf) && td0->cbp <= (kDmaPhysBase + kOffDataBuf + len)) {
+    } else if (td0->cbp > (gDmaPhysBase + kOffDataBuf) && td0->cbp <= (gDmaPhysBase + kOffDataBuf + len)) {
       // Partial packets transferred before NAK timeout: preserve OHCI toggleCarry & partial IN bytes
       tog = static_cast<uint8_t>((ed->headP >> 1) & 1u);
-      actual = static_cast<uint16_t>(td0->cbp - (kDmaPhysBase + kOffDataBuf));
+      actual = static_cast<uint16_t>(td0->cbp - (gDmaPhysBase + kOffDataBuf));
       if (dirIn && data && actual > 0u) {
         dmaCleanInv(gDmaVirt + kOffDataBuf, actual);
         for (uint16_t i = 0; i < actual; ++i) data[i] = gDmaVirt[kOffDataBuf + i];

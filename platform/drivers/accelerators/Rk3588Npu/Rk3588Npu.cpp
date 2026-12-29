@@ -9,6 +9,7 @@
 
 #include "Rk3588Npu.h"
 #include "../../core/Rk3588Dvfs/Rk3588Scmi.h"
+#include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>
 #include <kern/clock.h>
@@ -83,8 +84,48 @@ constexpr uint64_t kCorePhys[3] = { 0xfdab0000ULL, 0xfdac0000ULL, 0xfdad0000ULL 
 constexpr uint64_t kMmuPhys[4]  = { 0xfdab9000ULL, 0xfdaba000ULL, 0xfdaca000ULL, 0xfdada000ULL };
 
 // Dedicated <4 GiB DMA carveout: 0x30480000..0x304fffff (512 KiB)
-constexpr uint32_t kNpuDmaPhys  = 0x30480000u;
 constexpr uint32_t kNpuDmaSize  = 0x00080000u;
+
+extern "C" uint8_t *firefly_alloc_low4g_dma(uint32_t bytes, uint64_t prefMask, uint32_t *outPhys) {
+  const uint64_t masks[2] = { prefMask, 0x000000fffffff000ULL };
+  for (unsigned m = 0; m < 2u; ++m) {
+    if (m > 0u && masks[m] == masks[m - 1u]) continue;
+    IOBufferMemoryDescriptor *d = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
+        kernel_task,
+        static_cast<IOOptionBits>(kIODirectionInOut) | static_cast<IOOptionBits>(kIOMemoryMapperNone) |
+            kIOMemoryPhysicallyContiguous,
+        bytes, masks[m]);
+    if (!d) continue;
+    if (d->prepare(kIODirectionInOut) != kIOReturnSuccess) { d->release(); continue; }
+    IOByteCount segLen = 0u;
+    const uint64_t pa = d->getPhysicalSegment(0u, &segLen, kIOMemoryMapperNone);
+    if (!pa || segLen < bytes || (pa + bytes) > 0x100000000ULL ||
+        (prefMask == 0x000000ffffe00000ULL && (pa & ~0x3fffffULL) != ((pa + bytes - 1ULL) & ~0x3fffffULL))) {
+      d->complete(kIODirectionInOut); d->release(); continue;
+    }
+    // Flush & invalidate any dirty WB cache lines from prior page owner via cached mapping,
+    // then map Normal Non-Cacheable (VM_WIMG_WCOMB) on kernel_map (0 B in 8 MiB io_submap).
+    // Matches the original WC carveouts: allows unaligned memcpy AND stays coherent with dsb sy.
+    IOMemoryMap *wb = d->createMappingInTask(kernel_task, 0, kIOMapAnywhere);
+    if (wb) {
+      const uintptr_t base = static_cast<uintptr_t>(wb->getVirtualAddress());
+      for (uintptr_t a = base & ~63ULL; a < base + bytes; a += 64ULL) {
+        __asm__ volatile("dc civac, %0" :: "r"(a) : "memory");
+      }
+      __asm__ volatile("dsb sy" ::: "memory");
+      wb->release();
+    }
+    IOMemoryDescriptor *md = IOMemoryDescriptor::withPhysicalAddress(
+        static_cast<IOPhysicalAddress>(pa), bytes, kIODirectionInOut);
+    if (!md) { d->complete(kIODirectionInOut); d->release(); continue; }
+    IOMemoryMap *mm = md->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapWriteCombineCache);
+    if (!mm) { md->release(); d->complete(kIODirectionInOut); d->release(); continue; }
+    if (outPhys) *outPhys = static_cast<uint32_t>(pa);
+    return reinterpret_cast<uint8_t *>(mm->getVirtualAddress());
+  }
+  return nullptr;
+}
+uint32_t gDmaPhysBase = 0u;
 constexpr uint32_t kOffIommuDt  = 0x00000u; // 4 KiB Directory Table (0x30480000)
 constexpr uint32_t kOffIommuPt  = 0x01000u; // 4 KiB Page Table for 0x30400000..0x307fffff (0x30481000)
 constexpr uint32_t kOffCoreBase = 0x10000u; // 0x30490000 + core * 0x20000 (128 KiB per core)
@@ -325,16 +366,17 @@ void initNpuIommu() {
   dmaZero(pt, 4096);
 
   // DTE index for 0x30400000..0x307fffff = 0x30400000 >> 22 = 193
-  const uint32_t ptPhys = kNpuDmaPhys + kOffIommuPt;
-  dt[0x30400000u >> 22] = (ptPhys & 0xfffff000u) | 1u; // RK_DTE_PT_VALID
+  const uint32_t ptPhys = gDmaPhysBase + kOffIommuPt;
+  const uint32_t winBase = gDmaPhysBase & ~0x3fffffu;
+  dt[winBase >> 22] = (ptPhys & 0xfffff000u) | 1u; // RK_DTE_PT_VALID
   for (uint32_t i = 0; i < 1024; ++i) {
-    const uint32_t pagePa = 0x30400000u + (i << 12);
+    const uint32_t pagePa = winBase + (i << 12);
     pt[i] = (pagePa & 0xfffff000u) | 7u; // VALID | READABLE | WRITABLE
   }
   dmaSync(dt, 4096);
   dmaSync(pt, 4096);
 
-  const uint32_t dteAddrReg = ((kNpuDmaPhys + kOffIommuDt) & 0xfffff000u) | 1u;
+  const uint32_t dteAddrReg = ((gDmaPhysBase + kOffIommuDt) & 0xfffff000u) | 1u;
   for (unsigned m = 0; m < 4; ++m) {
     if (!gMmu[m]) continue;
     if (rd32(gMmu[m], 0x04) & 1u) {
@@ -373,7 +415,7 @@ volatile uint32_t gBiasBypassCfg = 1;
 
 void prepareCoreBuffers(unsigned core, uint32_t outScale, uint32_t outShift, uint32_t wtLayout = 1u, uint32_t biasBypass = 1u) {
   uint8_t *slotVirt = gDmaVirt + kOffCoreBase + core * kCoreStride;
-  const uint32_t slotIova = kNpuDmaPhys + kOffCoreBase + core * kCoreStride;
+  const uint32_t slotIova = gDmaPhysBase + kOffCoreBase + core * kCoreStride;
 
   dmaZero(slotVirt, kCoreStride);
 
@@ -464,7 +506,7 @@ void prepareCoreBuffers(unsigned core, uint32_t outScale, uint32_t outShift, uin
 bool runSingleDispatch(unsigned core, uint32_t mode, uint32_t *dtRd, uint32_t *wtRd, uint32_t *dtWr) {
   volatile uint32_t *c = gCore[core];
   if (!c) return false;
-  const uint32_t slotIova = kNpuDmaPhys + kOffCoreBase + core * kCoreStride;
+  const uint32_t slotIova = gDmaPhysBase + kOffCoreBase + core * kCoreStride;
   const uint64_t *rcmd = reinterpret_cast<const uint64_t *>(gDmaVirt + kOffCoreBase + core * kCoreStride + kSlotRegcmd);
   const uint32_t extraBit = 0x10000000u * core;
 
@@ -781,7 +823,7 @@ void npuInitMain(void *, wait_result_t) {
   gWorkerLock = IOLockAlloc();
   gPmu = reinterpret_cast<volatile uint32_t *>(ml_io_map(kPmuPhys, 0x4000));
   gCru = reinterpret_cast<volatile uint32_t *>(ml_io_map(kCruPhys, 0x4000));
-  gDmaVirt = reinterpret_cast<uint8_t *>(ml_io_map_wcomb(kNpuDmaPhys, kNpuDmaSize));
+  gDmaVirt = firefly_alloc_low4g_dma(kNpuDmaSize, 0x000000ffffe00000ULL, &gDmaPhysBase);
   if (!gBenchMutex || !gWorkerLock || !gPmu || !gCru || !gDmaVirt) {
     printf("rk3588-npu: failed to map PMU/CRU/DMA carveout\n");
     thread_terminate(current_thread());

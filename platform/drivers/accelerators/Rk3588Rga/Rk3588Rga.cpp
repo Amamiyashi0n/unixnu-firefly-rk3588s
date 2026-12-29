@@ -8,6 +8,7 @@
 //   5. Exposes /dev/rkrga (1-core & 2-core parallel ioctl benchmark) and sysctl debug.firefly_rga
 
 #include "Rk3588Rga.h"
+#include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>
 #include <kern/clock.h>
@@ -78,8 +79,10 @@ constexpr uint64_t kCruPhys     = 0xfd7c0000ULL;
 constexpr uint64_t kRgaPhys[2]  = { 0xfdb60000ULL, 0xfdb70000ULL };
 
 // Dedicated <4 GiB DMA carveout: 0x30500000..0x306fffff (2 MiB)
-constexpr uint32_t kRgaDmaPhys  = 0x30500000u;
 constexpr uint32_t kRgaDmaSize  = 0x00200000u;
+
+extern "C" uint8_t *firefly_alloc_low4g_dma(uint32_t bytes, uint64_t prefMask, uint32_t *outPhys);
+uint32_t gDmaPhysBase = 0u;
 constexpr uint32_t kOffIommuDt  = 0x000000u; // 4 KiB Directory Table (0x30500000)
 constexpr uint32_t kOffIommuPt  = 0x001000u; // 4 KiB Page Table for 0x30400000..0x307fffff (0x30501000)
 constexpr uint32_t kOffCoreBase = 0x010000u; // Core 0 @ +0x010000, Core 1 @ +0x0d0000 (768 KiB per core)
@@ -268,15 +271,16 @@ void initRgaIommu() {
   dmaZero(pt, 4096);
 
   // DTE[193] maps 0x30400000..0x307fffff (covers our 0x30500000..0x306fffff 2 MiB carveout)
-  const uint32_t ptPhys = kRgaDmaPhys + kOffIommuPt;
-  dt[0x30400000u >> 22] = (ptPhys & 0xfffff000u) | 1u;
+  const uint32_t ptPhys = gDmaPhysBase + kOffIommuPt;
+  const uint32_t winBase = gDmaPhysBase & ~0x3fffffu;
+  dt[winBase >> 22] = (ptPhys & 0xfffff000u) | 1u;
   for (uint32_t i = 0; i < 1024; ++i) {
-    const uint32_t pagePa = 0x30400000u + (i << 12);
+    const uint32_t pagePa = winBase + (i << 12);
     pt[i] = (pagePa & 0xfffff000u) | 7u; // VALID | READABLE | WRITABLE
   }
   dsb();
 
-  const uint32_t dteAddrReg = ((kRgaDmaPhys + kOffIommuDt) & 0xfffff000u) | 1u;
+  const uint32_t dteAddrReg = ((gDmaPhysBase + kOffIommuDt) & 0xfffff000u) | 1u;
   for (unsigned m = 0; m < 2; ++m) {
     if (!gMmu[m]) continue;
     if (rd32(gMmu[m], 0x04) & 1u) {
@@ -352,7 +356,7 @@ void prepareCoreSurface(unsigned core) {
 bool runSingleBlit(unsigned core, uint32_t topCtrl, uint32_t topAlpha) {
   volatile uint32_t *r = gRga[core];
   if (!r) return false;
-  const uint32_t slotIova = kRgaDmaPhys + kOffCoreBase + core * kCoreStride;
+  const uint32_t slotIova = gDmaPhysBase + kOffCoreBase + core * kCoreStride;
   const uint32_t srcIova  = slotIova + kSlotSrc;
   const uint32_t dstIova  = slotIova + kSlotDst;
   const uint32_t strideDwords = ((kSurfW * 4u + 15u) & ~15u) >> 2; // 256
@@ -643,7 +647,7 @@ void rgaInitMain(void *, wait_result_t) {
   gWorkerLock = IOLockAlloc();
   gPmu = reinterpret_cast<volatile uint32_t *>(ml_io_map(kPmuPhys, 0x4000));
   gCru = reinterpret_cast<volatile uint32_t *>(ml_io_map(kCruPhys, 0x4000));
-  gDmaVirt = reinterpret_cast<uint8_t *>(ml_io_map_wcomb(kRgaDmaPhys, kRgaDmaSize));
+  gDmaVirt = firefly_alloc_low4g_dma(kRgaDmaSize, 0x000000ffffe00000ULL, &gDmaPhysBase);
   if (!gBenchMutex || !gWorkerLock || !gPmu || !gCru || !gDmaVirt) {
     printf("rk3588-rga: failed to map PMU/CRU/DMA carveout\n");
     thread_terminate(current_thread());

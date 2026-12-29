@@ -13,6 +13,7 @@
 #include "Rk3588Dma.h"
 #include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>
+#include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <kern/clock.h>
 #include <kern/thread.h>
@@ -89,8 +90,10 @@ constexpr uint64_t kHwlockPhys   = 0xfe5a0000ULL;
 constexpr uint32_t kMmioPageSize = 0x00004000u;
 
 // Dedicated <4 GiB 2 MiB DMA carveout: 0x30900000..0x30afffff
-constexpr uint32_t kDmaPhysBase  = 0x30900000u;
 constexpr uint32_t kDmaPhysSize  = 0x00200000u;
+
+extern "C" uint8_t *firefly_alloc_low4g_dma(uint32_t bytes, uint64_t prefMask, uint32_t *outPhys);
+uint32_t gDmaPhysBase = 0u;
 //   0x000000..0x01ffff (128 KiB): 16 chans x 16 rotating 512 B microcode slots
 constexpr uint32_t kOffMcode     = 0x000000u;
 constexpr uint32_t kMcSlots      = 16u;
@@ -617,10 +620,10 @@ bool ensureHardwareInitializedLocked() {
     volatile uint8_t *mc = gDmaVirt + mcOff;
     uint32_t ccr = 0u; bool hasCcr = false;
     uint32_t mlen = emitSegmentMcode(dm, mc, 0u, &ccr, &hasCcr, FIREFLY_DMA_OP_MEMCPY,
-                                     kDmaPhysBase + srcOff, kDmaPhysBase + dstOff, 4096u);
+                                     gDmaPhysBase + srcOff, gDmaPhysBase + dstOff, 4096u);
     (void)finishMcode(mc, mlen);
     uint32_t fmask = 0u;
-    if (launchChannelGo(d, 0u, kDmaPhysBase + mcOff) && waitMaskComplete(1u << gch, 20000u, &fmask)) {
+    if (launchChannelGo(d, 0u, gDmaPhysBase + mcOff) && waitMaskComplete(1u << gch, 20000u, &fmask)) {
       bool match = true;
       for (uint32_t w = 0; w < 1024u; ++w) {
         if (dp[w] != (0x504c3330u ^ (d << 24) ^ (w * 0x9e3779b1u))) { match = false; break; }
@@ -716,7 +719,7 @@ int rkdmaIoctl(dev_t, unsigned long cmd, char *data, int, struct proc *) {
     info->hwlock_pass     = gHwlockPass;
     info->pvtm_ready_mask = gPvtmReadyMask;
     for (unsigned i = 0; i < 5u; ++i) info->pvtm_khz[i] = gPvtmRing0Khz[i];
-    info->dma_phys_base   = kDmaPhysBase;
+    info->dma_phys_base   = gDmaPhysBase;
     info->dma_phys_size   = kDmaPhysSize;
     info->total_xfers     = __atomic_load_n(&gTotalXfers, __ATOMIC_RELAXED);
     info->total_bytes     = __atomic_load_n(&gTotalBytes, __ATOMIC_RELAXED);
@@ -755,8 +758,8 @@ int rkdmaIoctl(dev_t, unsigned long cmd, char *data, int, struct proc *) {
           IOLockUnlock(gMutex); return 22;
         }
         off = emitSegmentMcode(dm, mc, off, &ccr, &hasCcr, FIREFLY_DMA_OP_MEMCPY,
-                               kDmaPhysBase + kOffUserSrc + sg.src_off,
-                               kDmaPhysBase + kOffUserDst + sg.dst_off, sg.bytes);
+                               gDmaPhysBase + kOffUserSrc + sg.src_off,
+                               gDmaPhysBase + kOffUserDst + sg.dst_off, sg.bytes);
         if (sg.dst_off + sg.bytes > outSpan) outSpan = sg.dst_off + sg.bytes;
         totalB += sg.bytes;
       }
@@ -771,14 +774,14 @@ int rkdmaIoctl(dev_t, unsigned long cmd, char *data, int, struct proc *) {
         wcFill32(gDmaVirt + kOffUserDst, 0xa5a55a5au, (len + 15u) & ~15u);
       }
       off = emitSegmentMcode(dm, mc, 0u, &ccr, &hasCcr, req->op,
-                             kDmaPhysBase + kOffUserSrc, kDmaPhysBase + kOffUserDst, len);
+                             gDmaPhysBase + kOffUserSrc, gDmaPhysBase + kOffUserDst, len);
       outSpan = len;
       req->bytes = len;
     }
     const uint32_t mcodeLen = finishMcode(mc, off);
     uint32_t fmask = 0u;
     const uint64_t t0 = nowUs();
-    const bool ok = launchChannelGo(d, c, kDmaPhysBase + mcOff) && waitMaskComplete(1u << gch, 100000u, &fmask);
+    const bool ok = launchChannelGo(d, c, gDmaPhysBase + mcOff) && waitMaskComplete(1u << gch, 100000u, &fmask);
     const uint64_t dt = nowUs() - t0;
     req->elapsed_us  = (dt > 0ULL) ? static_cast<uint32_t>(dt) : 1u;
     req->mcode_bytes = mcodeLen;
@@ -829,9 +832,9 @@ int rkdmaIoctl(dev_t, unsigned long cmd, char *data, int, struct proc *) {
       volatile uint8_t *mc = gDmaVirt + mcOff;
       uint32_t ccr = 0u; bool hasCcr = false;
       const uint32_t off = emitSegmentMcode(gDmac[g / 8u], mc, 0u, &ccr, &hasCcr, op,
-                                            kDmaPhysBase + srcOff, kDmaPhysBase + dstOff, bpc);
+                                            gDmaPhysBase + srcOff, gDmaPhysBase + dstOff, bpc);
       (void)finishMcode(mc, off);
-      mcPhys[g] = kDmaPhysBase + mcOff;
+      mcPhys[g] = gDmaPhysBase + mcOff;
     }
     dsb();
 
@@ -932,7 +935,7 @@ void dmaInitMain(void *, wait_result_t) {
   gMutex       = IOLockAlloc();
   gUserHeapIn  = static_cast<uint8_t *>(IOMalloc(kUserCap));
   gUserHeapOut = static_cast<uint8_t *>(IOMalloc(kUserCap));
-  gDmaVirt     = reinterpret_cast<uint8_t *>(mapPhysKernelVa(kDmaPhysBase, kDmaPhysSize, kIOMapWriteCombineCache));
+  gDmaVirt     = firefly_alloc_low4g_dma(kDmaPhysSize, 0x000000fffffff000ULL, &gDmaPhysBase);
   if (!gMutex || !gUserHeapIn || !gUserHeapOut || !gDmaVirt) {
     printf(kDmaStr1);
     thread_terminate(current_thread());

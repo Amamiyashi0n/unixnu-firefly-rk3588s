@@ -6,6 +6,7 @@
 #include "Rk3588SysFabric.h"
 #include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>
+#include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <kern/clock.h>
 #include <pexpert/pexpert.h>
@@ -79,8 +80,10 @@ constexpr uint64_t kIts1Phys      = 0xfe660000ULL;
 constexpr uint64_t kDmac2Phys     = 0xfed10000ULL;
 
 // Dedicated <4 GiB 512 KiB write-combining DMA carveout: 0x30e40000..0x30ebffff
-constexpr uint32_t kDmaPhysBase   = 0x30e40000u;
 constexpr uint32_t kDmaPhysSize   = 0x00080000u;
+
+extern "C" uint8_t *firefly_alloc_low4g_dma(uint32_t bytes, uint64_t prefMask, uint32_t *outPhys);
+uint32_t gDmaPhysBase = 0u;
 constexpr uint32_t kOffMcode      = 0x00000u; // 8 ch x 8 slots x 512 B = 32 KiB
 constexpr uint32_t kOffParSrc     = 0x08000u; // 8 ch x 16 KiB = 128 KiB
 constexpr uint32_t kOffParDst     = 0x28000u; // 8 ch x 16 KiB = 128 KiB
@@ -359,9 +362,9 @@ bool runDmac2ParallelBenchLocked(uint32_t iters, uint32_t *outChanMask, uint32_t
       const uint32_t slot = (gSlotSeq[c]++) & 7u;
       const uint32_t mcOff = kOffMcode + (c * 8u + slot) * 512u;
       (void)buildPlProg(gDmaVirt + mcOff, false,
-                        kDmaPhysBase + kOffParSrc + c * kParChanBytes,
-                        kDmaPhysBase + kOffParDst + c * kParChanBytes, kParChanBytes);
-      if (!launchPlGo(c, kDmaPhysBase + mcOff)) return false;
+                        gDmaPhysBase + kOffParSrc + c * kParChanBytes,
+                        gDmaPhysBase + kOffParDst + c * kParChanBytes, kParChanBytes);
+      if (!launchPlGo(c, gDmaPhysBase + mcOff)) return false;
     }
     if (!waitPlMask(fullMask, 40000u)) return false;
   }
@@ -385,8 +388,8 @@ bool runDmac2ParallelBenchLocked(uint32_t iters, uint32_t *outChanMask, uint32_t
       const uint32_t slot = (gSlotSeq[c]++) & 7u;
       const uint32_t mcOff = kOffMcode + (c * 8u + slot) * 512u;
       (void)buildPlProg(gDmaVirt + mcOff, true, 0u,
-                        kDmaPhysBase + kOffParDst + c * kParChanBytes, kParChanBytes);
-      if (!launchPlGo(c, kDmaPhysBase + mcOff)) return false;
+                        gDmaPhysBase + kOffParDst + c * kParChanBytes, kParChanBytes);
+      if (!launchPlGo(c, gDmaPhysBase + mcOff)) return false;
     }
     if (!waitPlMask(fullMask, 40000u)) return false;
   }
@@ -555,13 +558,13 @@ bool ensureInitLocked() {
   if (!gHdmi0)     gHdmi0     = reinterpret_cast<volatile uint32_t *>(mapKernelPhys(kHdmi0Phys, 0x4000, kIOMapInhibitCache));
   if (!gIts[0])    gIts[0]    = reinterpret_cast<volatile uint32_t *>(mapKernelPhys(kIts0Phys, 0x20000, kIOMapInhibitCache));
   if (!gIts[1])    gIts[1]    = reinterpret_cast<volatile uint32_t *>(mapKernelPhys(kIts1Phys, 0x20000, kIOMapInhibitCache));
-  if (!gDmaVirt)   gDmaVirt   = reinterpret_cast<uint8_t *>(mapKernelPhys(kDmaPhysBase, kDmaPhysSize, kIOMapWriteCombineCache));
+  if (!gDmaVirt)   gDmaVirt   = firefly_alloc_low4g_dma(kDmaPhysSize, 0x000000fffffff000ULL, &gDmaPhysBase);
   if (!gCru || !gPhpTopCru || !gPmu || !gDmac2 || !gI2s5 || !gHdmi0 || !gIts[0] || !gIts[1] || !gDmaVirt) {
     return false;
   }
 
   gInfo.magic          = FIREFLY_FABRIC_MAGIC;
-  gInfo.dmac2_dma_phys = kDmaPhysBase;
+  gInfo.dmac2_dma_phys = gDmaPhysBase;
 
   // 1. Bring up dmac2 @ 0xfed10000 (ACLK_DMAC2 = CLKGATE_CON10 0x0828 bit 7)
   wr32(gCru, 0x0828u, (0xe0u << 16)); // ensure ACLK_DMAC0/1/2 (bits 5..7) ungated
@@ -730,8 +733,8 @@ int fbWrite(dev_t, struct uio *uio, int) {
   const uint32_t slot  = (gSlotSeq[0]++) & 7u;
   const uint32_t mcOff = kOffMcode + slot * 512u;
   const uint32_t dmaBytes = alignedWords * 4u;
-  (void)buildPlProg(gDmaVirt + mcOff, false, kDmaPhysBase + kOffUserSrc, kDmaPhysBase + kOffUserDst, dmaBytes);
-  bool dmaOk = launchPlGo(0u, kDmaPhysBase + mcOff) && waitPlMask(1u, 20000u);
+  (void)buildPlProg(gDmaVirt + mcOff, false, gDmaPhysBase + kOffUserSrc, gDmaPhysBase + kOffUserDst, dmaBytes);
+  bool dmaOk = launchPlGo(0u, gDmaPhysBase + mcOff) && waitPlMask(1u, 20000u);
   if (dmaOk) {
     for (uint32_t w = 0; w < alignedWords; ++w) {
       if (dstW[w] != srcW[w]) { dmaOk = false; break; }

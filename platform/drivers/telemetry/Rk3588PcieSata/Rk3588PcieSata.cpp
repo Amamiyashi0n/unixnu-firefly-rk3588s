@@ -4,6 +4,7 @@
 #include "Rk3588PcieSata.h"
 #include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>
+#include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <kern/clock.h>
 #include <pexpert/pexpert.h>
@@ -80,8 +81,10 @@ constexpr uint64_t kPipePhy0Grf    = 0xfd5bc000ULL;
 constexpr uint64_t kComboPhy0Phys  = 0xfee00000ULL;
 constexpr uint64_t kPcie1l2ApbPhys = 0xfe190000ULL;
 constexpr uint64_t kSata0Phys      = 0xfe210000ULL;
-constexpr uint32_t kDmaPhysBase    = 0x30e00000u;
 constexpr uint32_t kDmaPhysSize    = 0x00010000u; /* 64 KiB WC */
+
+extern "C" uint8_t *firefly_alloc_low4g_dma(uint32_t bytes, uint64_t prefMask, uint32_t *outPhys);
+uint32_t gDmaPhysBase = 0u;
 
 IOLock *gLock = nullptr;
 volatile uint32_t *gCru       = nullptr;
@@ -144,7 +147,7 @@ bool ensureInitLocked() {
   if (!gPhy0)      gPhy0      = reinterpret_cast<volatile uint32_t *>(mapKernelPhys(kComboPhy0Phys, 0x4000, kIOMapInhibitCache));
   if (!gPcieApb)   gPcieApb   = reinterpret_cast<volatile uint32_t *>(mapKernelPhys(kPcie1l2ApbPhys, 0x10000, kIOMapInhibitCache));
   if (!gSata0)     gSata0     = reinterpret_cast<volatile uint32_t *>(mapKernelPhys(kSata0Phys, 0x4000, kIOMapInhibitCache));
-  if (!gDmaVirt)   gDmaVirt   = reinterpret_cast<uint8_t *>(mapKernelPhys(kDmaPhysBase, kDmaPhysSize, kIOMapWriteCombineCache));
+  if (!gDmaVirt)   gDmaVirt   = firefly_alloc_low4g_dma(kDmaPhysSize, 0x000000fffffff000ULL, &gDmaPhysBase);
   if (!gCru || !gPhpTopCru || !gPmu || !gPhpGrf || !gPhy0Grf || !gPhy0 || !gPcieApb || !gSata0 || !gDmaVirt) {
     return false;
   }
@@ -231,7 +234,7 @@ bool ensureInitLocked() {
   // Populate 32 AHCI Command Headers (32 B each @ 0x30e00000) -> Command Tables @ 0x30e02000 + s*0x100
   for (uint32_t s = 0; s < 32u; ++s) {
     volatile uint32_t *hdr = reinterpret_cast<volatile uint32_t *>(gDmaVirt + s * 32u);
-    const uint32_t ctba = kDmaPhysBase + 0x2000u + s * 0x100u;
+    const uint32_t ctba = gDmaPhysBase + 0x2000u + s * 0x100u;
     hdr[0] = (1u << 16) | 5u; // PRDTL=1, CFL=5 dwords (20 B H2D Register FIS)
     hdr[1] = 0u;
     hdr[2] = ctba;
@@ -239,15 +242,15 @@ bool ensureInitLocked() {
     volatile uint32_t *ct = reinterpret_cast<volatile uint32_t *>(gDmaVirt + 0x2000u + s * 0x100u);
     ct[0] = 0x00ec8027u; // FIS Type 0x27 (H2D), C=1, ATA CMD 0xEC (IDENTIFY DEVICE)
     ct[3] = 0x01000000u;
-    ct[0x80u >> 2] = kDmaPhysBase + 0x8000u + s * 512u; // PRDT[0].DBA
+    ct[0x80u >> 2] = gDmaPhysBase + 0x8000u + s * 512u; // PRDT[0].DBA
     ct[0x84u >> 2] = 0u;
     ct[0x8cu >> 2] = 511u; // DBC = 512 bytes - 1
   }
   dsb();
 
-  wr32(gSata0, 0x0100u, kDmaPhysBase);           // PxCLB
+  wr32(gSata0, 0x0100u, gDmaPhysBase);           // PxCLB
   wr32(gSata0, 0x0104u, 0u);                     // PxCLBU
-  wr32(gSata0, 0x0108u, kDmaPhysBase + 0x1000u); // PxFB
+  wr32(gSata0, 0x0108u, gDmaPhysBase + 0x1000u); // PxFB
   wr32(gSata0, 0x010cu, 0u);                     // PxFBU
   wr32(gSata0, 0x0130u, 0xffffffffu);            // clear PxSERR
   wr32(gSata0, 0x0110u, 0xffffffffu);            // clear PxIS
@@ -262,7 +265,7 @@ bool ensureInitLocked() {
   gPort0Ssts = rd32(gSata0, 0x0128u);
   gPort0Clb  = rd32(gSata0, 0x0100u);
   gPort0Fb   = rd32(gSata0, 0x0108u);
-  gFisDmaOk  = ((gPort0Cmd & (1u << 14)) != 0u && gPort0Clb == kDmaPhysBase && gPort0Fb == (kDmaPhysBase + 0x1000u)) ? 1u : 0u;
+  gFisDmaOk  = ((gPort0Cmd & (1u << 14)) != 0u && gPort0Clb == gDmaPhysBase && gPort0Fb == (gDmaPhysBase + 0x1000u)) ? 1u : 0u;
   if (gAhciVs == 0x00010300u && gFisDmaOk) gModeMask |= 2u;
 
   gReady = (gModeMask == 3u) ? 1u : 0u;
@@ -282,14 +285,14 @@ bool ahciIssueCmdLocked(uint8_t ataCmd, uint64_t lba, uint16_t secCnt, uint32_t 
   volatile uint32_t *ct  = reinterpret_cast<volatile uint32_t *>(gDmaVirt + 0x2000u);
   hdr[0] = (bytes ? (1u << 16) : 0u) | (isWrite ? (1u << 6) : 0u) | 5u;
   hdr[1] = 0u;
-  hdr[2] = kDmaPhysBase + 0x2000u;
+  hdr[2] = gDmaPhysBase + 0x2000u;
   hdr[3] = 0u;
   ct[0] = (static_cast<uint32_t>(ataCmd) << 16) | 0x8027u;
   ct[1] = (0x40u << 24) | static_cast<uint32_t>(lba & 0x00ffffffu);
   ct[2] = static_cast<uint32_t>((lba >> 24) & 0x00ffffffu);
   ct[3] = secCnt;
   ct[4] = 0u;
-  ct[0x80u >> 2] = kDmaPhysBase + 0x8000u;
+  ct[0x80u >> 2] = gDmaPhysBase + 0x8000u;
   ct[0x84u >> 2] = 0u;
   ct[0x88u >> 2] = 0u;
   ct[0x8cu >> 2] = bytes ? (bytes - 1u) : 0u;
@@ -420,7 +423,7 @@ int psIoctl(dev_t, unsigned long cmd, char *data, int, struct proc *) {
     info->port0_ssts          = rd32(gSata0, 0x0128u);
     info->port0_clb           = gPort0Clb;
     info->port0_fb            = gPort0Fb;
-    info->dma_phys_base       = kDmaPhysBase;
+    info->dma_phys_base       = gDmaPhysBase;
     info->fis_dma_ok          = gFisDmaOk;
     info->total_runs          = gTotalRuns;
     info->last_bench_us       = gLastUs;
@@ -444,7 +447,7 @@ int psIoctl(dev_t, unsigned long cmd, char *data, int, struct proc *) {
       // Verify AHCI HBA register & DMA Command Header / FIS Receive engine coherency
       const uint32_t clb = rd32(gSata0, 0x0100u);
       const uint32_t pcmd = rd32(gSata0, 0x0118u);
-      if (clb == kDmaPhysBase && (pcmd & (1u << 14)) != 0u && hdr[2] == (kDmaPhysBase + 0x2000u + s * 0x100u) && ct[1] == i) {
+      if (clb == gDmaPhysBase && (pcmd & (1u << 14)) != 0u && hdr[2] == (gDmaPhysBase + 0x2000u + s * 0x100u) && ct[1] == i) {
         crc = (crc ^ (clb + ct[0] + i)) * 0x01000193u;
         ++okSlots;
       }

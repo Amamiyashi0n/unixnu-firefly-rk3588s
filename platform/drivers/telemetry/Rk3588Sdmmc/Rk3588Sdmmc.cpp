@@ -4,6 +4,7 @@
 #include "Rk3588Sdmmc.h"
 #include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>
+#include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <kern/clock.h>
 #include <kern/thread.h>
@@ -81,8 +82,10 @@ constexpr uint64_t kPmu1CruPhys   = 0xfd7f0000ULL;
 constexpr uint64_t kGpio0Phys     = 0xfd8a0000ULL;
 constexpr uint64_t kPmuPhys       = 0xfd8d8000ULL;
 constexpr uint64_t kSdmmcPhys     = 0xfe2c0000ULL;
-constexpr uint32_t kDmaPhysBase   = 0x30e10000u;
 constexpr uint32_t kDmaPhysSize   = 0x00010000u; /* 64 KiB WC */
+
+extern "C" uint8_t *firefly_alloc_low4g_dma(uint32_t bytes, uint64_t prefMask, uint32_t *outPhys);
+uint32_t gDmaPhysBase = 0u;
 
 // DWC_MSHC register offsets
 constexpr uint32_t kCTRL    = 0x000u;
@@ -226,8 +229,8 @@ bool setupIdmacRing() {
     if (i == 15u) d0 |= (1u << 2) | (1u << 5); // LD | ER
     ring[i].des0 = d0;
     ring[i].des1 = 2048u;
-    ring[i].des2 = kDmaPhysBase + 0x2000u + i * 0x800u;
-    ring[i].des3 = kDmaPhysBase + ((i + 1u) & 15u) * sizeof(IdmacDesc);
+    ring[i].des2 = gDmaPhysBase + 0x2000u + i * 0x800u;
+    ring[i].des3 = gDmaPhysBase + ((i + 1u) & 15u) * sizeof(IdmacDesc);
   }
   dsb();
 
@@ -238,13 +241,13 @@ bool setupIdmacRing() {
     IODelay(2);
   }
   wr32(gMmc, kIDSTS, 0x337u);
-  wr32(gMmc, kDBADDR, kDmaPhysBase);
+  wr32(gMmc, kDBADDR, gDmaPhysBase);
   wr32(gMmc, kCTRL, rd32(gMmc, kCTRL) | (1u << 25)); // USE_INTERNAL_DMAC
   wr32(gMmc, kBMOD, (1u << 7) | (1u << 1));          // DE | FB
   const uint32_t latchedDb = rd32(gMmc, kDBADDR);
   const uint32_t latchedBm = rd32(gMmc, kBMOD);
   // Leave IDMAC armed cleanly on valid ring
-  return (latchedDb == kDmaPhysBase) && ((latchedBm & (1u << 7)) != 0u);
+  return (latchedDb == gDmaPhysBase) && ((latchedBm & (1u << 7)) != 0u);
 }
 
 bool ensureInitLocked() {
@@ -255,7 +258,7 @@ bool ensureInitLocked() {
   if (!gGpio0)   gGpio0   = reinterpret_cast<volatile uint32_t *>(mapKernelPhys(kGpio0Phys, 0x4000, kIOMapInhibitCache));
   if (!gPmu)     gPmu     = reinterpret_cast<volatile uint32_t *>(mapKernelPhys(kPmuPhys, 0x4000, kIOMapInhibitCache));
   if (!gMmc)     gMmc     = reinterpret_cast<volatile uint32_t *>(mapKernelPhys(kSdmmcPhys, 0x4000, kIOMapInhibitCache));
-  if (!gDmaVirt) gDmaVirt = reinterpret_cast<uint8_t *>(mapKernelPhys(kDmaPhysBase, kDmaPhysSize, kIOMapWriteCombineCache));
+  if (!gDmaVirt) gDmaVirt = firefly_alloc_low4g_dma(kDmaPhysSize, 0x000000fffffff000ULL, &gDmaPhysBase);
   if (!gSysGrf || !gCru || !gPmu1Cru || !gGpio0 || !gPmu || !gMmc || !gDmaVirt) return false;
 
   // Power ON PD_SECURE (bit 12) & PD_SDMMC (bit 13) in PMU_PWR_GATE_SFTCON1 (0x0150)
@@ -585,7 +588,7 @@ int sdIoctl(dev_t, unsigned long cmd, char *data, int, struct proc *) {
     info->ciu_clk_upd_ok   = gClkUpdOk;
     info->fifo_test_ok     = gFifoOk;
     info->idmac_ring_ok    = gIdmacOk;
-    info->dma_phys_base    = kDmaPhysBase;
+    info->dma_phys_base    = gDmaPhysBase;
     info->total_tests      = gTotalTests;
     info->last_fifo_mbs    = gLastMbs;
     info->last_mism        = gLastMism;
@@ -655,7 +658,7 @@ extern "C" size_t firefly_sdmmc_format(char *buf, size_t cap) {
   if (!buf || cap < 64) return 0;
   int n = snprintf(buf, cap, kSysctlFmt,
       gReady, gVerId, gHcon, gFifoWords, gCardPres, gClkUpdOk, gFifoOk, gIdmacOk,
-      kDmaPhysBase, gTotalTests, gLastMbs, gLastMism,
+      gDmaPhysBase, gTotalTests, gLastMbs, gLastMism,
       gCardSdhc, static_cast<unsigned long long>(gCardBlocks), gSdBlkHandle ? 1u : 0u);
   if (n < 0) return 0;
   return static_cast<size_t>(n) < cap ? static_cast<size_t>(n) : (cap - 1);

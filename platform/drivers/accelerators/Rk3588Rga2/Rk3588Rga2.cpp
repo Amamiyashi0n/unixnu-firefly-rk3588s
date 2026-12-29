@@ -14,6 +14,7 @@
 #include "Rk3588Rga2.h"
 #include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>
+#include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <kern/clock.h>
 #include <kern/thread.h>
@@ -89,8 +90,10 @@ constexpr uint64_t kTimerPhys    = 0xfeae0000ULL;
 constexpr uint32_t kMmioPageSize = 0x00004000u;
 
 // Dedicated <4 GiB 1 MiB DMA carveout: 0x30b00000..0x30bfffff
-constexpr uint32_t kDmaPhysBase  = 0x30b00000u;
 constexpr uint32_t kDmaPhysSize  = 0x00100000u;
+
+extern "C" uint8_t *firefly_alloc_low4g_dma(uint32_t bytes, uint64_t prefMask, uint32_t *outPhys);
+uint32_t gDmaPhysBase = 0u;
 //   0x000000..0x01ffff (128 KiB): 1,024 x 128 B Master-Mode RGA2 command slots
 constexpr uint32_t kOffCmdRing   = 0x000000u;
 constexpr uint32_t kMaxChainCmds = 1024u;
@@ -385,29 +388,29 @@ bool ensureHardwareInitializedLocked() {
 
   // Test 0: Solid Fill
   wcFill32(gDmaVirt + kOffDst, 0u, 64u * 64u * 4u);
-  buildRga2Cmd(cmd, FIREFLY_RGA2_OP_FILL, 64u, 64u, 0u, 0u, kDmaPhysBase + kOffDst, 0u, 0xff112233u, 0u);
-  if (executeRga2ChainLocked(kDmaPhysBase + kOffCmdRing, 1u, 20000u, nullptr) && dst[0] == 0xff112233u && dst[4095] == 0xff112233u) {
+  buildRga2Cmd(cmd, FIREFLY_RGA2_OP_FILL, 64u, 64u, 0u, 0u, gDmaPhysBase + kOffDst, 0u, 0xff112233u, 0u);
+  if (executeRga2ChainLocked(gDmaPhysBase + kOffCmdRing, 1u, 20000u, nullptr) && dst[0] == 0xff112233u && dst[4095] == 0xff112233u) {
     pass |= 1u;
   }
   // Test 1: 90-deg Rotation
   for (uint32_t i = 0; i < 4096u; ++i) { src0[i] = 0xff000000u | i; dst[i] = 0u; }
-  buildRga2Cmd(cmd, FIREFLY_RGA2_OP_BLIT_ROT, 64u, 64u, kDmaPhysBase + kOffSrc0, 0u, kDmaPhysBase + kOffDst, 90u, 0u, 0u);
-  if (executeRga2ChainLocked(kDmaPhysBase + kOffCmdRing, 1u, 20000u, nullptr) && dst[63] == 0xff000000u) {
+  buildRga2Cmd(cmd, FIREFLY_RGA2_OP_BLIT_ROT, 64u, 64u, gDmaPhysBase + kOffSrc0, 0u, gDmaPhysBase + kOffDst, 90u, 0u, 0u);
+  if (executeRga2ChainLocked(gDmaPhysBase + kOffCmdRing, 1u, 20000u, nullptr) && dst[63] == 0xff000000u) {
     pass |= 2u;
   }
   // Test 2: SRC_OVER Alpha Blend
   wcFill32(gDmaVirt + kOffSrc0, 0x80000080u, 64u * 64u * 4u); // 50% red premul
   wcFill32(gDmaVirt + kOffSrc1, 0xff00c800u, 64u * 64u * 4u); // opaque green
   wcFill32(gDmaVirt + kOffDst,  0u,          64u * 64u * 4u);
-  buildRga2Cmd(cmd, FIREFLY_RGA2_OP_BLEND, 64u, 64u, kDmaPhysBase + kOffSrc0, kDmaPhysBase + kOffSrc1, kDmaPhysBase + kOffDst, 0u, 0u, 0u);
-  if (executeRga2ChainLocked(kDmaPhysBase + kOffCmdRing, 1u, 20000u, nullptr) && (dst[0] >> 24) >= 0xfeu) {
+  buildRga2Cmd(cmd, FIREFLY_RGA2_OP_BLEND, 64u, 64u, gDmaPhysBase + kOffSrc0, gDmaPhysBase + kOffSrc1, gDmaPhysBase + kOffDst, 0u, 0u, 0u);
+  if (executeRga2ChainLocked(gDmaPhysBase + kOffCmdRing, 1u, 20000u, nullptr) && (dst[0] >> 24) >= 0xfeu) {
     pass |= 4u;
   }
   // Test 3: NV12 -> BGRA8888 CSC
   wcFill32(gDmaVirt + kOffSrc0, 0x80808080u, 64u * 64u * 2u);
   wcFill32(gDmaVirt + kOffDst,  0u,          64u * 64u * 4u);
-  buildRga2Cmd(cmd, FIREFLY_RGA2_OP_NV12_CSC, 64u, 64u, kDmaPhysBase + kOffSrc0, 0u, kDmaPhysBase + kOffDst, 0u, 0u, 1u);
-  if (executeRga2ChainLocked(kDmaPhysBase + kOffCmdRing, 1u, 20000u, nullptr) && (dst[0] >> 24) == 0xffu) {
+  buildRga2Cmd(cmd, FIREFLY_RGA2_OP_NV12_CSC, 64u, 64u, gDmaPhysBase + kOffSrc0, 0u, gDmaPhysBase + kOffDst, 0u, 0u, 1u);
+  if (executeRga2ChainLocked(gDmaPhysBase + kOffCmdRing, 1u, 20000u, nullptr) && (dst[0] >> 24) == 0xffu) {
     pass |= 8u;
   }
   gBootPassMask = pass;
@@ -481,7 +484,7 @@ int rkrga2Ioctl(dev_t, unsigned long cmd, char *data, int, struct proc *) {
     info->timer_ready     = gTimerReady;
     info->timer_hz        = gTimerHz;
     info->timer_ticks     = readMonotonicTimerTicks();
-    info->dma_phys_base   = kDmaPhysBase;
+    info->dma_phys_base   = gDmaPhysBase;
     info->dma_phys_size   = kDmaPhysSize;
     info->total_ops       = __atomic_load_n(&gTotalOps, __ATOMIC_RELAXED);
     info->last_fill_mpix  = gLastFillMpix;
@@ -516,12 +519,12 @@ int rkrga2Ioctl(dev_t, unsigned long cmd, char *data, int, struct proc *) {
     wcFill32(gDmaVirt + kOffDst, 0u, outBytes);
 
     volatile uint32_t *cslot = reinterpret_cast<volatile uint32_t *>(gDmaVirt + kOffCmdRing);
-    buildRga2Cmd(cslot, req->op, w, h, kDmaPhysBase + kOffSrc0, kDmaPhysBase + kOffSrc1,
-                 kDmaPhysBase + kOffDst, req->rotate_deg, req->fill_color, req->csc_full_range);
+    buildRga2Cmd(cslot, req->op, w, h, gDmaPhysBase + kOffSrc0, gDmaPhysBase + kOffSrc1,
+                 gDmaPhysBase + kOffDst, req->rotate_deg, req->fill_color, req->csc_full_range);
     uint32_t irq = 0u;
     const uint64_t tk0 = readMonotonicTimerTicks();
     const uint64_t t0  = nowUs();
-    const bool ok = executeRga2ChainLocked(kDmaPhysBase + kOffCmdRing, 1u, 50000u, &irq);
+    const bool ok = executeRga2ChainLocked(gDmaPhysBase + kOffCmdRing, 1u, 50000u, &irq);
     const uint64_t dt  = nowUs() - t0;
     const uint64_t dtk = readMonotonicTimerTicks() - tk0;
 
@@ -554,13 +557,13 @@ int rkrga2Ioctl(dev_t, unsigned long cmd, char *data, int, struct proc *) {
     // Build 'iters' chained 128-byte Master-Mode commands in 0x30b00000..0x30b1ffff
     for (uint32_t i = 0; i < iters; ++i) {
       volatile uint32_t *cslot = reinterpret_cast<volatile uint32_t *>(gDmaVirt + kOffCmdRing + i * kCmdSlotBytes);
-      buildRga2Cmd(cslot, req->op, w, h, kDmaPhysBase + kOffSrc0, kDmaPhysBase + kOffSrc1,
-                   kDmaPhysBase + kOffDst, 0u, 0xff336699u, 1u);
+      buildRga2Cmd(cslot, req->op, w, h, gDmaPhysBase + kOffSrc0, gDmaPhysBase + kOffSrc1,
+                   gDmaPhysBase + kOffDst, 0u, 0xff336699u, 1u);
     }
     uint32_t irq = 0u;
     const uint64_t tk0 = readMonotonicTimerTicks();
     const uint64_t t0  = nowUs();
-    const bool ok = executeRga2ChainLocked(kDmaPhysBase + kOffCmdRing, iters, 500000u, &irq);
+    const bool ok = executeRga2ChainLocked(gDmaPhysBase + kOffCmdRing, iters, 500000u, &irq);
     const uint64_t dt  = nowUs() - t0;
     const uint64_t dtk = readMonotonicTimerTicks() - tk0;
     const uint32_t wallUs = (dt > 0ULL) ? static_cast<uint32_t>(dt) : 1u;
@@ -609,7 +612,7 @@ void rga2InitMain(void *, wait_result_t) {
   gMutex   = IOLockAlloc();
   gHeapIn  = static_cast<uint8_t *>(IOMalloc(kSurfCap * 2u));
   gHeapOut = static_cast<uint8_t *>(IOMalloc(kSurfCap));
-  gDmaVirt = reinterpret_cast<uint8_t *>(mapPhysKernelVa(kDmaPhysBase, kDmaPhysSize, kIOMapWriteCombineCache));
+  gDmaVirt = firefly_alloc_low4g_dma(kDmaPhysSize, 0x000000fffffff000ULL, &gDmaPhysBase);
   if (!gMutex || !gHeapIn || !gHeapOut || !gDmaVirt) {
     printf(kRga2Str1);
     thread_terminate(current_thread());

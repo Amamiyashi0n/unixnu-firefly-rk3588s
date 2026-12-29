@@ -4,6 +4,7 @@
 #include "Rk3588Iep.h"
 #include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>
+#include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <kern/clock.h>
 #include <kern/task.h>
@@ -66,8 +67,10 @@ constexpr uint64_t kIepPhys      = 0xfdbb0000ULL;
 constexpr uint32_t kMmioPageSize = 0x00004000u;
 
 // Dedicated <4 GiB 1 MiB WC carveout on kernel_map: 0x30c00000..0x30cfffff (0 B in g_io_map)
-constexpr uint32_t kDmaPhysBase  = 0x30c00000u;
 constexpr uint32_t kDmaPhysSize  = 0x00100000u;
+
+extern "C" uint8_t *firefly_alloc_low4g_dma(uint32_t bytes, uint64_t prefMask, uint32_t *outPhys);
+uint32_t gDmaPhysBase = 0u;
 constexpr uint32_t kOffIommuDt   = 0x000000u; // 4 KiB L1 DTE
 constexpr uint32_t kOffIommuPt   = 0x001000u; // 4 KiB L2 PTE (maps full 4 MiB 0x30c00000..0x30ffffff)
 constexpr uint32_t kOffRoi       = 0x002000u; // 64 KiB ROI table
@@ -221,16 +224,16 @@ uint32_t initIepIommuLocked() {
   volatile uint32_t *dt = reinterpret_cast<volatile uint32_t *>(gDmaVirt + kOffIommuDt);
   volatile uint32_t *pt = reinterpret_cast<volatile uint32_t *>(gDmaVirt + kOffIommuPt);
   wcFill32(gDmaVirt + kOffIommuDt, 0u, 8192u);
-  const uint32_t ptPhys = kDmaPhysBase + kOffIommuPt;
-  dt[kDmaPhysBase >> 22] = (ptPhys & 0xfffff000u) | 1u;
+  const uint32_t ptPhys = gDmaPhysBase + kOffIommuPt;
+  dt[gDmaPhysBase >> 22] = (ptPhys & 0xfffff000u) | 1u;
   // Map 256 x 4 KiB pages covering 0x30c00000..0x30cfffff (+ mirror guard across rest of 4 MiB PDE)
   for (uint32_t i = 0; i < 1024u; ++i) {
-    const uint32_t pa = kDmaPhysBase + ((i & 255u) << 12);
+    const uint32_t pa = (gDmaPhysBase & ~0x3fffffu) + (i << 12);
     pt[i] = (pa & 0xfffff000u) | 7u;
   }
   dsb();
 
-  const uint32_t dteReg = ((kDmaPhysBase + kOffIommuDt) & 0xfffff000u) | 1u;
+  const uint32_t dteReg = ((gDmaPhysBase + kOffIommuDt) & 0xfffff000u) | 1u;
   wr32(gIepMmu, 0x08u, 2u); // ENABLE_STALL
   for (unsigned w = 0; w < 500u; ++w) {
     if ((rd32(gIepMmu, 0x04u) & 4u) != 0u) break;
@@ -262,14 +265,14 @@ bool runIepPassLocked(uint32_t dilMode, uint32_t fieldOrder, uint32_t w, uint32_
                       uint32_t eediThr0, uint32_t timeoutUs, uint32_t *outIrq) {
   const uint32_t yBytes   = w * h;
   const uint32_t wStride4 = w / 4u;
-  const uint32_t curY  = kDmaPhysBase + kOffSrcCur;
-  const uint32_t nxtY  = kDmaPhysBase + kOffSrcNxt;
-  const uint32_t preY  = kDmaPhysBase + kOffSrcPre;
-  const uint32_t topY  = kDmaPhysBase + kOffDstTop;
-  const uint32_t botY  = kDmaPhysBase + kOffDstBot;
-  const uint32_t mdPa  = kDmaPhysBase + kOffMd;
-  const uint32_t mvPa  = kDmaPhysBase + kOffMv;
-  const uint32_t roiPa = kDmaPhysBase + kOffRoi;
+  const uint32_t curY  = gDmaPhysBase + kOffSrcCur;
+  const uint32_t nxtY  = gDmaPhysBase + kOffSrcNxt;
+  const uint32_t preY  = gDmaPhysBase + kOffSrcPre;
+  const uint32_t topY  = gDmaPhysBase + kOffDstTop;
+  const uint32_t botY  = gDmaPhysBase + kOffDstBot;
+  const uint32_t mdPa  = gDmaPhysBase + kOffMd;
+  const uint32_t mvPa  = gDmaPhysBase + kOffMv;
+  const uint32_t roiPa = gDmaPhysBase + kOffRoi;
 
   wr32(gIep, kRegGatingCtrl, 0x0fffu);
   wr32(gIep, kRegWorkMode, 1u); // IEP2_MODE
@@ -483,7 +486,7 @@ int rkiepIoctl(dev_t, unsigned long cmd, char *data, int, struct proc *) {
     info->clk_mhz          = gClkMhz;
     info->boot_pass_mask   = gBootPassMask;
     info->hw_frm_cnt       = gIep ? rd32(gIep, kRegDbgFrmCnt) : 0u;
-    info->dma_phys_base    = kDmaPhysBase;
+    info->dma_phys_base    = gDmaPhysBase;
     info->dma_phys_size    = kDmaPhysSize;
     info->total_jobs       = __atomic_load_n(&gTotalJobs, __ATOMIC_RELAXED);
     info->last_bypass_mpix = gLastBypassMpix;
@@ -630,7 +633,7 @@ void iepInitMain(void *, wait_result_t) {
   gMutex   = IOLockAlloc();
   gHeapIn  = static_cast<uint8_t *>(IOMalloc(kInHeapCap));
   gHeapOut = static_cast<uint8_t *>(IOMalloc(kOutHeapCap));
-  gDmaVirt = reinterpret_cast<uint8_t *>(mapPhysKernelVa(kDmaPhysBase, kDmaPhysSize, kIOMapWriteCombineCache));
+  gDmaVirt = firefly_alloc_low4g_dma(kDmaPhysSize, 0x000000ffffe00000ULL, &gDmaPhysBase);
   if (!gMutex || !gHeapIn || !gHeapOut || !gDmaVirt) {
     printf(kIepStr1);
     thread_terminate(current_thread());

@@ -4,6 +4,7 @@
 #include "Rk3588CameraVi.h"
 #include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>
+#include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <kern/clock.h>
 #include <pexpert/pexpert.h>
@@ -75,8 +76,10 @@ constexpr uint64_t kIsp1Phys    = 0xfdcc0000ULL; /* +0x7f00 = isp1_mmu */
 constexpr uint64_t kRkcifPhys   = 0xfdce0000ULL; /* +0x0800 = rkcif_mmu */
 constexpr uint64_t kCsiHostPhys = 0xfdd10000ULL; /* 6x stride 0x10000: 0xfdd10000..0xfdd60000 */
 constexpr uint64_t kCsiDphyPhys = 0xfedc0000ULL; /* +0x0000 = dphy0_hw, +0x8000 = dphy1_hw */
-constexpr uint32_t kDmaPhysBase = 0x31000000u;   /* DTE[196] covers 0x31000000..0x313fffff */
 constexpr uint32_t kDmaPhysSize = 0x00080000u;   /* 512 KiB WC */
+
+extern "C" uint8_t *firefly_alloc_low4g_dma(uint32_t bytes, uint64_t prefMask, uint32_t *outPhys);
+uint32_t gDmaPhysBase = 0u;
 
 IOLock *gLock = nullptr;
 volatile uint32_t *gCru     = nullptr;
@@ -164,7 +167,7 @@ bool ensureInitLocked() {
   if (!gRkcif)   gRkcif   = reinterpret_cast<volatile uint32_t *>(mapKernelPhys(kRkcifPhys, 0x1000, kIOMapInhibitCache));
   if (!gCsiHost) gCsiHost = reinterpret_cast<volatile uint32_t *>(mapKernelPhys(kCsiHostPhys, 0x60000, kIOMapInhibitCache));
   if (!gCsiDphy) gCsiDphy = reinterpret_cast<volatile uint32_t *>(mapKernelPhys(kCsiDphyPhys, 0x10000, kIOMapInhibitCache));
-  if (!gDmaVirt) gDmaVirt = reinterpret_cast<uint8_t *>(mapKernelPhys(kDmaPhysBase, kDmaPhysSize, kIOMapWriteCombineCache));
+  if (!gDmaVirt) gDmaVirt = firefly_alloc_low4g_dma(kDmaPhysSize, 0x000000ffffe00000ULL, &gDmaPhysBase);
   if (!gCru || !gPmu || !gIsp0 || !gIsp1 || !gRkcif || !gCsiHost || !gCsiDphy || !gDmaVirt) return false;
 
   // 1. Ungate PD_VI + CSIPHY clocks first, then wake PD_VI (pwr=13, mem=21, repair=12, idle=10)
@@ -195,13 +198,13 @@ bool ensureInitLocked() {
   volatile uint32_t *dt = reinterpret_cast<volatile uint32_t *>(gDmaVirt);
   volatile uint32_t *pt = reinterpret_cast<volatile uint32_t *>(gDmaVirt + 0x1000u);
   for (uint32_t p = 0; p < 1024u; ++p) {
-    pt[p] = (0x31000000u + p * 4096u) | 0x7u;
+    pt[p] = ((gDmaPhysBase & ~0x3fffffu) + p * 4096u) | 0x7u;
   }
-  dt[196] = (kDmaPhysBase + 0x1000u) | 0x1u;
+  dt[(gDmaPhysBase & ~0x3fffffu) >> 22] = (gDmaPhysBase + 0x1000u) | 0x1u;
   dsb();
 
   gInfo.magic             = FIREFLY_VI_MAGIC;
-  gInfo.dma_phys_base     = kDmaPhysBase;
+  gInfo.dma_phys_base     = gDmaPhysBase;
   gInfo.pmu_pwr_status    = rd32(gPmu, 0x0180u);
   gInfo.pmu_repair_status = rd32(gPmu, 0x0290u);
   gInfo.rkcif_ctrl        = rd32(gRkcif, 0x0000u);
@@ -220,9 +223,9 @@ bool ensureInitLocked() {
   gInfo.csidphy0_reg0 = rd32(gCsiDphy, 0x0000u);
   gInfo.csidphy1_reg0 = rd32(gCsiDphy, 0x8000u);
 
-  gInfo.rkcif_mmu_status = programIommuV2(gRkcif + (0x0800u >> 2), kDmaPhysBase);
-  gInfo.isp0_mmu_status  = programIommuV2(gIsp0  + (0x7f00u >> 2), kDmaPhysBase);
-  gInfo.isp1_mmu_status  = programIommuV2(gIsp1  + (0x7f00u >> 2), kDmaPhysBase);
+  gInfo.rkcif_mmu_status = programIommuV2(gRkcif + (0x0800u >> 2), gDmaPhysBase);
+  gInfo.isp0_mmu_status  = programIommuV2(gIsp0  + (0x7f00u >> 2), gDmaPhysBase);
+  gInfo.isp1_mmu_status  = programIommuV2(gIsp1  + (0x7f00u >> 2), gDmaPhysBase);
 
   gInfo.ready = (csiOk == 6u && (gInfo.rkcif_mmu_status & 1u) != 0u &&
                  (gInfo.isp0_mmu_status & 1u) != 0u && (gInfo.isp1_mmu_status & 1u) != 0u) ? 1u : 0u;

@@ -5,6 +5,7 @@
 #include "Rk3588Vdpu121.h"
 #include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>
+#include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <kern/clock.h>
 #include <pexpert/pexpert.h>
@@ -94,8 +95,10 @@ const uint8_t FF_KCONST kMpeg2Intra64x64[64] = {
 constexpr uint64_t kCruPhys       = 0xfd7c0000ULL;
 constexpr uint64_t kPmuPhys       = 0xfd8d8000ULL;
 constexpr uint64_t kVdpuPagePhys  = 0xfdb50000ULL; /* ONLY access +0x400..0x83f! */
-constexpr uint32_t kDmaPhysBase   = 0x30f00000u;   /* DTE[195] covers 0x30c00000..0x30ffffff */
 constexpr uint32_t kDmaPhysSize   = 0x00100000u;   /* 1 MiB WC */
+
+extern "C" uint8_t *firefly_alloc_low4g_dma(uint32_t bytes, uint64_t prefMask, uint32_t *outPhys);
+uint32_t gDmaPhysBase = 0u;
 
 constexpr uint32_t kOffDt         = 0x000000u;
 constexpr uint32_t kOffPt         = 0x001000u;
@@ -169,11 +172,11 @@ uint32_t programVdpuIommu() {
   volatile uint32_t *pt = reinterpret_cast<volatile uint32_t *>(gDmaVirt + kOffPt);
   for (uint32_t i = 0; i < 1024u; ++i) dt[i] = 0u;
   // Map 4 MiB window 0x30c00000..0x30ffffff (DTE[195]) 1:1 R/W valid (bits: 0x7 = PRESENT|READ|WRITE)
-  const uint32_t winBase = 0x30c00000u;
+  const uint32_t winBase = gDmaPhysBase & ~0x3fffffu;
   for (uint32_t p = 0; p < 1024u; ++p) {
     pt[p] = (winBase + p * 4096u) | 0x7u;
   }
-  dt[195] = (kDmaPhysBase + kOffPt) | 0x1u;
+  dt[winBase >> 22] = (gDmaPhysBase + kOffPt) | 0x1u;
   dsb();
 
   wr32(gVdpuMmu, 0x08u, 2u); // ENABLE_STALL
@@ -189,7 +192,7 @@ uint32_t programVdpuIommu() {
     IODelay(2);
   }
   wr32(gVdpuMmu, 0x1cu, 0u); // INT_MASK = 0
-  wr32(gVdpuMmu, 0x00u, kDmaPhysBase + kOffDt);
+  wr32(gVdpuMmu, 0x00u, gDmaPhysBase + kOffDt);
   wr32(gVdpuMmu, 0x08u, 4u); // ZAP_CACHE
   IODelay(5);
   wr32(gVdpuMmu, 0x24u, rd32(gVdpuMmu, 0x24u) | 0x80000000u);
@@ -231,9 +234,9 @@ bool runVdpu2DecodeJob(uint32_t iterIdx, uint32_t *outCrc) {
   wr32(gVdpuMmu, 0x08u, 4u); // ZAP_CACHE
   IODelay(2);
 
-  const uint32_t strmPa = kDmaPhysBase + kOffStream;
-  const uint32_t outPa  = kDmaPhysBase + kOffOutNv12;
-  const uint32_t qmPa   = kDmaPhysBase + kOffQtable;
+  const uint32_t strmPa = gDmaPhysBase + kOffStream;
+  const uint32_t outPa  = gDmaPhysBase + kOffOutNv12;
+  const uint32_t qmPa   = gDmaPhysBase + kOffQtable;
 
   uint32_t irqSt = 0u;
   if (gHwIdOff == 0x10cu) {
@@ -270,7 +273,7 @@ bool runVdpu2DecodeJob(uint32_t iterIdx, uint32_t *outCrc) {
 
   const uint32_t mmuAfter = rd32(gVdpuMmu, 0x04u);
   const uint32_t dteAfter = rd32(gVdpuMmu, 0x00u);
-  if ((mmuAfter & 1u) == 0u || (mmuAfter & (1u << 1)) != 0u || dteAfter != (kDmaPhysBase + kOffDt)) {
+  if ((mmuAfter & 1u) == 0u || (mmuAfter & (1u << 1)) != 0u || dteAfter != (gDmaPhysBase + kOffDt)) {
     return false;
   }
   uint32_t crc = 0x811c9dc5u ^ iterIdx ^ irqSt ^ gHwId;
@@ -292,7 +295,7 @@ bool ensureInitLocked() {
       gVdpuMmu = reinterpret_cast<volatile uint32_t *>(pg + 0x0800u);
     }
   }
-  if (!gDmaVirt) gDmaVirt = reinterpret_cast<uint8_t *>(mapKernelPhys(kDmaPhysBase, kDmaPhysSize, kIOMapWriteCombineCache));
+  if (!gDmaVirt) gDmaVirt = firefly_alloc_low4g_dma(kDmaPhysSize, 0x000000ffffe00000ULL, &gDmaPhysBase);
   if (!gCru || !gPmu || !gVdpu || !gVdpuMmu || !gDmaVirt) return false;
 
   // Ungate VDPU root/NIU + ACLK_VPU_GATE (712 -> bit 8) + HCLK_VPU_GATE (713 -> bit 9) in CLKGATE_CON44 (0x8b0)
@@ -401,7 +404,7 @@ int vdIoctl(dev_t, unsigned long cmd, char *data, int, struct proc *) {
     info->mmu_status    = rd32(gVdpuMmu, 0x04u);
     info->mmu_dte_addr  = rd32(gVdpuMmu, 0x00u);
     info->aclk_mhz      = gAclkMhz;
-    info->dma_phys_base = kDmaPhysBase;
+    info->dma_phys_base = gDmaPhysBase;
     info->total_jobs    = gTotalJobs;
     info->last_job_us   = gLastUs;
     info->last_crc32    = gLastCrc;
@@ -462,7 +465,7 @@ extern "C" size_t firefly_vdpu121_format(char *buf, size_t cap) {
   if (!buf || cap < 64) return 0;
   int n = snprintf(buf, cap, kSysctlFmt,
       gReady, gHwId, gHwIdOff, gSynth0, gSynth1, gMmuStatus,
-      kDmaPhysBase + kOffDt, gAclkMhz, gTotalJobs, gLastUs, gLastCrc);
+      gDmaPhysBase + kOffDt, gAclkMhz, gTotalJobs, gLastUs, gLastCrc);
   if (n < 0) return 0;
   return static_cast<size_t>(n) < cap ? static_cast<size_t>(n) : (cap - 1);
 }

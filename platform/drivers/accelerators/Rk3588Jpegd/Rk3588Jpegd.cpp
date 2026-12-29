@@ -10,6 +10,7 @@
 #include "Rk3588Jpegd.h"
 #include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>
+#include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <kern/clock.h>
 #include <kern/thread.h>
@@ -78,8 +79,10 @@ constexpr uint64_t kJpegdPhys = 0xfdb90000ULL; // +0x000 = VDPU720 regs, +0x480 
 constexpr uint32_t kPmuRepair = 0x290u;
 
 // Dedicated <4 GiB DMA carveout: 0x30800000..0x308fffff (1 MiB, DTE[194] maps 0x30800000..0x30bfffff)
-constexpr uint32_t kJpegdDmaPhys = 0x30800000u;
 constexpr uint32_t kJpegdDmaSize = 0x00100000u;
+
+extern "C" uint8_t *firefly_alloc_low4g_dma(uint32_t bytes, uint64_t prefMask, uint32_t *outPhys);
+uint32_t gDmaPhysBase = 0u;
 constexpr uint32_t kOffIommuDt   = 0x000000u; // 4 KiB Directory Table (0x30800000)
 constexpr uint32_t kOffIommuPt   = 0x001000u; // 4 KiB Page Table (0x30801000)
 constexpr uint32_t kOffTableBuf  = 0x010000u; // 4 KiB 64B-aligned Q/H side-buffer (0x30810000)
@@ -264,15 +267,16 @@ uint32_t initJpegdIommu() {
   dmaZero(const_cast<uint32_t *>(dt), 4096u);
   dmaZero(const_cast<uint32_t *>(pt), 4096u);
 
-  const uint32_t ptPhys = kJpegdDmaPhys + kOffIommuPt;
-  dt[0x30800000u >> 22] = (ptPhys & 0xfffff000u) | 1u;
+  const uint32_t ptPhys = gDmaPhysBase + kOffIommuPt;
+  const uint32_t winBase = gDmaPhysBase & ~0x3fffffu;
+  dt[winBase >> 22] = (ptPhys & 0xfffff000u) | 1u;
   for (uint32_t i = 0; i < 1024u; ++i) {
-    const uint32_t pagePa = 0x30800000u + (i << 12);
+    const uint32_t pagePa = winBase + (i << 12);
     pt[i] = (pagePa & 0xfffff000u) | 7u;
   }
   dsb();
 
-  const uint32_t dteReg = ((kJpegdDmaPhys + kOffIommuDt) & 0xfffff000u) | 1u;
+  const uint32_t dteReg = ((gDmaPhysBase + kOffIommuDt) & 0xfffff000u) | 1u;
   wr32(gJpegdMmu, 0x08u, 2u); // ENABLE_STALL
   for (unsigned w = 0; w < 500u; ++w) {
     if (rd32(gJpegdMmu, 0x04u) & 4u) break;
@@ -586,9 +590,9 @@ bool decodeStagedJpegLocked(uint32_t jpgLen, FireflyJpegdDecodeReq &res, bool co
   wr32(gJpegd, kRegTblLen, qtblLen | (hminLen << 8) | (hvalLen << 16) | (((yStride >> 16) & 1u) << 24));
   wr32(gJpegd, kRegStrmLen, strmBlks << 4);
 
-  const uint32_t tblDma  = kJpegdDmaPhys + kOffTableBuf;
-  const uint32_t strmDma = kJpegdDmaPhys + kOffStreamBuf;
-  const uint32_t outDma  = kJpegdDmaPhys + kOffOutNv12;
+  const uint32_t tblDma  = gDmaPhysBase + kOffTableBuf;
+  const uint32_t strmDma = gDmaPhysBase + kOffStreamBuf;
+  const uint32_t outDma  = gDmaPhysBase + kOffOutNv12;
   wr32(gJpegd, kRegQtblBase, tblDma + kQtblOff);
   wr32(gJpegd, kRegHminBase, tblDma + kHminOff);
   wr32(gJpegd, kRegHvalBase, tblDma + kHvalOff);
@@ -883,7 +887,7 @@ void jpegdInitMain(void *, wait_result_t) {
   gMutex   = IOLockAlloc();
   gInHeap  = static_cast<uint8_t *>(IOMalloc(kStreamCap + 4096u));
   gOutHeap = static_cast<uint8_t *>(IOMalloc(kOutNv12Cap));
-  gDmaVirt = reinterpret_cast<uint8_t *>(mapPhysKernelVa(kJpegdDmaPhys, kJpegdDmaSize, kIOMapWriteCombineCache));
+  gDmaVirt = firefly_alloc_low4g_dma(kJpegdDmaSize, 0x000000ffffe00000ULL, &gDmaPhysBase);
   if (!gMutex || !gInHeap || !gOutHeap || !gDmaVirt) {
     printf("rk3588-jpegd: failed to allocate buffers or map DMA carveout\n");
     thread_terminate(current_thread());
