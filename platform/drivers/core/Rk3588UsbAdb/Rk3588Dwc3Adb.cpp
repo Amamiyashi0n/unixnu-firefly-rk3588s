@@ -904,15 +904,8 @@ void usbPollThread(void *, wait_result_t) {
     }
     gUsb.dmaBus = static_cast<uint32_t>(bus);
   } else {
-    constexpr uint64_t kLowStaticUsbPhys = 0x30100000ULL;
-    vm_offset_t mapped = ml_io_map_wcomb(static_cast<vm_offset_t>(kLowStaticUsbPhys), kDmaSize);
-    if (!mapped) {
-      IOLog("FireflyUsb: DMA alloc failed (and static low-4G map failed)\n");
-      return;
-    }
-    gUsb.dmaVirt = reinterpret_cast<uint8_t *>(mapped);
-    gUsb.dmaBus = static_cast<uint32_t>(kLowStaticUsbPhys);
-    IOLog("FireflyUsb: using static low-4G wcomb DMA @ 0x%llx (%u B)\n", (unsigned long long)kLowStaticUsbPhys, kDmaSize);
+    IOLog("FireflyUsb: low-4G dynamic DMA alloc failed (%u B)\n", kDmaSize);
+    return;
   }
   bzero(gUsb.dmaVirt, kDmaSize);
   dmaCleanInv(gUsb.dmaVirt, kDmaSize);

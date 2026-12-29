@@ -76,7 +76,7 @@ extern "C" unsigned long firefly_rga2_format(char *buf, unsigned long cap);
 
 namespace {
 const char __attribute__((section("__DATA_CONST,__const"))) kRga2Str0[] = "rk3588-rga2: RGA2 @ 0xfdb80000 ver=0x%x(%u.%u) clk=%uMHz pass=0x%x rktimer=%uHz\n";
-const char __attribute__((section("__DATA_CONST,__const"))) kRga2Str1[] = "rk3588-rga2: failed to allocate staging buffers or map 0x30b00000 carveout\n";
+const char __attribute__((section("__DATA_CONST,__const"))) kRga2Str1[] = "rk3588-rga2: failed to allocate staging buffers or dynamic low4g DMA\n";
 const char __attribute__((section("__DATA_CONST,__const"))) kRga2Str2[] = "rk3588-rga2: /dev/rkrga2 registered (major=%d, lazy RGA2 + 24MHz RKTIMER armed)\n";
 const char __attribute__((section("__DATA_CONST,__const"))) kRga2Str3[] = "rkrga2";
 const char __attribute__((section("__DATA_CONST,__const"))) kRga2Str4[] = "firefly-no-rga2";

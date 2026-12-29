@@ -75,7 +75,7 @@ extern "C" unsigned long firefly_dma_format(char *buf, unsigned long cap);
 
 namespace {
 const char __attribute__((section("__DATA_CONST,__const"))) kDmaStr0[] = "rk3588-dma: PL330 dmac0(id=0x%x,%ubit,ns=%u,pass=%u) dmac1(id=0x%x,%ubit,ns=%u,pass=%u) hwlock=%u pvtm_mask=0x%x\n";
-const char __attribute__((section("__DATA_CONST,__const"))) kDmaStr1[] = "rk3588-dma: failed to allocate staging buffers or map 0x30900000 carveout\n";
+const char __attribute__((section("__DATA_CONST,__const"))) kDmaStr1[] = "rk3588-dma: failed to allocate staging buffers or dynamic low4g DMA\n";
 const char __attribute__((section("__DATA_CONST,__const"))) kDmaStr2[] = "rk3588-dma: /dev/rkdma registered (major=%d, lazy Dual-PL330 + HWSpinlock + PVTM armed)\n";
 const char __attribute__((section("__DATA_CONST,__const"))) kDmaStr3[] = "rkdma";
 const char __attribute__((section("__DATA_CONST,__const"))) kDmaStr4[] = "firefly-no-dma";

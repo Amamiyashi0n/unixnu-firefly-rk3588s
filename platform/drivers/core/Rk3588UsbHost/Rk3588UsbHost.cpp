@@ -108,7 +108,7 @@ constexpr uint64_t kEhci0Phys     = 0xfc800000ULL;
 constexpr uint64_t kOhci0Phys     = 0xfc840000ULL;
 constexpr uint64_t kEhci1Phys     = 0xfc880000ULL;
 constexpr uint64_t kOhci1Phys     = 0xfc8c0000ULL;
-constexpr uint64_t kUsbDmaPhys    = 0x30400000ULL;
+extern "C" uint8_t *firefly_alloc_low4g_dma(uint32_t bytes, uint64_t prefMask, uint32_t *outPhys);
 constexpr uint32_t kUsbDmaSize    = 0x00080000U;
 constexpr uint64_t kCruPhys       = 0xfd7c0000ULL;
 constexpr uint64_t kPhpGrfPhys    = 0xfd5b0000ULL;
@@ -170,7 +170,7 @@ volatile uint32_t *gOhci0 = nullptr;
 volatile uint32_t *gEhci1 = nullptr;
 volatile uint32_t *gOhci1 = nullptr;
 uint8_t *gDmaVirt = nullptr;
-uint32_t gDmaBus = static_cast<uint32_t>(kUsbDmaPhys);
+uint32_t gDmaBus = 0xffffffffu;
 IOLock *gUsbLock = nullptr;
 
 uint32_t gCapLen = 0, gRunOff = 0, gDbOff = 0;
@@ -1169,8 +1169,7 @@ void usbHostWorkerMain(void *, wait_result_t) {
   strlcpy(gProductStr, kUsbStrNone, sizeof(gProductStr));
   gUsbLock = IOLockAlloc();
   gXhci = reinterpret_cast<volatile uint32_t *>(ml_io_map(kXhciPhys, 0x10000));
-  vm_offset_t dmaMap = ml_io_map_wcomb(static_cast<vm_offset_t>(kUsbDmaPhys), kUsbDmaSize);
-  gDmaVirt = reinterpret_cast<uint8_t *>(dmaMap);
+  gDmaVirt = firefly_alloc_low4g_dma(kUsbDmaSize, 0x000000fffffff000ULL, &gDmaBus);
   if (!gUsbLock || !gXhci || !gDmaVirt) {
     printf(kUsbStrMapFail);
     thread_terminate(current_thread());

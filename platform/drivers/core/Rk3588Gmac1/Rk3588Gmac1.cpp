@@ -98,7 +98,6 @@ const char FF_KCONST kStrStarting[]   = "FireflyGmac1: starting RK3588S GMAC1 @ 
 const char FF_KCONST kStrMapFail[]    = "FireflyGmac1: map/lock failed\n";
 const char FF_KCONST kStrDmaInv[]     = "FireflyGmac1: DMA invalid bus=0x%llx len=%llu\n";
 const char FF_KCONST kStrDmaFail[]    = "FireflyGmac1: DMA alloc failed (and static low-4G map failed)\n";
-const char FF_KCONST kStrDmaStatic[]  = "FireflyGmac1: using static low-4G wcomb DMA @ 0x%llx (%u B)\n";
 const char FF_KCONST kStrIfName[]     = "en";
 const char FF_KCONST kStrIfAllocErr[] = "FireflyGmac1: ifnet_allocate_extended failed (%d)\n";
 const char FF_KCONST kStrIfAttErr[]   = "FireflyGmac1: ifnet_attach failed (%d)\n";
@@ -944,15 +943,8 @@ void gmacPollThread(void *, wait_result_t) {
     }
     gNet.dmaBus = static_cast<uint32_t>(bus);
   } else {
-    constexpr uint64_t kLowStaticGmacPhys = 0x30300000ULL;
-    vm_offset_t mapped = ml_io_map_wcomb(static_cast<vm_offset_t>(kLowStaticGmacPhys), kDmaTotalSize);
-    if (!mapped) {
-      IOLog(kStrDmaFail);
-      return;
-    }
-    gNet.dmaVirt = reinterpret_cast<uint8_t *>(mapped);
-    gNet.dmaBus = static_cast<uint32_t>(kLowStaticGmacPhys);
-    IOLog(kStrDmaStatic, (unsigned long long)kLowStaticGmacPhys, kDmaTotalSize);
+    IOLog(kStrDmaFail);
+    return;
   }
 
   if (!hwInit()) return;

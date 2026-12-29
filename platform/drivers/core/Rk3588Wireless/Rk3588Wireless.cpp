@@ -60,8 +60,8 @@ namespace {
 const char __attribute__((section("__DATA_CONST,__const"))) kWlStrDev[]   = "rkwireless";
 const char __attribute__((section("__DATA_CONST,__const"))) kWlStrBoot[]  = "firefly-no-wireless";
 const char __attribute__((section("__DATA_CONST,__const"))) kWlStrThrd[]  = "rk3588-wl-init";
-const char __attribute__((section("__DATA_CONST,__const"))) kWlStrReg[]   = "rk3588-wireless: /dev/rkwireless registered (major=%d, lazy OHCI1 HcBulkHeadED @ 0x30d00000 armed)\n";
-const char __attribute__((section("__DATA_CONST,__const"))) kWlStrFail[]  = "rk3588-wireless: failed to map OHCI1 @ 0xfc8c0000 or DMA carveout @ 0x30d00000\n";
+const char __attribute__((section("__DATA_CONST,__const"))) kWlStrReg[]   = "rk3588-wireless: /dev/rkwireless registered (major=%d, lazy OHCI1 dynamic low4g WC armed)\n";
+const char __attribute__((section("__DATA_CONST,__const"))) kWlStrFail[]  = "rk3588-wireless: failed to map OHCI1 @ 0xfc8c0000 or allocate dynamic low4g DMA\n";
 const char __attribute__((section("__DATA_CONST,__const"))) kWlStrProbe[] = "rk3588-wireless: RTL8821CU %04x:%04x @ OHCI1 addr=%u ifaces=%u bt_ep=[0x%02x,0x%02x,0x%02x] wl_ep=[in:0x%02x,out:%u:0x%02x/0x%02x]\n";
 const char __attribute__((section("__DATA_CONST,__const"))) kWlStrFmt[]   = "ready=%u usb=%04x:%04x@%u ifaces=%u ctrl=%u pipe=%u err=%u bt=[ready:%u,rom:%u,fw:0x%04x_%04x,bd:%02x:%02x:%02x:%02x:%02x:%02x,ble_adv:%u,rssi:%d] wifi=[ready:%u,chip:0x%x,mcufw:0x%04x,fw:v%u.%u,mac:%02x:%02x:%02x:%02x:%02x:%02x,xtal:0x%02x,therm:0x%02x]";
 

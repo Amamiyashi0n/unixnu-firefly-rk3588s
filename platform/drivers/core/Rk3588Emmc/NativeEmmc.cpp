@@ -282,23 +282,8 @@ const emmc::DmaWindow *dmaWindow() {
       kernel_task, static_cast<IOOptionBits>(kIODirectionInOut) | static_cast<IOOptionBits>(kIOMemoryMapperNone) | kIOMemoryPhysicallyContiguous,
       bytes, 0x00000000ffff0000ULL);
   if (!memory) {
-    constexpr uint64_t kLowStaticEmmcPhys = 0x30000000ULL;
-    const vm_offset_t mapped = ml_io_map_wcomb(static_cast<vm_offset_t>(kLowStaticEmmcPhys), bytes);
-    if (!mapped) {
-      IOLog("NativeEmmc: dma: static low-4G map failed at 0x%llx\n", static_cast<unsigned long long>(kLowStaticEmmcPhys));
-      return nullptr;
-    }
-    uint8_t *virt = reinterpret_cast<uint8_t *>(mapped);
-    bzero(virt, bytes);
-    __asm__ volatile("dsb sy" ::: "memory");
-    gDmaWindow.data = virt;
-    gDmaWindow.dataBus = static_cast<uint32_t>(kLowStaticEmmcPhys);
-    gDmaWindow.table = virt + emmc::kMaxRunBytes;
-    gDmaWindow.tableBus = static_cast<uint32_t>(kLowStaticEmmcPhys + emmc::kMaxRunBytes);
-    gDmaWindow.flush = dmaBarrierOnly;
-    IOLog("NativeEmmc: dma: static low-4G wcomb window at bus %#llx, kernel %p, %zu bytes (data %u)\n",
-          static_cast<unsigned long long>(kLowStaticEmmcPhys), static_cast<void *>(virt), bytes, emmc::kMaxRunBytes);
-    return &gDmaWindow;
+    IOLog("NativeEmmc: dma: low-4G dynamic alloc failed (%zu bytes)\n", bytes);
+    return nullptr;
   }
   if (memory->prepare() != kIOReturnSuccess) {
     IOLog("NativeEmmc: dma: the bounce window could not be wired\n");

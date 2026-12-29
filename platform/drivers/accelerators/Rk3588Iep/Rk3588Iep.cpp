@@ -54,7 +54,7 @@ extern "C" unsigned long firefly_iep_format(char *buf, unsigned long cap);
 
 namespace {
 const char __attribute__((section("__DATA_CONST,__const"))) kIepStr0[] = "rk3588-iep: IEPv2 @ 0xfdbb0000 clk=%uMHz mmu=0x%x pass=0x%x frm_cnt=%u /dev/rkiep major=%d\n";
-const char __attribute__((section("__DATA_CONST,__const"))) kIepStr1[] = "rk3588-iep: failed to allocate staging buffers or map 0x30c00000 carveout\n";
+const char __attribute__((section("__DATA_CONST,__const"))) kIepStr1[] = "rk3588-iep: failed to allocate staging buffers or dynamic low4g DMA\n";
 const char __attribute__((section("__DATA_CONST,__const"))) kIepStr2[] = "rk3588-iep: /dev/rkiep registered (major=%d, lazy IEPv2 + iep_mmu armed)\n";
 const char __attribute__((section("__DATA_CONST,__const"))) kIepStr3[] = "rkiep";
 const char __attribute__((section("__DATA_CONST,__const"))) kIepStr4[] = "firefly-no-iep";

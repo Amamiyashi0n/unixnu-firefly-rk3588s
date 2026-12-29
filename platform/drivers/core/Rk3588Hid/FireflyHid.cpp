@@ -397,12 +397,8 @@ bool ohciInitController(OhciCtrl &c, int id) {
     if (!c.dmaVirt || !bus || len < kOhciDmaSize || bus + kOhciDmaSize > 0x100000000ULL) return false;
     c.dmaBus = static_cast<uint32_t>(bus);
   } else {
-    const uint64_t lowPhys = 0x30200000ULL + static_cast<uint64_t>(id) * 0x10000ULL;
-    vm_offset_t mapped = ml_io_map_wcomb(static_cast<vm_offset_t>(lowPhys), kOhciDmaSize);
-    if (!mapped) return false;
-    c.dmaVirt = reinterpret_cast<uint8_t *>(mapped);
-    c.dmaBus = static_cast<uint32_t>(lowPhys);
-    IOLog("FireflyHid: OHCI%d using static low-4G wcomb DMA @ 0x%llx\n", id, (unsigned long long)lowPhys);
+    IOLog("FireflyHid: OHCI%d low-4G dynamic DMA alloc failed\n", id);
+    return false;
   }
   bzero(c.dmaVirt, kOhciDmaSize);
   dmaCleanInv(c.dmaVirt, kOhciDmaSize);
