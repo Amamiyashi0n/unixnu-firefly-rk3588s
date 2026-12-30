@@ -1352,16 +1352,27 @@ static int cmd_hfp_probe(int fd, const FireflyWlInfo *wi, const char *addr_str, 
         } else if (rf.ctrl == FIREFLY_RFCOMM_UA && rf.dlci == 2u) {
           dlc_up = 1;
         } else if (rf.ctrl == FIREFLY_RFCOMM_UIH && rf.dlci == 2u && rf.payload_len > 0) {
-          char cmd[128], rsp[256];
-          size_t cl = rf.payload_len < 127u ? rf.payload_len : 127u;
-          memcpy(cmd, rf.payload, cl); cmd[cl] = '\0';
-          while (cl > 0 && (cmd[cl - 1] == '\r' || cmd[cl - 1] == '\n')) cmd[--cl] = '\0';
-          if (cl > 0) {
-            size_t rl = firefly_hfp_handle_at(&hfp, cmd, rsp, sizeof(rsp));
+          const uint8_t *ap = rf.payload;
+          size_t alen = rf.payload_len;
+          if (rf.pf && alen > 0) { ap++; alen--; } /* RFCOMM credit-based flow-control byte */
+          char buf[128], rsp[256];
+          size_t bl = alen < 127u ? alen : 127u;
+          memcpy(buf, ap, bl); buf[bl] = '\0';
+          char *p = buf;
+          while (*p) {
+            while (*p == '\r' || *p == '\n') p++;
+            if (!*p) break;
+            char *e = p;
+            while (*e && *e != '\r' && *e != '\n') e++;
+            char saved = *e;
+            *e = '\0';
+            size_t rl = firefly_hfp_handle_at(&hfp, p, rsp, sizeof(rsp));
             at_cmds++;
-            printf("hfp_at cmd=\"%s\" slc=%u vgs=%u\n", cmd, hfp.slc_ready, hfp.vgs);
+            printf("hfp_at cmd=\"%s\" slc=%u vgs=%u\n", p, hfp.slc_ready, hfp.vgs);
             size_t un = firefly_rfcomm_build_uih(dcid, 2u, 1, (const uint8_t *)rsp, rl, tx, sizeof(tx));
             if (un > 0) (void)bt_send_acl(fd, wi->bt_acl_out_ep, handle, tx, un);
+            if (!saved) break;
+            p = e + 1;
           }
         }
       }
