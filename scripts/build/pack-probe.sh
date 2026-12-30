@@ -8,7 +8,7 @@ PROBE_ID="${1:-}"
 init_scratch
 
 python3 - "$REPO_ROOT" "$FIREFLY_SCRATCH" "$FROZEN_KERNEL_TRANSLATED_SHA256" "$FROZEN_ADT_BYTES" "$PROBE_ID" <<'PY'
-import hashlib, json, shutil, struct, subprocess, sys, uuid
+import hashlib, json, shutil, struct, subprocess, sys, uuid, zlib
 from pathlib import Path
 
 root = Path(sys.argv[1])
@@ -129,6 +129,20 @@ def ensure_adt_sysinfo(raw: bytes) -> bytes:
     if chosen is not None:
         set_prop(chosen, b"dram-type", b"LPDDR4")
         set_prop(chosen, b"dram-vendor", b"Rockchip 64-bit")
+        for nm, fl, val in chosen[0]:
+            if nm == b"nvram-proxy-data" and len(val) == 8192 and val[0x24:0x2a] == b"common":
+                nb = bytearray(val)
+                # CHRP common partition (0x0030..0x0830): 0xFF NN encodes NN zero bytes per IONVRAMCHRPHandler.cpp.
+                entries = (
+                    b"bluetoothExternalDongleFailed=\xff\x01\x00"
+                    b"bluetoothInternalControllerInfo=\xff\x0e\x00"
+                    b"bluetoothHostControllerSwitchBehavior=never\x00"
+                )
+                nb[0x30:0x830] = b"\x00" * 0x800
+                nb[0x30:0x30 + len(entries)] = entries
+                struct.pack_into("<I", nb, 0x10, zlib.adler32(bytes(nb[0x14:])) & 0xffffffff)
+                set_prop(chosen, b"nvram-proxy-data", bytes(nb))
+                break
     efi = find_child(tree, b"efi")
     if efi is None:
         efi = [[(b"name", 0, b"efi\x00")], []]

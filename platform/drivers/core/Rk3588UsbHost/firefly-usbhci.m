@@ -90,7 +90,7 @@ static size_t buildPort1DeviceDescriptor(const FireflyUsbDeviceInfo *info, uint8
     const uint8_t desc[18] = {
         18, 0x01,                               // bLength, DEVICE
         0x00, 0x02,                             // bcdUSB 2.00
-        0xEF, 0x02, 0x01,                       // Miscellaneous / Common / IAD
+        0x00, 0x00, 0x00,                       // Per-interface class (Wi-Fi vendor-specific only)
         64,                                     // bMaxPacketSize0
         (uint8_t)(info->vid & 0xff), (uint8_t)(info->vid >> 8),
         (uint8_t)(info->pid & 0xff), (uint8_t)(info->pid >> 8),
@@ -123,30 +123,25 @@ static size_t buildPort2BtDeviceDescriptor(uint8_t *dst) {
 }
 
 static const uint8_t kDeviceQualDesc[10] = {
-    10, 0x06, 0x00, 0x02, 0xEF, 0x02, 0x01, 64, 1, 0
+    10, 0x06, 0x00, 0x02, 0x00, 0x00, 0x00, 64, 1, 0
 };
 
 static const uint8_t kBtDeviceQualDesc[10] = {
     10, 0x06, 0x00, 0x02, 0xEF, 0x02, 0x01, 64, 1, 0
 };
 
-// Standard composite configuration matching RTL8821CU (3 interfaces: BT HCI, BT SCO, Wi-Fi 802.11ac)
+// Port 2 Wi-Fi metadata configuration (RTL8821CU 802.11ac NIC only, no duplicate 0xE0 BT interface
+// so bluetoothd exclusively sees Port 1 0x0a12:0x0001).
 static const uint8_t kConfigDesc[] = {
-    9, 0x02, 100, 0, 3, 1, 0, 0xA0, 250,
-    8, 0x0B, 0, 2, 0xE0, 0x01, 0x01, 0,
-    9, 0x04, 0, 0, 3, 0xE0, 0x01, 0x01, 0,
-    7, 0x05, 0x81, 0x03, 16, 0, 4,
-    7, 0x05, 0x02, 0x02, 64, 0, 0,
-    7, 0x05, 0x82, 0x02, 64, 0, 0,
-    9, 0x04, 1, 0, 0, 0xE0, 0x01, 0x01, 0,
-    9, 0x04, 2, 0, 5, 0xFF, 0xFF, 0xFF, 0,
+    9, 0x02, 53, 0, 1, 1, 0, 0x80, 250,
+    9, 0x04, 0, 0, 5, 0xFF, 0xFF, 0xFF, 0,
     7, 0x05, 0x84, 0x02, 0x00, 0x02, 0,
     7, 0x05, 0x05, 0x02, 0x00, 0x02, 0,
     7, 0x05, 0x06, 0x02, 0x00, 0x02, 0,
     7, 0x05, 0x87, 0x03, 64, 0, 1,
     7, 0x05, 0x08, 0x02, 0x00, 0x02, 0,
 };
-_Static_assert(sizeof(kConfigDesc) == 100, "kConfigDesc length mismatch");
+_Static_assert(sizeof(kConfigDesc) == 53, "kConfigDesc length mismatch");
 
 // Dedicated Bluetooth HCI USB configuration (IAD + 2 interfaces: HCI Control/ACL + SCO alt 0)
 // Self-powered (0xC0, no Remote Wakeup) so macOS does not enable selective suspend on Port 1.
@@ -234,6 +229,40 @@ static uintptr_t gBtInflightMsg[256];
 static pthread_mutex_t gBtInflightMu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t gBtWlMu = PTHREAD_MUTEX_INITIALIZER;
 
+// Small synthetic HCI event queue for Broadcom-only VSCs (e.g. 0xfc79) unsupported by Realtek RTL8821CU.
+typedef struct {
+    uint8_t data[32];
+    uint8_t len;
+} SynHciEvt;
+static SynHciEvt gSynEvtQ[16];
+static int gSynEvtHead = 0, gSynEvtTail = 0;
+static pthread_mutex_t gSynEvtMu = PTHREAD_MUTEX_INITIALIZER;
+
+static void pushSynEvt(const uint8_t *evt, uint8_t len) {
+    if (!evt || len == 0 || len > sizeof(gSynEvtQ[0].data)) return;
+    pthread_mutex_lock(&gSynEvtMu);
+    int next = (gSynEvtTail + 1) % 16;
+    if (next != gSynEvtHead) {
+        memcpy(gSynEvtQ[gSynEvtTail].data, evt, len);
+        gSynEvtQ[gSynEvtTail].len = len;
+        gSynEvtTail = next;
+    }
+    pthread_mutex_unlock(&gSynEvtMu);
+}
+
+static size_t popSynEvt(uint8_t *dst, size_t maxLen) {
+    size_t n = 0;
+    pthread_mutex_lock(&gSynEvtMu);
+    if (gSynEvtHead != gSynEvtTail) {
+        n = gSynEvtQ[gSynEvtHead].len;
+        if (n > maxLen) n = maxLen;
+        memcpy(dst, gSynEvtQ[gSynEvtHead].data, n);
+        gSynEvtHead = (gSynEvtHead + 1) % 16;
+    }
+    pthread_mutex_unlock(&gSynEvtMu);
+    return n;
+}
+
 static const char *kRetryCountPath = "/private/var/tmp/firefly-usbhci.retries";
 
 static void onSignal(int sig) {
@@ -266,7 +295,7 @@ static BOOL ensureWlOpen(void) {
 }
 
 static void logBtHex(const char *tag, int idx, const uint8_t *buf, size_t len) {
-    if (idx > 30) return;
+    if (idx > 80) return;
     char hex[128];
     size_t pos = 0, show = (len < 16 ? len : 16);
     for (size_t i = 0; i < show && pos + 4 < sizeof(hex); ++i) {
@@ -282,6 +311,15 @@ static int btForwardHciCmd(const uint8_t *cmd, size_t len) {
     uint16_t opcode = (uint16_t)cmd[0] | ((uint16_t)cmd[1] << 8);
     int cidx = __sync_add_and_fetch(&gBtCmdCount, 1);
     logBtHex("HCI-CMD", cidx, cmd, len);
+
+    // Broadcom Read_Verbose_Config_Version_Info (0xfc79): RTL8821CU rejects it with 0x12.
+    // Reply with standard 7-byte success payload (status=0, chip_id=0, build=1) per btbcm.c.
+    if (opcode == 0xfc79u) {
+        const uint8_t evt[12] = { 0x0e, 0x0a, 0x01, 0x79, 0xfc, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00 };
+        pushSynEvt(evt, sizeof(evt));
+        return 0;
+    }
+
     if (!ensureWlOpen()) return -1;
 
     FireflyWlCtrlReq req;
@@ -480,7 +518,19 @@ static void *btInReaderThread(void *arg) {
         }
 
         size_t got = 0;
-        if (pendingLen > 0) {
+        if (ep == 0x81u && pendingLen == 0) {
+            uint8_t synBuf[32];
+            size_t sn = popSynEvt(synBuf, sizeof(synBuf));
+            if (sn > 0) {
+                int idx = __sync_add_and_fetch(&gBtEvtCount, 1);
+                logBtHex("HCI-EVT-SYN", idx, synBuf, sn);
+                got = (sn <= bufLen) ? sn : bufLen;
+                if (dstBuf && got > 0) memcpy(dstBuf, synBuf, got);
+            }
+        }
+        if (got > 0) {
+            // Delivered synthetic Broadcom VSC Command Complete on EP 0x81.
+        } else if (pendingLen > 0) {
             got = (pendingLen < bufLen) ? pendingLen : bufLen;
             if (dstBuf && got > 0) memcpy(dstBuf, pendingBuf, got);
             if (got < pendingLen) memmove(pendingBuf, pendingBuf + got, pendingLen - got);
@@ -738,7 +788,7 @@ static void restartForRetry(const char *reason, int maxRetries, BOOL countBudget
     }
     fflush(stderr);
     [gController destroy];
-    usleep(300000);
+    usleep(1500000);
     if (gSavedArgv && gSavedArgv[0]) {
         execv(gSavedArgv[0], gSavedArgv);
     }
@@ -787,6 +837,7 @@ static void startWakeKeeper(void) {
         mach_timebase_info_data_t tb; mach_timebase_info(&tb);
         int n = 0;
         int lastSig = -1;
+        uint64_t tWakeBt = 0;
         while (gRunning && !gRestarting) {
             kern_return_t kr = KERN_SUCCESS;
             setU32Prop(svc, CFSTR("UsbForcePower"), 3, &kr);
@@ -803,10 +854,12 @@ static void startWakeKeeper(void) {
             if (!gEnumDone || !gBtEnumDone) {
                 uint64_t ms = (mach_absolute_time() - t0) * tb.numer / tb.denom / 1000000ull;
                 if (ms > 45000 && !gBtReadersStarted) break;
-                usleep(kr != KERN_SUCCESS ? 50000 : 10000);
+                usleep(kr != KERN_SUCCESS ? 50000 : 8000);
             } else {
-                // Keep AppleUSBUserHCI awake while BT HCI initializes (10 Hz) then relax to 2 Hz (~0% CPU).
-                usleep(gBtEvtCount < 4 ? 100000 : 500000);
+                if (tWakeBt == 0) tWakeBt = mach_absolute_time();
+                uint64_t btMs = (mach_absolute_time() - tWakeBt) * tb.numer / tb.denom / 1000000ull;
+                // Keep AppleUSBUserHCI awake (8 ms cadence) only until first 2 HCI events land (max 45 s), then idle at 2 Hz (0.0% CPU).
+                usleep((gBtEvtCount < 2 && btMs < 45000) ? 8000 : 500000);
             }
         }
         IOObjectRelease(svc);
@@ -853,8 +906,8 @@ static void connectPort1IfReady(IOUSBHostControllerInterface *controller, const 
     }
     gPort1ConnectAttempts++;
     if (!gPort1ConnectedDone && (!psm.powered || psm.portState == IOUSBHostCIPortStateOff)) {
-        if (gPort1ConnectAttempts >= 5) {
-            restartForRetry("port 1 not powered by kernel", 12, NO);
+        if (gPort1ConnectAttempts >= 15) {
+            restartForRetry("port 1 not powered by kernel", 12, YES);
         }
         return;
     }
