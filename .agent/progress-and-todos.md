@@ -726,3 +726,13 @@
     - `coreaudiod` 沙盒验证通过：播放 440 Hz 测试流至 `FireflyRK3588SBtAudio_UID` 时，日志输出 `FireflyAudio: BT audio ring mapped (65584 B)`，`audio-status` 读回 `magic=0x46425441 ver=1 rate=48000 ch=2 frames=16384 write_pos=27136 read_pos=0 buffered=27136 peak_s16=13106`（无沙盒拦截）。
     - `firefly-bt --self-test`、`firefly-bt hid-test`（`FIREFLY_BT_HID_TEST_OK mouse_bytes=5 kbd_bytes=9 dev=/dev/firefly_hid`）、`firefly-bt scan --ble --sec 3`（`ble=25 ble_reports=201`）、`firefly-usb-bench`（`FIREFLY_USB5_E2E_PASS`）、`firefly-net-bench --uid501`（`FIREFLY_NET_BENCH_ALL_6_OF_6_PASSED`, `6.32 Mbps`）全部通过；稳态 CPU `firefly-usbhci 0.4%`、`bluetoothd 0.0%`、`coreaudiod 0.0%`、`PerfPowerTelemetryClientRegistrationService 0.0%`。
     - 注：空口端到端音频播放与按键仍需物理蓝牙耳机/音箱/键鼠配对模式实测，且 `a2dp-bridge` 的真实 SBC 帧编码器待后续补齐。
+
+- **Probe 490 (`v330`, 零依赖 A2DP SBC 编码器 `firefly-sbc.h` + `a2dp-bridge`/`sbc-bench` 接入与 FFmpeg 20/20 矩阵验证)**:
+  - **新增/修改**：
+    - `platform/drivers/core/Rk3588Wireless/firefly-sbc.h`：新增 BSD-2-Clause-Patent 零依赖 A2DP SBC 编码器（8 子带、16 块、Stereo、Loudness `kOffset8[4][8]`、16..48 kHz、bitpool 2..53、80 抽头 Kaiser-sinc PQMF 分析滤波器组、完整 `hdr[1..2] + scale_factors[8]` A2DP CRC-8 `poly=0x1d/init=0x0f` 及按子带外循环/声道内循环的精确比特分配）。
+    - `platform/drivers/core/Rk3588Wireless/firefly-bt.c`：接入 `firefly-sbc.h`；`build_avdtp_set_config_sbc_l2cap()` 对齐 `Stereo (0x02)`；`build_a2dp_rtp_sbc_header()` 收敛为 `13 B` RFC 2250 RTP+SBC 头；`a2dp-bridge` 按 `672 B` L2CAP MTU 多帧打包编码后的真实 SBC 帧并从 `FireflyBtAudioRing` 环回读取；新增 `sbc-bench [--sec N] [--bitpool N] [--ring]`；`--self-test` 校验 `118 B` 帧长、`0x9c/0xf9` 头、CRC-8 与非零载荷。
+  - **主机 FFmpeg 解码矩阵验证（`/usr/bin/ffmpeg -f sbc`）**：`44.1 kHz` 与 `48 kHz` × `bitpool 35/53` × `440..15000 Hz` 共 `20/20` 用例零错误解码（子带内部 SNR `48.4–75.7 dB`，44.1 kHz 过渡带 `17.5–30.9 dB`）。
+  - **实机验证（`sequoia-probe-490.img`, `sha256=b8e65c56e26b6c69a77cc75b85eb8d8f3df05a1e637a56f389228fd2ef9c864e`, 已晋升 `sequoia-probe.img` 并 `--keep 1` 回收 `148.00 MiB`）**：
+    - `firefly-bt --self-test`：`FIREFLY_BT_SELFTEST_OK ... sbc_enc=118/crc=ok rtp=13 hid=kbd9+mse5 ring=65584 ...`。
+    - `firefly-bt sbc-bench`：`sine bp=35` `375` 帧 `31.01 ms`（`32.25x`）；`sine bp=53` `750` 帧 `36.72 ms`（`54.47x`）；`CoreAudio -> FireflyBtAudioRing`（`68096` 帧, `peak_s16=13106`）→ `sbc-bench --ring --bitpool 53`：`375` 帧 `44250 B` **`9.61 ms`（`104.06x` 实时速度，`crc_ok=375/375`）**。
+    - `hid-test`（`mouse_bytes=5 kbd_bytes=9 dev=/dev/firefly_hid`）、`scan --ble --sec 3`（`ble=30 ble_reports=241`）、`SPAudioDataType` `4` 设备全部通过。
