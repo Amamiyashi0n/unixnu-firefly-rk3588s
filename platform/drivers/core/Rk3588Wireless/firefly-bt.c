@@ -440,41 +440,65 @@ static int bt_send_acl(int fd, uint8_t acl_out_ep, uint16_t handle, const uint8_
   return (wl_pipe(fd, acl_out_ep, 64, pkt, (uint16_t)(4u + len), 400, &act, &cc) == 0 && act == 4u + len) ? 0 : -1;
 }
 
-static int load_link_key(const uint8_t bd_le[6], uint8_t key_out[16]) {
-  char want[18];
-  fmt_bd(bd_le, want);
-  FILE *f = fopen(BT_KEYS_PATH, "r");
-  if (!f) return -1;
-  char line[256];
-  while (fgets(line, sizeof(line), f)) {
-    char bd[32], hex[64];
-    if (sscanf(line, "%31s %63s", bd, hex) == 2 && strcasecmp(bd, want) == 0 && strlen(hex) == 32) {
-      for (int i = 0; i < 16; ++i) {
-        unsigned v = 0;
-        if (sscanf(hex + i * 2, "%02x", &v) != 1) { fclose(f); return -1; }
-        key_out[i] = (uint8_t)v;
+static int save_link_key_to(const char *path, const uint8_t bd_le[6],
+                            const uint8_t key[16], uint8_t key_type) {
+  char bd[18], hex[33], tmp[256];
+  fmt_bd(bd_le, bd);
+  for (int i = 0; i < 16; ++i) snprintf(hex + i * 2, 3, "%02x", key[i]);
+  hex[32] = '\0';
+  snprintf(tmp, sizeof(tmp), "%s.tmp", path);
+  int tfd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+  if (tfd < 0) return -1;
+  FILE *out = fdopen(tfd, "w");
+  if (!out) { close(tfd); unlink(tmp); return -1; }
+  FILE *in = fopen(path, "r");
+  if (in) {
+    char line[256];
+    while (fgets(line, sizeof(line), in)) {
+      char ebd[32];
+      if (sscanf(line, "%31s", ebd) == 1 && strcasecmp(ebd, bd) != 0) {
+        fputs(line, out);
       }
-      fclose(f);
-      return 0;
     }
+    fclose(in);
   }
-  fclose(f);
-  return -1;
+  fprintf(out, "%s\t%s\t%u\n", bd, hex, (unsigned)key_type);
+  if (fclose(out) != 0) { unlink(tmp); return -1; }
+  if (rename(tmp, path) != 0) { unlink(tmp); return -1; }
+  return 0;
 }
 
 static int save_link_key(const uint8_t bd_le[6], const uint8_t key[16], uint8_t key_type) {
   mkdir("/private/var/db", 0755);
   mkdir(BT_KEYS_DIR, 0700);
-  char bd[18], hex[33];
-  fmt_bd(bd_le, bd);
-  for (int i = 0; i < 16; ++i) snprintf(hex + i * 2, 3, "%02x", key[i]);
-  hex[32] = '\0';
-  FILE *f = fopen(BT_KEYS_PATH, "a");
+  return save_link_key_to(BT_KEYS_PATH, bd_le, key, key_type);
+}
+
+static int load_link_key_from(const char *path, const uint8_t bd_le[6], uint8_t key_out[16]) {
+  char want[18];
+  fmt_bd(bd_le, want);
+  FILE *f = fopen(path, "r");
   if (!f) return -1;
-  fprintf(f, "%s\t%s\t%u\n", bd, hex, (unsigned)key_type);
+  char line[256];
+  int found = -1;
+  while (fgets(line, sizeof(line), f)) {
+    char bd[32], hex[64];
+    if (sscanf(line, "%31s %63s", bd, hex) == 2 && strcasecmp(bd, want) == 0 && strlen(hex) == 32) {
+      int ok = 1;
+      for (int i = 0; i < 16; ++i) {
+        unsigned v = 0;
+        if (sscanf(hex + i * 2, "%02x", &v) != 1) { ok = 0; break; }
+        key_out[i] = (uint8_t)v;
+      }
+      if (ok) found = 0;
+    }
+  }
   fclose(f);
-  chmod(BT_KEYS_PATH, 0600);
-  return 0;
+  return found;
+}
+
+static int load_link_key(const uint8_t bd_le[6], uint8_t key_out[16]) {
+  return load_link_key_from(BT_KEYS_PATH, bd_le, key_out);
 }
 
 static int cmd_keys(void) {
@@ -916,6 +940,10 @@ static int cmd_a2dp_probe(int fd, const FireflyWlInfo *wi, const char *addr_str,
       while (now_us() < rd) {
         uint8_t ab[256]; uint16_t act = 0; uint32_t acc = 0;
         if (wl_pipe(fd, wi->bt_acl_in_ep, 64, ab, 64, 150, &act, &acc) == 0 && act >= 10u) {
+          if ((ab[8] & 0x03u) == 0x03u && ab[9] == 0x01u) {
+            printf("avdtp_reject sig=0x%02x err=0x%02x\n", ab[9], act >= 11u ? ab[10] : 0xffu);
+            break;
+          }
           AvdtpSepInfo seps[16];
           int n = parse_avdtp_discover_resp(ab + 4, (size_t)(act - 4u), seps, 16);
           if (n >= 0) {
@@ -940,6 +968,10 @@ static int cmd_a2dp_probe(int fd, const FireflyWlInfo *wi, const char *addr_str,
         while (now_us() < rd) {
           uint8_t ab[256]; uint16_t act = 0; uint32_t acc = 0;
           if (wl_pipe(fd, wi->bt_acl_in_ep, 64, ab, 64, 150, &act, &acc) == 0 && act >= 12u) {
+            if ((ab[8] & 0x03u) == 0x03u && ab[9] == 0x02u) {
+              printf("avdtp_reject sig=0x%02x err=0x%02x\n", ab[9], ab[10]);
+              break;
+            }
             uint8_t freq = 0, bmin = 0, bmax = 0;
             if (parse_avdtp_sbc_caps(ab + 4, (size_t)(act - 4u), &freq, &bmin, &bmax) == 0) {
               printf("avdtp_sbc seid=%u freq_mask=0x%x bitpool=%u..%u\n", sink_seid, freq, bmin, bmax);
@@ -1025,7 +1057,17 @@ static int run_self_test(void) {
   const uint8_t cap_rsp[] = { 10,0, 0x42,0, 0x22, 0x02, 0x01,0x00, 0x07,0x06, 0x00,0x00, 0x21,0x15, 0x02,0x35 };
   uint8_t freq = 0, bmin = 0, bmax = 0;
   if (parse_avdtp_sbc_caps(cap_rsp, sizeof(cap_rsp), &freq, &bmin, &bmax) != 0 || freq != 2 || bmin != 2 || bmax != 53) return 21;
-  printf("FIREFLY_BT_SELFTEST_OK bd=%s eir=%s l2cap=12 cfg=16/14 avdtp=6/sep=1/sbc=%u..%u sbc_rtp=17 hid=kbd+mse sdp=17/resp=2\n", s, name, bmin, bmax);
+  const char *ktmp = "/private/var/tmp/firefly-bt-selftest.tsv";
+  uint8_t k1[16], k2[16], ko[16];
+  memset(k1, 0x11, 16); memset(k2, 0x22, 16);
+  unlink(ktmp);
+  if (save_link_key_to(ktmp, bd, k1, 4) != 0 || save_link_key_to(ktmp, bd, k2, 5) != 0 ||
+      load_link_key_from(ktmp, bd, ko) != 0 || memcmp(ko, k2, 16) != 0) {
+    unlink(ktmp);
+    return 22;
+  }
+  unlink(ktmp);
+  printf("FIREFLY_BT_SELFTEST_OK bd=%s eir=%s l2cap=12 cfg=16/14 avdtp=6/sep=1/sbc=%u..%u sbc_rtp=17 hid=kbd+mse sdp=17/resp=2 keys=atomic_dedupe\n", s, name, bmin, bmax);
   return 0;
 }
 
