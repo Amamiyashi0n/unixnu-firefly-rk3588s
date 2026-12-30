@@ -134,11 +134,14 @@ static NSString *patch_text_output(NSString *text, const BtLiveInfo *bt) {
         [out addObject:@"          State: On"];
         continue;
       }
-      if ([trim hasPrefix:@"Chipset:"] && [trim containsString:@"APPLE_VIRTUAL"]) {
+      if ([trim hasPrefix:@"Chipset:"] &&
+          ([trim containsString:@"APPLE_VIRTUAL"] || [trim containsString:@"BCM_4350C2"])) {
         [out addObject:@"          Chipset: Realtek RTL8821CU (Bluetooth 4.2)"];
         continue;
       }
-      if ([trim hasPrefix:@"Firmware Version:"] && [trim isEqualToString:@"Firmware Version: v0"] && bt->bt_fw[0]) {
+      if ([trim hasPrefix:@"Firmware Version:"] &&
+          ([trim isEqualToString:@"Firmware Version: v0"] || [trim isEqualToString:@"Firmware Version: v0 c0"]) &&
+          bt->bt_fw[0]) {
         [out addObject:[NSString stringWithFormat:@"          Firmware Version: %s", bt->bt_fw]];
         continue;
       }
