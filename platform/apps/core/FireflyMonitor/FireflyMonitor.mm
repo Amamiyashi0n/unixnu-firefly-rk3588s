@@ -252,22 +252,39 @@ static bool runNpuComputeProbe(MonitorState *st) {
 }
 
 static bool runLiveNetworkAndHttpsProbe(MonitorState *st) {
-  NSData *jdata = [NSData dataWithContentsOfFile:@"/private/var/run/firefly-netd.json"];
+  NSData *jdata = [NSData dataWithContentsOfFile:@"/private/var/run/firefly-wifi-sta.json"];
   if (jdata) {
     NSDictionary *jd = [NSJSONSerialization JSONObjectWithData:jdata options:0 error:nil];
     if ([jd isKindOfClass:[NSDictionary class]]) {
-      strlcpy(st->utunName, [jd[@"ifname"] ?: @"utun0" UTF8String], sizeof(st->utunName));
-      strlcpy(st->utunLocalIp, [jd[@"local_ip"] ?: @"10.241.0.2" UTF8String], sizeof(st->utunLocalIp));
-      strlcpy(st->utunGwIp, [jd[@"gw_ip"] ?: @"10.241.0.1" UTF8String], sizeof(st->utunGwIp));
-      st->utunLinkUp  = [jd[@"link_up"] intValue];
+      NSString *stStr = [jd[@"state"] isKindOfClass:[NSString class]] ? jd[@"state"] : @"";
+      strlcpy(st->utunName, [jd[@"ifname"] ?: @"en1" UTF8String], sizeof(st->utunName));
+      strlcpy(st->utunLocalIp, [jd[@"ip"] ?: @"0.0.0.0" UTF8String], sizeof(st->utunLocalIp));
+      strlcpy(st->utunGwIp, [jd[@"gateway"] ?: @"0.0.0.0" UTF8String], sizeof(st->utunGwIp));
+      st->utunLinkUp  = [stStr isEqualToString:@"connected"] ? 1 : 0;
       st->scDnsOk     = [jd[@"sc_dns_ok"] intValue];
-      st->utunRxPkts  = [jd[@"rx_pkts"] unsignedLongLongValue];
+      st->utunRxPkts  = [jd[@"rx_frames"] unsignedLongLongValue];
       st->utunRxBytes = [jd[@"rx_bytes"] unsignedLongLongValue];
-      st->utunTxPkts  = [jd[@"tx_pkts"] unsignedLongLongValue];
+      st->utunTxPkts  = [jd[@"tx_frames"] unsignedLongLongValue];
       st->utunTxBytes = [jd[@"tx_bytes"] unsignedLongLongValue];
     }
+  } else {
+    NSData *ndata = [NSData dataWithContentsOfFile:@"/private/var/run/firefly-netd.json"];
+    if (ndata) {
+      NSDictionary *jd = [NSJSONSerialization JSONObjectWithData:ndata options:0 error:nil];
+      if ([jd isKindOfClass:[NSDictionary class]]) {
+        strlcpy(st->utunName, [jd[@"ifname"] ?: @"utun0" UTF8String], sizeof(st->utunName));
+        strlcpy(st->utunLocalIp, [jd[@"local_ip"] ?: @"10.241.0.2" UTF8String], sizeof(st->utunLocalIp));
+        strlcpy(st->utunGwIp, [jd[@"gw_ip"] ?: @"10.241.0.1" UTF8String], sizeof(st->utunGwIp));
+        st->utunLinkUp  = [jd[@"link_up"] intValue];
+        st->scDnsOk     = [jd[@"sc_dns_ok"] intValue];
+        st->utunRxPkts  = [jd[@"rx_pkts"] unsignedLongLongValue];
+        st->utunRxBytes = [jd[@"rx_bytes"] unsignedLongLongValue];
+        st->utunTxPkts  = [jd[@"tx_pkts"] unsignedLongLongValue];
+        st->utunTxBytes = [jd[@"tx_bytes"] unsignedLongLongValue];
+      }
+    }
   }
-  if (st->utunName[0] == 0) strlcpy(st->utunName, "utun0", sizeof(st->utunName));
+  if (st->utunName[0] == 0) strlcpy(st->utunName, "en1", sizeof(st->utunName));
 
   if (!st->utunLinkUp && !st->scDnsOk) {
     st->httpsStatus = 0;
@@ -413,7 +430,7 @@ static void renderMonitorWindowToContext(CGContextRef ctx, CGFloat winW, CGFloat
                      st->lkgMa[0], st->lkgMa[1], st->lkgMa[2], st->lkgMa[3], st->lkgMa[4], st->lkgMa[5]],
                leftX + 12.0, cardYBot + 16.0, 10.1, false, 0.70, 0.82, 0.94);
 
-  // Card 4 (Bottom-Right): XNU utun0 IPv4/DNS/TLS 1.3 Internet & RTL8821CU Wireless Card
+  // Card 4 (Bottom-Right): Native macOS Network (en1) IPv4/DNS/TLS 1.3 Internet & RTL8821CU Wireless Card
   CGRect c4 = CGRectMake(rightX, cardYBot, colW, cardHBot);
   CGContextSetRGBFillColor(ctx, 0.07, 0.13, 0.18, 1.0); CGContextFillRect(ctx, c4);
   CGContextSetRGBStrokeColor(ctx, 0.24, 0.74, 0.98, 0.9); CGContextStrokeRect(ctx, c4);
@@ -601,7 +618,7 @@ static int runGuiWorker(bool interactiveLoop) {
     printf("[2/6] 3-Core RKNPU INT8 MatMul Compute: mask=0x%x 1-Core=%.2f GOPS -> 3-Core=%.2f GOPS (%.2fx, %u us, mism=%u)\n",
            st.npuReadyMask, st.npu1CoreGops, st.npu3CoreGops, st.npuSpeedup, st.npuWallUs, st.npuMismatches);
 
-    // [3/6] XNU utun0 IPv4/DNS/TLS 1.3 Live HTTPS & RTL8821CU Wireless Audit
+    // [3/6] Native macOS Network (en1) IPv4/DNS/TLS 1.3 Live HTTPS & RTL8821CU Wireless Audit
     bool netOk = runLiveNetworkAndHttpsProbe(&st);
     printf("[3/6] Dual-Path Network & Live HTTPS: if=%s(%s->%s,link=%d,sc_dns=%d) dns=%.2fms(%s) "
            "HTTPS=%d(%zuB,%.1fms) wl=%d bt_adv=%d usb_err=%u\n",

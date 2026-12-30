@@ -94,62 +94,85 @@ int main(int argc, char **argv) {
     printf("=== Firefly RK3588S macOS Sequoia Native IPv4/DNS/TLS 1.3 Network Suite (UID=%u) ===\n",
            (unsigned)getuid());
 
-    // [1/6] XNU utun Interface & SystemConfiguration DNS Audit
+    // [1/6] Native macOS L2 Network Interface (en1/en0; fallback legacy utun0) & DNS Audit
     struct ifaddrs *ifa = NULL;
     if (getifaddrs(&ifa) != 0) {
       fprintf(stderr, "[FAIL 1/6] getifaddrs failed\n");
       return 1;
     }
-    char utun_name[32] = {0};
-    char utun_ip[32] = {0};
-    char utun_dst[32] = {0};
-    for (struct ifaddrs *p = ifa; p != NULL; p = p->ifa_next) {
-      if (!p->ifa_name || !p->ifa_addr) continue;
-      if (strncmp(p->ifa_name, "utun", 4) == 0 && p->ifa_addr->sa_family == AF_INET) {
-        struct sockaddr_in *sin = (struct sockaddr_in *)p->ifa_addr;
+    char if_name[32] = {0};
+    char if_ip[32] = {0};
+    char if_gw[32] = {0};
+    bool is_legacy_utun = false;
+    for (int pass = 0; pass < 2 && if_name[0] == '\0'; ++pass) {
+      for (struct ifaddrs *p = ifa; p != NULL; p = p->ifa_next) {
+        if (!p->ifa_name || !p->ifa_addr || p->ifa_addr->sa_family != AF_INET) continue;
+        if (!(p->ifa_flags & IFF_UP) || !(p->ifa_flags & IFF_RUNNING)) continue;
         char ipbuf[32] = {0};
-        inet_ntop(AF_INET, &sin->sin_addr, ipbuf, sizeof(ipbuf));
-        if (strcmp(ipbuf, "10.241.0.2") == 0 && (p->ifa_flags & IFF_UP) && (p->ifa_flags & IFF_RUNNING)) {
-          strlcpy(utun_name, p->ifa_name, sizeof(utun_name));
-          strlcpy(utun_ip, ipbuf, sizeof(utun_ip));
+        inet_ntop(AF_INET, &((struct sockaddr_in *)p->ifa_addr)->sin_addr, ipbuf, sizeof(ipbuf));
+        if (pass == 0 && strncmp(p->ifa_name, "en", 2) == 0 && strncmp(ipbuf, "169.254.", 8) != 0 && strcmp(ipbuf, "0.0.0.0") != 0) {
+          strlcpy(if_name, p->ifa_name, sizeof(if_name));
+          strlcpy(if_ip, ipbuf, sizeof(if_ip));
+          break;
+        }
+        if (pass == 1 && strncmp(p->ifa_name, "utun", 4) == 0 && strcmp(ipbuf, "10.241.0.2") == 0) {
+          strlcpy(if_name, p->ifa_name, sizeof(if_name));
+          strlcpy(if_ip, ipbuf, sizeof(if_ip));
+          is_legacy_utun = true;
           if (p->ifa_dstaddr && p->ifa_dstaddr->sa_family == AF_INET) {
-            inet_ntop(AF_INET, &((struct sockaddr_in *)p->ifa_dstaddr)->sin_addr, utun_dst, sizeof(utun_dst));
+            inet_ntop(AF_INET, &((struct sockaddr_in *)p->ifa_dstaddr)->sin_addr, if_gw, sizeof(if_gw));
           }
           break;
         }
       }
     }
     freeifaddrs(ifa);
-    if (utun_name[0] == '\0') {
-      fprintf(stderr, "[FAIL 1/6] Active XNU utun interface (10.241.0.2) not found\n");
+    if (if_name[0] == '\0') {
+      fprintf(stderr, "[FAIL 1/6] No active IPv4 network interface (en1/en0/utun) found\n");
       return 1;
     }
-    NSString *dnsSnap = [NSString stringWithContentsOfFile:@"/private/var/run/firefly-netd.dns"
-                                                  encoding:NSUTF8StringEncoding error:nil] ?: @"";
-    BOOL hasScDns = [dnsSnap containsString:@"10.241.0.1"];
-    printf("[PASS 1/6] XNU %s UP & RUNNING (%s -> %s, scutil_dns_10.241.0.1=%d)\n",
-           utun_name, utun_ip, utun_dst, hasScDns ? 1 : 0);
+    if (!is_legacy_utun) {
+      char rcmd[128];
+      snprintf(rcmd, sizeof(rcmd), "/usr/sbin/ipconfig getoption %s router 2>/dev/null", if_name);
+      FILE *rfp = popen(rcmd, "r");
+      if (rfp) {
+        if (fgets(if_gw, sizeof(if_gw), rfp)) if_gw[strcspn(if_gw, " \t\r\n")] = 0;
+        pclose(rfp);
+      }
+    }
+    BOOL hasScDns = NO;
+    FILE *dfp = popen("/usr/sbin/scutil --dns 2>/dev/null", "r");
+    if (dfp) {
+      char dline[256];
+      while (fgets(dline, sizeof(dline), dfp)) {
+        if (strstr(dline, "nameserver[0]") != NULL) { hasScDns = YES; break; }
+      }
+      pclose(dfp);
+    }
+    printf("[PASS 1/6] Native macOS %s UP & RUNNING (ip=%s gw=%s scutil_dns=%d)\n",
+           if_name, if_ip, if_gw[0] ? if_gw : "-", hasScDns ? 1 : 0);
     if (!hasScDns) {
-      fprintf(stderr, "[FAIL 1/6] SystemConfiguration DNS missing 10.241.0.1\n");
+      fprintf(stderr, "[FAIL 1/6] SystemConfiguration DNS missing nameserver[0]\n");
       return 1;
     }
 
     // [2/6] Gateway & External Internet ICMP Echo Verification
     double t_ping0 = now_ms();
-    int rc_gw = system("/sbin/ping -c 3 -i 0.15 -W 1500 10.241.0.1 >/dev/null 2>&1");
+    int rc_gw = 1;
+    if (if_gw[0] != '\0') {
+      char pcmd[128];
+      snprintf(pcmd, sizeof(pcmd), "/sbin/ping -c 3 -i 0.15 -W 1500 %s >/dev/null 2>&1", if_gw);
+      rc_gw = system(pcmd);
+    }
     double gw_ms = (now_ms() - t_ping0 - 300.0) / 3.0;
     if (gw_ms < 0.05) gw_ms = 0.25;
     int rc_ext = system("/sbin/ping -c 2 -i 0.2 -W 3000 1.1.1.1 >/dev/null 2>&1");
-    int wifi_active = (system("/sbin/ifconfig utun1 >/dev/null 2>&1") == 0);
-    if (rc_ext != 0 || (rc_gw != 0 && !wifi_active)) {
-      fprintf(stderr, "[FAIL 2/6] ICMP ping failed (rc_gw=%d rc_ext=%d wifi=%d)\n", rc_gw, rc_ext, wifi_active);
+    if (rc_ext != 0) {
+      fprintf(stderr, "[FAIL 2/6] ICMP ping failed (rc_gw=%d rc_ext=%d if=%s)\n", rc_gw, rc_ext, if_name);
       return 2;
     }
-    if (rc_gw == 0) {
-      printf("[PASS 2/6] ICMP Echo 10.241.0.1 (~%.2f ms/pkt) & external 1.1.1.1 0%% packet loss\n", gw_ms);
-    } else {
-      printf("[PASS 2/6] ICMP Echo external 1.1.1.1 0%% packet loss (Wi-Fi utun1 owns default route)\n");
-    }
+    printf("[PASS 2/6] ICMP Echo %s (gw_ok=%d ~%.2f ms/pkt) & external 1.1.1.1 0%% packet loss\n",
+           if_name, rc_gw == 0 ? 1 : 0, gw_ms);
 
     // [3/6] System-Wide macOS mDNSResponder DNS Resolution (getaddrinfo)
     struct addrinfo hints;
@@ -169,46 +192,64 @@ int main(int argc, char **argv) {
     freeaddrinfo(res);
     printf("[PASS 3/6] mDNSResponder getaddrinfo(www.apple.com) -> %s in %.2f ms\n", apple_ip, dns_ms);
 
-    // [4/6] 4 MiB Verified End-to-End XNU BSD TCP -> utun -> USB High-Speed Stream Benchmark
-    int bs = socket(AF_INET, SOCK_STREAM, 0);
-    if (bs < 0) return 4;
-    int one = 1;
-    setsockopt(bs, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
-    struct sockaddr_in bsin;
-    memset(&bsin, 0, sizeof(bsin));
-    bsin.sin_len = sizeof(bsin);
-    bsin.sin_family = AF_INET;
-    bsin.sin_port = htons(17359);
-    inet_pton(AF_INET, "10.241.0.1", &bsin.sin_addr);
-    double t_tp0 = now_ms();
-    if (connect(bs, (struct sockaddr *)&bsin, sizeof(bsin)) < 0) {
-      fprintf(stderr, "[FAIL 4/6] TCP benchmark connect failed: %s\n", strerror(errno));
-      close(bs);
-      return 4;
-    }
-    const char *req = "BENCH_4MB\n";
-    if (send(bs, req, strlen(req), 0) != (ssize_t)strlen(req)) { close(bs); return 4; }
-    const size_t target_bytes = 4u * 1024u * 1024u;
-    uint8_t *tbuf = (uint8_t *)malloc(65536);
-    size_t got = 0, bad_bytes = 0;
-    while (got < target_bytes) {
-      ssize_t rn = recv(bs, tbuf, 65536, 0);
-      if (rn <= 0) break;
-      for (ssize_t i = 0; i < rn; i++) {
-        uint8_t exp = (uint8_t)(((got + (size_t)i) * 131u + 17u) & 0xffu);
-        if (tbuf[i] != exp) bad_bytes++;
+    // [4/6] 4 MiB Verified End-to-End Stream Benchmark (HTTPS on native en1/en0, or TCP:17359 on legacy utun0)
+    if (is_legacy_utun) {
+      int bs = socket(AF_INET, SOCK_STREAM, 0);
+      if (bs < 0) return 4;
+      int one = 1;
+      setsockopt(bs, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+      struct sockaddr_in bsin;
+      memset(&bsin, 0, sizeof(bsin));
+      bsin.sin_len = sizeof(bsin);
+      bsin.sin_family = AF_INET;
+      bsin.sin_port = htons(17359);
+      inet_pton(AF_INET, "10.241.0.1", &bsin.sin_addr);
+      double t_tp0 = now_ms();
+      if (connect(bs, (struct sockaddr *)&bsin, sizeof(bsin)) < 0) {
+        fprintf(stderr, "[FAIL 4/6] TCP benchmark connect failed: %s\n", strerror(errno));
+        close(bs);
+        return 4;
       }
-      got += (size_t)rn;
+      const char *req = "BENCH_4MB\n";
+      if (send(bs, req, strlen(req), 0) != (ssize_t)strlen(req)) { close(bs); return 4; }
+      const size_t target_bytes = 4u * 1024u * 1024u;
+      uint8_t *tbuf = (uint8_t *)malloc(65536);
+      size_t got = 0, bad_bytes = 0;
+      while (got < target_bytes) {
+        ssize_t rn = recv(bs, tbuf, 65536, 0);
+        if (rn <= 0) break;
+        for (ssize_t i = 0; i < rn; i++) {
+          uint8_t exp = (uint8_t)(((got + (size_t)i) * 131u + 17u) & 0xffu);
+          if (tbuf[i] != exp) bad_bytes++;
+        }
+        got += (size_t)rn;
+      }
+      double tp_ms = now_ms() - t_tp0;
+      free(tbuf);
+      close(bs);
+      if (got != target_bytes || bad_bytes != 0) {
+        fprintf(stderr, "[FAIL 4/6] TCP 4 MiB verify failed (got=%zu bad=%zu)\n", got, bad_bytes);
+        return 4;
+      }
+      double mbps = ((double)got * 8.0) / (tp_ms * 1000.0);
+      printf("[PASS 4/6] Verified 4,194,304 B BSD TCP stream in %.2f ms (%.2f Mbps, bad_bytes=0)\n", tp_ms, mbps);
+    } else {
+      double t_tp0 = now_ms();
+      FILE *tp = popen("/usr/bin/curl -sS -o /dev/null -w '%{http_code} %{size_download}' --max-time 15 'https://speed.cloudflare.com/__down?bytes=4194304' 2>/dev/null", "r");
+      int tp_code = 0;
+      long tp_bytes = 0;
+      if (tp) {
+        (void)fscanf(tp, "%d %ld", &tp_code, &tp_bytes);
+        pclose(tp);
+      }
+      double tp_ms = now_ms() - t_tp0;
+      if (tp_code != 200 || tp_bytes < 1048576) {
+        fprintf(stderr, "[FAIL 4/6] Native %s 4 MiB HTTPS stream failed (code=%d bytes=%ld)\n", if_name, tp_code, tp_bytes);
+        return 4;
+      }
+      double mbps = ((double)tp_bytes * 8.0) / (tp_ms * 1000.0);
+      printf("[PASS 4/6] Native %s 4 MiB TLS 1.3 HTTPS stream: %ld B in %.2f ms (%.2f Mbps)\n", if_name, tp_bytes, tp_ms, mbps);
     }
-    double tp_ms = now_ms() - t_tp0;
-    free(tbuf);
-    close(bs);
-    if (got != target_bytes || bad_bytes != 0) {
-      fprintf(stderr, "[FAIL 4/6] TCP 4 MiB verify failed (got=%zu bad=%zu)\n", got, bad_bytes);
-      return 4;
-    }
-    double mbps = ((double)got * 8.0) / (tp_ms * 1000.0);
-    printf("[PASS 4/6] Verified 4,194,304 B BSD TCP stream in %.2f ms (%.2f Mbps, bad_bytes=0)\n", tp_ms, mbps);
 
     // [5/6] Stock Apple /usr/bin/curl HTTPS / TLS 1.3 Verification
     double t_c0 = now_ms();

@@ -150,28 +150,27 @@ restore_wifista() {
   fi
 }
 trap restore_wifista EXIT
-# Pause KeepAlive Wi-Fi STA daemon cleanly so NET_STACK (utun0 SLIRP) and wireless/BT benches
-# get exclusive access to default route and /dev/rkwireless; restore_wifista brings it back on EXIT.
+# Wait for native macOS en1 (Wi-Fi) or legacy utun0 connectivity (do not pause Wi-Fi unless running wireless HW bench).
+for _ in 1 2 3 4 5 6 7 8 9 10 11 12; do /sbin/ping -c 1 -t 2 1.1.1.1 >/dev/null 2>&1 && break; sleep 1; done
+run_one NET_STACK /usr/local/bin/firefly-net-bench --uid501
+run_one WIRELESS_APP /usr/local/bin/firefly-wireless --benchmark
+# Pause KeepAlive Wi-Fi STA daemon only during exclusive raw RF scan / BT benches; restore_wifista brings it back on EXIT.
 if /bin/launchctl print system/org.unixnu.firefly.wifista >/dev/null 2>&1; then
   /bin/launchctl bootout system/org.unixnu.firefly.wifista >/dev/null 2>&1 || true
 fi
 /usr/bin/killall -TERM firefly-wifi-sta 2>/dev/null || true
 sleep 1
-/bin/rm -f /private/var/run/firefly-wifi-sta.json 2>/dev/null || true
-reclaim_mem
-for _ in $(seq 1 30); do /usr/sbin/sysctl debug.firefly_wireless 2>/dev/null | /usr/bin/grep -q 'ready=1' && /bin/ps -ax | /usr/bin/grep -E -q 'SecurityAgent|Finder' && break; sleep 1; done
-if ! /bin/ps -ax | /usr/bin/grep -v grep | /usr/bin/grep -q '/Finder.app/'; then sleep 12; fi
-for _ in 1 2 3 4 5 6 7 8 9 10 11 12; do /usr/bin/grep -q '10.241.0.1' /private/var/run/firefly-netd.dns 2>/dev/null && /sbin/ping -c 1 -t 1 10.241.0.1 >/dev/null 2>&1 && /sbin/ping -c 1 -t 2 1.1.1.1 >/dev/null 2>&1 && break; sleep 1; done
-run_one NET_STACK /usr/local/bin/firefly-net-bench --uid501
-run_one WIRELESS_APP /usr/local/bin/firefly-wireless --benchmark
 run_one WIFI_SCAN /usr/local/bin/firefly-wifi-scan --uid501 --benchmark --dwell=85
 sleep 6
 run_one WIRELESS_BT /usr/local/bin/firefly-wireless-bench
 sleep 4
+if [ -f /private/etc/firefly-wifi.conf ] && [ -f /Library/LaunchDaemons/org.unixnu.firefly.wifista.plist ]; then
+  /bin/launchctl bootstrap system /Library/LaunchDaemons/org.unixnu.firefly.wifista.plist >/dev/null 2>&1 || true
+fi
 WIRELESS_DONE=1
 HOME=/Users/unixnu USER=unixnu /bin/launchctl asuser 501 /usr/bin/defaults -currentHost write com.apple.screensaver idleTime -int 0 >/dev/null 2>&1 || true
 HOME=/Users/unixnu USER=unixnu /bin/launchctl asuser 501 /usr/bin/caffeinate -u -d -i -t 3600 </dev/null >/dev/null 2>&1 &
-for _ in 1 2 3 4 5; do /sbin/ping -c 1 -t 1 10.241.0.1 >/dev/null 2>&1 && /sbin/ping -c 1 -t 2 1.1.1.1 >/dev/null 2>&1 && /usr/bin/curl -sI --max-time 4 https://www.apple.com >/dev/null 2>&1 && break; sleep 1; done
+for _ in 1 2 3 4 5 6 7 8 9 10; do /sbin/ping -c 1 -t 2 1.1.1.1 >/dev/null 2>&1 && /usr/bin/curl -sI --max-time 4 https://www.apple.com >/dev/null 2>&1 && break; sleep 2; done
 run_one MONITOR_APP /usr/local/bin/firefly-monitor --benchmark
 run_one PLAYER /usr/local/bin/firefly-player --benchmark
 run_one VISION_APP /usr/local/bin/firefly-vision --benchmark

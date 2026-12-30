@@ -1890,17 +1890,8 @@ static void sta_send_assoc_req(WifiStaCtx *s) {
 }
 
 // ============================================================================
-// Part 4: IPv4 / UDP / ARP / DHCPv4 Protocol Engine
+// Part 4: Passive ARP Neighbor Cache & Link Liveness Helpers
 // ============================================================================
-static uint16_t inet_csum(const uint8_t *buf, size_t len) {
-  uint32_t sum = 0;
-  size_t i = 0;
-  for (; i + 1u < len; i += 2u) sum += rd_be16(buf + i);
-  if (i < len) sum += ((uint32_t)buf[i] << 8);
-  while (sum >> 16) sum = (sum & 0xffffu) + (sum >> 16);
-  return (uint16_t)(~sum & 0xffffu);
-}
-
 static void arp_update(WifiStaCtx *s, uint32_t ip_be, const uint8_t mac[6]) {
   if (ip_be == 0u || (mac[0] & 1u)) return;
   pthread_mutex_lock(&s->arp_mu);
@@ -3882,10 +3873,12 @@ int main(int argc, char **argv) {
     tx_thr_started = true;
   }
 
-  uint64_t t_start   = now_us();
-  uint64_t last_stat = t_start;
-  uint64_t last_ka   = t_start;
-  uint64_t last_ipck = t_start;
+  uint64_t t_start    = now_us();
+  uint64_t last_stat  = t_start;
+  uint64_t last_ka    = t_start;
+  uint64_t last_ipck  = t_start;
+  uint64_t last_dhcpr = t_start;
+  int      dhcp_retry = 0;
 
   while (!g_stop) {
     if (s.need_reconnect) {
@@ -3967,7 +3960,14 @@ int main(int argc, char **argv) {
     eth_rx_flush(&s);
     if (s.our_ip == 0u && now - last_ipck >= 500000ULL) {
       refresh_en1_netinfo(&s);
-      if (s.our_ip != 0u) write_sta_status_json(&s);
+      if (s.our_ip != 0u) {
+        dhcp_retry = 0;
+        write_sta_status_json(&s);
+      } else if (s.eth_attached && s.eth_link_up && dhcp_retry < 6 && (now - last_dhcpr) >= 5000000ULL) {
+        configure_wifi_en1_dhcp(&s);
+        last_dhcpr = now;
+        dhcp_retry++;
+      }
       last_ipck = now;
     }
     // Encrypted unicast ARP liveness probe to gateway every 45s (keeps hostapd STA table warm & detects dead links)

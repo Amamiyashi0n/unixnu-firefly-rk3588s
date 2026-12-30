@@ -422,19 +422,22 @@ static bool runAllSiliconFabricAndNetworkAudit(ControlDeckState *st) {
   st->coreAudioHalPresent =
       (access("/Library/Audio/Plug-Ins/HAL/FireflyAudio.driver/Contents/MacOS/FireflyAudio", R_OK) == 0);
 
-  // Live XNU utun0 IPv4 Interface Inspection via getifaddrs()
+  // Live macOS IPv4 Interface Inspection via getifaddrs() (prefer native en1/en0, fallback utun)
   st->utun0Up = false;
   snprintf(st->utun0Ip, sizeof(st->utun0Ip), "offline");
   struct ifaddrs *ifap = nullptr;
   if (getifaddrs(&ifap) == 0 && ifap) {
-    for (struct ifaddrs *ifa = ifap; ifa != nullptr; ifa = ifa->ifa_next) {
-      if (!ifa->ifa_name || !ifa->ifa_addr) continue;
-      if (strncmp(ifa->ifa_name, "utun", 4) == 0 && ifa->ifa_addr->sa_family == AF_INET) {
-        if ((ifa->ifa_flags & (IFF_UP | IFF_RUNNING)) == (IFF_UP | IFF_RUNNING)) {
-          struct sockaddr_in *sin = (struct sockaddr_in *)ifa->ifa_addr;
-          inet_ntop(AF_INET, &sin->sin_addr, st->utun0Ip, sizeof(st->utun0Ip));
-          st->utun0Up = true;
-          break;
+    for (int pass = 0; pass < 2 && !st->utun0Up; ++pass) {
+      for (struct ifaddrs *ifa = ifap; ifa != nullptr; ifa = ifa->ifa_next) {
+        if (!ifa->ifa_name || !ifa->ifa_addr) continue;
+        bool match = (pass == 0) ? (strncmp(ifa->ifa_name, "en", 2) == 0) : (strncmp(ifa->ifa_name, "utun", 4) == 0);
+        if (match && ifa->ifa_addr->sa_family == AF_INET) {
+          if ((ifa->ifa_flags & (IFF_UP | IFF_RUNNING)) == (IFF_UP | IFF_RUNNING)) {
+            struct sockaddr_in *sin = (struct sockaddr_in *)ifa->ifa_addr;
+            inet_ntop(AF_INET, &sin->sin_addr, st->utun0Ip, sizeof(st->utun0Ip));
+            st->utun0Up = true;
+            break;
+          }
         }
       }
     }
@@ -619,7 +622,7 @@ static void renderDeckWindowToContext(CGContextRef ctx, CGFloat winW, CGFloat wi
   CGRect c2 = CGRectMake(rightX, cardYTop, colW, cardHTop);
   CGContextSetRGBFillColor(ctx, 0.08, 0.11, 0.18, 1.0); CGContextFillRect(ctx, c2);
   CGContextSetRGBStrokeColor(ctx, 0.96, 0.62, 0.24, 0.9); CGContextStrokeRect(ctx, c2);
-  drawTextLine(ctx, @"12-DEVICE SILICON FABRIC, 3-CORE RKNPU, PVTM & XNU utun0 STACK", rightX + 12.0, cardYTop + cardHTop - 22.0, 10.9, true, 1.00, 0.76, 0.36);
+  drawTextLine(ctx, @"12-DEVICE SILICON FABRIC, 3-CORE RKNPU, PVTM & NATIVE en1 STACK", rightX + 12.0, cardYTop + cardHTop - 22.0, 10.9, true, 1.00, 0.76, 0.36);
   drawTextLine(ctx, [NSString stringWithFormat:@"UID 501 Character Device Matrix    : %u / 12 Nodes Online  (mask=0x%03x, 0 Kernel Touch)",
                      st->devReadyCount, st->devReadyMask],
                rightX + 12.0, cardYTop + cardHTop - 48.0, 10.1, true, 0.56, 0.98, 0.82);
@@ -636,7 +639,7 @@ static void renderDeckWindowToContext(CGContextRef ctx, CGFloat winW, CGFloat wi
                      (unsigned)st->wlVid, (unsigned)st->wlPid, (unsigned)st->wlIfaces,
                      st->wifiReady ? "v24.11" : "LAZY", st->btReady ? "BT4.2" : "LAZY", st->usbErr],
                rightX + 12.0, cardYTop + cardHTop - 144.0, 10.1, false, 0.86, 0.94, 0.99);
-  drawTextLine(ctx, [NSString stringWithFormat:@"DWC3 xHCI & XNU utun0 IPv4 Tunnel  : SNPS=0x%08x  |  utun0=%s (%s)",
+  drawTextLine(ctx, [NSString stringWithFormat:@"DWC3 xHCI & Native macOS Network  : SNPS=0x%08x  |  en1=%s (%s)",
                      st->xhciSnpsId, st->utun0Ip, st->utun0Up ? "UP/RUNNING" : "IDLE"],
                rightX + 12.0, cardYTop + cardHTop - 168.0, 10.1, false, 0.86, 0.94, 0.99);
   drawTextLine(ctx, @"Frozen Prelinked Kernel Baseline   : 24H241-soft-pauth-apfs-v216.macho (__TEXT 1,622,016 B)",
@@ -881,7 +884,7 @@ static int runGuiWorker(bool interactiveLoop) {
  if (itemCls) [menu addItem:[(id)itemCls separatorItem]];
  [menu addItemWithTitle:[NSString stringWithFormat:@"TRNGv1 %.0f KB/s | FIPS-140-2 PASS", st.hwRngKBps]
  action:nil keyEquivalent:@""];
- [menu addItemWithTitle:[NSString stringWithFormat:@"XNU utun0 %s (%s)", st.utun0Ip, st.utun0Up ? "ONLINE" : "READY"]
+ [menu addItemWithTitle:[NSString stringWithFormat:@"Native Network %s (%s)", st.utun0Ip, st.utun0Up ? "ONLINE" : "READY"]
  action:nil keyEquivalent:@""];
  statusItem.menu = menu;
  }

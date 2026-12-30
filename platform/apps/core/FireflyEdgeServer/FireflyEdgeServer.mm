@@ -331,14 +331,17 @@ static void detectUtun0AndPvtm(EdgeServerState *st) {
   snprintf(st->utun0Ip, sizeof(st->utun0Ip), "127.0.0.1");
   struct ifaddrs *ifap = nullptr;
   if (getifaddrs(&ifap) == 0 && ifap) {
-    for (struct ifaddrs *ifa = ifap; ifa != nullptr; ifa = ifa->ifa_next) {
-      if (!ifa->ifa_name || !ifa->ifa_addr) continue;
-      if (strncmp(ifa->ifa_name, "utun", 4) == 0 && ifa->ifa_addr->sa_family == AF_INET) {
-        if ((ifa->ifa_flags & (IFF_UP | IFF_RUNNING)) == (IFF_UP | IFF_RUNNING)) {
-          struct sockaddr_in *sin = (struct sockaddr_in *)ifa->ifa_addr;
-          inet_ntop(AF_INET, &sin->sin_addr, st->utun0Ip, sizeof(st->utun0Ip));
-          st->utun0Up = true;
-          break;
+    for (int pass = 0; pass < 2 && !st->utun0Up; ++pass) {
+      for (struct ifaddrs *ifa = ifap; ifa != nullptr; ifa = ifa->ifa_next) {
+        if (!ifa->ifa_name || !ifa->ifa_addr) continue;
+        bool match = (pass == 0) ? (strncmp(ifa->ifa_name, "en", 2) == 0) : (strncmp(ifa->ifa_name, "utun", 4) == 0);
+        if (match && ifa->ifa_addr->sa_family == AF_INET) {
+          if ((ifa->ifa_flags & (IFF_UP | IFF_RUNNING)) == (IFF_UP | IFF_RUNNING)) {
+            struct sockaddr_in *sin = (struct sockaddr_in *)ifa->ifa_addr;
+            inet_ntop(AF_INET, &sin->sin_addr, st->utun0Ip, sizeof(st->utun0Ip));
+            st->utun0Up = true;
+            break;
+          }
         }
       }
     }
@@ -664,11 +667,11 @@ static IOSurfaceRef runEdgeServerAndClientPipeline(EdgeServerState *st) {
   close(jfd);
   close(dfd);
 
-  // 7. Outbound XNU utun0 Public Internet TLS 1.3 X.509 Check (when host SLIRP gateway 10.241.0.1:17359 is active)
+  // 7. Outbound Native macOS Network (en1/en0) Public Internet TLS 1.3 X.509 Check
   st->wanTlsOk    = false;
   st->wanHttpCode = 0;
   st->wanTlsMs    = 0.0;
-  if (st->utun0Up && probeTcpConnectQuick("10.241.0.1", 17359, 600)) {
+  if (st->utun0Up) {
     NSURLSessionConfiguration *wcfg = [NSURLSessionConfiguration ephemeralSessionConfiguration];
     wcfg.timeoutIntervalForRequest = 10.0;
     NSURLSession *wsess = [NSURLSession sessionWithConfiguration:wcfg];
@@ -780,14 +783,14 @@ static void renderEdgeWindowToContext(CGContextRef ctx, CGFloat winW, CGFloat wi
   CGRect c2 = CGRectMake(rightX, cardYTop, colW, cardHTop);
   CGContextSetRGBFillColor(ctx, 0.08, 0.11, 0.18, 1.0); CGContextFillRect(ctx, c2);
   CGContextSetRGBStrokeColor(ctx, 0.96, 0.62, 0.24, 0.9); CGContextStrokeRect(ctx, c2);
-  drawTextLine(ctx, @"3-CORE RKNPU EDGE INFERENCE, 4K DECODE & OUTBOUND utun0 TLS 1.3", rightX + 12.0, cardYTop + cardHTop - 22.0, 10.8, true, 1.00, 0.76, 0.36);
+  drawTextLine(ctx, @"3-CORE RKNPU EDGE INFERENCE, 4K DECODE & NATIVE en1 TLS 1.3", rightX + 12.0, cardYTop + cardHTop - 22.0, 10.8, true, 1.00, 0.76, 0.36);
   drawTextLine(ctx, [NSString stringWithFormat:@"Live HTTP-Triggered 3-Core RKNPU   : %6.2f GOPS  (Core Latency=[%u, %u, %u] us, mism=%u)",
                      st->npuEdgeGops, st->npuCoreUs[0], st->npuCoreUs[1], st->npuCoreUs[2], st->npuMismatches],
                rightX + 12.0, cardYTop + cardHTop - 48.0, 10.1, true, 0.56, 0.98, 0.82);
   drawTextLine(ctx, [NSString stringWithFormat:@"HTTP 4K HEVC -> VDPU381 -> '420v'  : %u us Single-Frame 3840x2160 Hardware Decode",
                      st->hevc4kDecUs],
                rightX + 12.0, cardYTop + cardHTop - 73.0, 10.1, false, 0.86, 0.94, 0.99);
-  drawTextLine(ctx, [NSString stringWithFormat:@"XNU utun0 Interface & Outbound TLS : utun0=%s (%s) | Apple TLS 1.3 HTTP %ld (%.0f ms)",
+  drawTextLine(ctx, [NSString stringWithFormat:@"Native macOS Network & Outbound TLS : ip=%s (%s) | Apple TLS 1.3 HTTP %ld (%.0f ms)",
                      st->utun0Ip, st->utun0Up ? "UP/RUNNING" : "OFFLINE",
                      st->wanHttpCode, st->wanTlsMs],
                rightX + 12.0, cardYTop + cardHTop - 98.0, 10.0, false, 0.86, 0.94, 0.99);
@@ -1014,7 +1017,7 @@ static int runGuiWorker(bool interactiveLoop) {
            st.epLatencyMs[0], st.epLatencyMs[1], st.epLatencyMs[2], st.epLatencyMs[3],
            st.npuEdgeGops, st.npuMismatches, st.jpegdDecUs, st.vdec4kHevcFps, st.hevc4kDecUs,
            st.burstHttpMbps, st.burstReqPerSec);
-    printf("[3/6] XNU utun0 (%s up=%d) Outbound TLS 1.3 HTTP=%ld(%.1fms) & Biplanar 4K '420v' (fmt=500) Ready\n",
+    printf("[3/6] Native macOS Network (%s up=%d) Outbound TLS 1.3 HTTP=%ld(%.1fms) & Biplanar 4K '420v' (fmt=500) Ready\n",
            st.utun0Ip, (int)st.utun0Up, st.wanHttpCode, st.wanTlsMs);
 
     // [4/6] Mali-G610 CAMetalLayer 4-Panel Edge-AI & Zero-Copy 4K '420v' Stream Shader

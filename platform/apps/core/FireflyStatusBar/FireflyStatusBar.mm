@@ -533,7 +533,7 @@ static void setDeviceMuted(AudioDeviceID dev, AudioObjectPropertyScope scope, bo
   (void)timer;
   NSString *barTitle = @"Wi-Fi Off";
   NSString *wifiHdr  = @"Wi-Fi: Disconnected";
-  NSString *wifiSub  = @"  utun1 offline (802.11ac RTL8821CU)";
+  NSString *wifiSub  = @"  en1 offline (802.11ac RTL8821CU)";
 
   NSData *staData = [NSData dataWithContentsOfFile:@"/private/var/run/firefly-wifi-sta.json"];
   if (staData) {
@@ -548,7 +548,7 @@ static void setDeviceMuted(AudioDeviceID dev, AudioObjectPropertyScope scope, bo
         NSNumber *ch   = sj[@"channel"] ?: @0;
         NSNumber *rssi = sj[@"rssi_dbm"] ?: @0;
         NSString *ip   = sj[@"ip"] ?: @"-";
-        NSString *ifn  = sj[@"ifname"] ?: @"utun1";
+        NSString *ifn  = sj[@"ifname"] ?: @"en1";
         NSNumber *rxk  = sj[@"rx_kbps"] ?: @0;
         NSNumber *txk  = sj[@"tx_kbps"] ?: @0;
         NSString *bTag = [band hasPrefix:@"5"] ? @"5G" : @"2.4G";

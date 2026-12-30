@@ -966,7 +966,7 @@ static void renderFullWirelessWindowToContext(CGContextRef ctx, CGFloat winW, CG
       if ([stStr isEqualToString:@"connected"]) {
         NSString *ipShow = st->privacyMaskNeighbors ? @"LAN-DHCP" : (sj[@"ip"] ?: @"-");
         staBadge = [NSString stringWithFormat:@"STA ONLINE (%@ %@ %@MHz ch%@ %@ dBm ip=%@ rx=%@ tx=%@kbps err=%@)",
-                    sj[@"ifname"] ?: @"utun", sj[@"band"] ?: @"5GHz", sj[@"bw_mhz"] ?: @80,
+                    sj[@"ifname"] ?: @"en1", sj[@"band"] ?: @"5GHz", sj[@"bw_mhz"] ?: @80,
                     sj[@"channel"] ?: @0, sj[@"rssi_dbm"] ?: @0, ipShow,
                     sj[@"rx_kbps"] ?: @0, sj[@"tx_kbps"] ?: @0, sj[@"tx_errs"] ?: @0];
       }
@@ -1159,7 +1159,7 @@ static bool loadLiveStaStatusIntoState(WirelessDashboardState *st) {
   st->staOnline = [stStr isEqualToString:@"connected"];
   NSString *sSsid = [sj[@"ssid"] isKindOfClass:[NSString class]] ? sj[@"ssid"] : @"";
   NSString *sIp   = [sj[@"ip"] isKindOfClass:[NSString class]] ? sj[@"ip"] : @"";
-  NSString *sIf   = [sj[@"ifname"] isKindOfClass:[NSString class]] ? sj[@"ifname"] : @"utun1";
+  NSString *sIf   = [sj[@"ifname"] isKindOfClass:[NSString class]] ? sj[@"ifname"] : @"en1";
   NSString *sBand = [sj[@"band"] isKindOfClass:[NSString class]] ? sj[@"band"] : @"5GHz";
   snprintf(st->staSsid, sizeof(st->staSsid), "%s", sSsid.UTF8String);
   snprintf(st->staIp, sizeof(st->staIp), "%s", sIp.UTF8String);
