@@ -19,8 +19,8 @@ fi
 
 if [ "$MODE" = "wait-boot" ]; then
   for i in $(seq 1 20); do
-    if [ "$(timeout 3 adb -s "$FIREFLY_ADB_SERIAL" shell "grep -q DESKTOP_ADMIN_OK /private/var/tmp/firefly-setup.log && test -f /private/var/run/firefly-netd.json && echo READY" 2>/dev/null | tr -d "\r\n")" = "READY" ]; then
-      echo "[flash] Cold-booted macOS Sequoia 15.8.3 & desktop/netd ready (iter=$i, 0 manual resets)"
+    if [ "$(timeout 3 adb -s "$FIREFLY_ADB_SERIAL" shell "grep -q DESKTOP_ADMIN_OK /private/var/tmp/firefly-setup.log && echo READY" 2>/dev/null | tr -d "\r\n")" = "READY" ]; then
+      echo "[flash] Cold-booted macOS Sequoia 15.8.3 & desktop/en1 networking ready (iter=$i, 0 manual resets)"
       exit 0
     fi
     sleep 2

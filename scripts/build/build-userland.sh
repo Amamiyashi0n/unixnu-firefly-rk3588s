@@ -409,9 +409,9 @@ if "desktop/setup.sh" in setup_map:
     for bname in STANDALONE_BINS:
         block_lines.append(f"/bin/ln -sf /Library/GPUBundles/NativeMaliMetal.bundle/Contents/MacOS/{bname} /usr/local/bin/{bname}")
     block_lines.extend([
-        "/bin/cp -X -f /Library/GPUBundles/NativeMaliMetal.bundle/Contents/Resources/org.unixnu.firefly.netd.plist /Library/LaunchDaemons/org.unixnu.firefly.netd.plist 2>/dev/null || true",
-        "/usr/sbin/chown root:wheel /Library/LaunchDaemons/org.unixnu.firefly.netd.plist 2>/dev/null || true",
-        "/bin/chmod 0644 /Library/LaunchDaemons/org.unixnu.firefly.netd.plist 2>/dev/null || true",
+        "/bin/launchctl bootout system/org.unixnu.firefly.netd 2>/dev/null || true",
+        "/bin/rm -f /Library/LaunchDaemons/org.unixnu.firefly.netd.plist /private/var/run/firefly-netd.json /private/var/run/firefly-netd.dns 2>/dev/null || true",
+        "/usr/bin/killall -TERM firefly-netd 2>/dev/null || true",
         "/bin/cp -X -f /Library/GPUBundles/NativeMaliMetal.bundle/Contents/Resources/org.unixnu.firefly.wifista.plist /Library/LaunchDaemons/org.unixnu.firefly.wifista.plist 2>/dev/null || true",
         "/usr/sbin/chown root:wheel /Library/LaunchDaemons/org.unixnu.firefly.wifista.plist 2>/dev/null || true",
         "/bin/chmod 0644 /Library/LaunchDaemons/org.unixnu.firefly.wifista.plist 2>/dev/null || true",
@@ -425,9 +425,6 @@ if "desktop/setup.sh" in setup_map:
         "/bin/cp -X -f /Library/GPUBundles/NativeMaliMetal.bundle/Contents/Resources/org.unixnu.firefly.statusbar.plist /Library/LaunchAgents/org.unixnu.firefly.statusbar.plist 2>/dev/null || true",
         "/usr/sbin/chown root:wheel /Library/LaunchAgents/org.unixnu.firefly.statusbar.plist 2>/dev/null || true",
         "/bin/chmod 0644 /Library/LaunchAgents/org.unixnu.firefly.statusbar.plist 2>/dev/null || true",
-        "if ! /bin/ps ax -o comm= | /usr/bin/grep -q 'firefly-netd'; then",
-        "  /Library/GPUBundles/NativeMaliMetal.bundle/Contents/MacOS/firefly-netd >/private/var/tmp/firefly-netd.log 2>&1 </dev/null &",
-        "fi",
         "/bin/launchctl bootstrap system /Library/LaunchDaemons/org.unixnu.firefly.wifixpcstub.plist 2>/dev/null || true",
         "/bin/launchctl bootstrap system /Library/LaunchDaemons/org.unixnu.firefly.wifista.plist 2>/dev/null || (",
         "  if [ -f /private/etc/firefly-wifi.conf ] && ! /bin/ps ax -o comm= | /usr/bin/grep -q 'firefly-wifi-sta'; then",

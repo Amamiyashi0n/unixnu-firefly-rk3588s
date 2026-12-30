@@ -12,8 +12,25 @@
 #include <kern/thread.h>
 #include <pexpert/pexpert.h>
 #include <sys/systm.h>
+#undef BSD_KERNEL_PRIVATE
+#undef XNU_KERNEL_PRIVATE
+#include <net/ethernet.h>
+#include <net/if.h>
+#include <net/if_media.h>
+#include <net/if_ether.h>
+#include <net/kpi_interface.h>
+#include <net/if_types.h>
+#include <sys/mbuf.h>
+#include <sys/sockio.h>
+#include <sys/kern_event.h>
 
 extern "C" {
+#ifndef DLT_EN10MB
+#define DLT_EN10MB 1
+#endif
+errno_t bpf_attach(ifnet_t interface, u_int32_t data_link_type, u_int32_t header_length,
+                   void *send_func, void *tap_func);
+int dlil_post_complete_msg(ifnet_t ifp, struct kev_msg *event);
 struct proc;
 struct uio;
 typedef int open_close_fcn_t(dev_t dev, int flags, int devtype, struct proc *p);
@@ -63,6 +80,11 @@ const char __attribute__((section("__DATA_CONST,__const"))) kWlStrThrd[]  = "rk3
 const char __attribute__((section("__DATA_CONST,__const"))) kWlStrReg[]   = "rk3588-wireless: /dev/rkwireless registered (major=%d, lazy OHCI1 dynamic low4g WC armed)\n";
 const char __attribute__((section("__DATA_CONST,__const"))) kWlStrFail[]  = "rk3588-wireless: failed to map OHCI1 @ 0xfc8c0000 or allocate dynamic low4g DMA\n";
 const char __attribute__((section("__DATA_CONST,__const"))) kWlStrProbe[] = "rk3588-wireless: RTL8821CU %04x:%04x @ OHCI1 addr=%u ifaces=%u bt_ep=[0x%02x,0x%02x,0x%02x] wl_ep=[in:0x%02x,out:%u:0x%02x/0x%02x]\n";
+const char __attribute__((section("__DATA_CONST,__const"))) kWlStrIfEn[]  = "en";
+const char __attribute__((section("__DATA_CONST,__const"))) kWlStrIfFmt[] = "en%u";
+const char __attribute__((section("__DATA_CONST,__const"))) kWlStrEthAtt[] = "rk3588-wireless: attached native L2 %s (mac=%02x:%02x:%02x:%02x:%02x:%02x mtu=%u)\n";
+const char __attribute__((section("__DATA_CONST,__const"))) kWlStrEthErr[] = "rk3588-wireless: ifnet attach failed (%d)\n";
+const uint8_t __attribute__((section("__DATA_CONST,__const"))) kWlBcast[6] = { 0xff, 0xff, 0xff, 0xff, 0xff, 0xff };
 const char __attribute__((section("__DATA_CONST,__const"))) kWlStrFmt[]   = "ready=%u usb=%04x:%04x@%u ifaces=%u ctrl=%u pipe=%u err=%u bt=[ready:%u,rom:%u,fw:0x%04x_%04x,bd:%02x:%02x:%02x:%02x:%02x:%02x,ble_adv:%u,rssi:%d] wifi=[ready:%u,chip:0x%x,mcufw:0x%04x,fw:v%u.%u,mac:%02x:%02x:%02x:%02x:%02x:%02x,xtal:0x%02x,therm:0x%02x]";
 
 constexpr uint64_t kEhci1Phys       = 0xfc880000ULL;
@@ -157,6 +179,311 @@ constexpr uint8_t  kFastBulkEps[3] = { 0x84u, 0x05u, 0x08u };
 uint8_t            gToggleIn[16]  = {};
 uint8_t            gToggleOut[16] = {};
 FireflyWlInfo      gInfo          = {};
+
+// Native macOS L2 Ethernet ifnet (en1) bridged to userspace 802.11/CCMP STA engine
+constexpr uint32_t kEthTxSlots = 256u;
+struct EthTxSlot {
+  uint16_t len;
+  uint8_t  data[FIREFLY_WL_ETH_MAX_FRAME];
+};
+
+IOLock            *gEthLock      = nullptr;
+ifnet_t            gEthIfp       = nullptr;
+uint16_t           gEthUnit      = 1u;
+uint8_t            gEthMac[6]    = {};
+volatile uint32_t  gEthLinkUp    = 0u;
+volatile uint32_t  gEthSpeedMbps = 0u;
+bpf_packet_func    gEthBpfTap    = nullptr;
+bpf_tap_mode       gEthBpfMode   = 0;
+EthTxSlot         *gEthTxRing    = nullptr;
+uint32_t           gEthTxHead    = 0u;
+uint32_t           gEthTxTail    = 0u;
+int                gEthTxChan    = 0;
+
+void wlPostLinkEvent(ifnet_t ifp, bool up) {
+  struct kev_msg ev;
+  struct net_event_data nd;
+  bzero(&ev, sizeof(ev));
+  bzero(&nd, sizeof(nd));
+  nd.if_family = ifnet_family(ifp);
+  nd.if_unit   = ifnet_unit(ifp);
+  snprintf(nd.if_name, sizeof(nd.if_name), "%s", ifnet_name(ifp));
+  ev.vendor_code       = KEV_VENDOR_APPLE;
+  ev.kev_class         = KEV_NETWORK_CLASS;
+  ev.kev_subclass      = KEV_DL_SUBCLASS;
+  ev.event_code        = up ? KEV_DL_LINK_ON : KEV_DL_LINK_OFF;
+  ev.dv[0].data_ptr    = &nd;
+  ev.dv[0].data_length = sizeof(nd);
+  (void)dlil_post_complete_msg(ifp, &ev);
+}
+
+errno_t wlIfOutput(ifnet_t ifp, mbuf_t m) {
+  if (!m) return 0;
+  const size_t len = mbuf_pkthdr_len(m);
+  if (len >= 14u && len <= FIREFLY_WL_ETH_MAX_FRAME && gEthLock && gEthTxRing &&
+      __atomic_load_n(&gEthLinkUp, __ATOMIC_ACQUIRE)) {
+    if (gEthBpfTap && (gEthBpfMode & BPF_MODE_OUTPUT)) {
+      gEthBpfTap(ifp, m);
+    }
+    IOLockLock(gEthLock);
+    const uint32_t next = (gEthTxHead + 1u) & (kEthTxSlots - 1u);
+    if (next != gEthTxTail) {
+      EthTxSlot *sl = &gEthTxRing[gEthTxHead];
+      sl->len = static_cast<uint16_t>(len);
+      mbuf_copydata(m, 0, len, sl->data);
+      gEthTxHead = next;
+      ifnet_stat_increment_out(ifp, 1, static_cast<uint32_t>(len), 0);
+      IOLockUnlock(gEthLock);
+      IOLockWakeup(gEthLock, &gEthTxChan, true);
+    } else {
+      ifnet_stat_increment_out(ifp, 0, 0, 1);
+      IOLockUnlock(gEthLock);
+    }
+  }
+  mbuf_freem(m);
+  return 0;
+}
+
+errno_t wlIfIoctl(ifnet_t ifp, unsigned long cmd, void *data) {
+  if (cmd == SIOCGIFMEDIA) {
+    auto *mr = static_cast<struct ifmediareq *>(data);
+    const bool up = (__atomic_load_n(&gEthLinkUp, __ATOMIC_ACQUIRE) != 0u);
+    const uint32_t spd = __atomic_load_n(&gEthSpeedMbps, __ATOMIC_RELAXED);
+    uint32_t active = IFM_ETHER | IFM_FDX | ((spd >= 200u) ? IFM_1000_T : IFM_100_TX);
+    mr->ifm_current = IFM_ETHER | IFM_AUTO;
+    mr->ifm_mask    = 0;
+    mr->ifm_status  = IFM_AVALID | (up ? IFM_ACTIVE : 0);
+    mr->ifm_active  = up ? active : (IFM_ETHER | IFM_NONE);
+    mr->ifm_count   = 1;
+    return 0;
+  }
+  if (cmd == SIOCSIFFLAGS || cmd == SIOCSIFMTU || cmd == SIOCADDMULTI ||
+      cmd == SIOCDELMULTI || cmd == SIOCSIFADDR || cmd == SIOCSIFMEDIA) {
+    return 0;
+  }
+  return ether_ioctl(ifp, static_cast<uint32_t>(cmd), data);
+}
+
+errno_t wlSetBpfTap(ifnet_t, bpf_tap_mode mode, bpf_packet_func cb) {
+  gEthBpfTap  = mode ? cb : nullptr;
+  gEthBpfMode = mode;
+  return 0;
+}
+
+void wlIfEventStub(ifnet_t, const struct kev_msg *) {}
+
+void wlDeliverRxFrame(const uint8_t *frame, uint32_t len) {
+  if (!gEthIfp || len < 14u || len > FIREFLY_WL_ETH_MAX_FRAME) return;
+  constexpr size_t kAlign = 2u;
+  mbuf_t m = nullptr;
+  if (mbuf_allocpacket(MBUF_DONTWAIT, len + kAlign, nullptr, &m) || !m) return;
+  uint32_t done = 0u;
+  bool first = true;
+  for (mbuf_t n = m; n && done < len; n = mbuf_next(n)) {
+    size_t room = mbuf_maxlen(n) - mbuf_leadingspace(n);
+    if (first) {
+      if (room < kAlign + 14u) break;
+      mbuf_setdata(n, static_cast<uint8_t *>(mbuf_datastart(n)) + mbuf_leadingspace(n) + kAlign, 0);
+      room -= kAlign;
+      first = false;
+    }
+    uint32_t take = len - done;
+    if (take > room) take = static_cast<uint32_t>(room);
+    memcpy(mbuf_data(n), frame + done, take);
+    mbuf_setlen(n, take);
+    done += take;
+  }
+  if (done != len) {
+    mbuf_freem(m);
+    return;
+  }
+  mbuf_pkthdr_setlen(m, len);
+  mbuf_pkthdr_setrcvif(m, gEthIfp);
+  if (gEthBpfTap && (gEthBpfMode & BPF_MODE_INPUT)) {
+    gEthBpfTap(gEthIfp, m);
+  }
+  mbuf_pkthdr_setheader(m, mbuf_data(m));
+  mbuf_adj(m, 14);
+  if (ifnet_input(gEthIfp, m, nullptr) == 0) {
+    ifnet_stat_increment_in(gEthIfp, 1, len, 0);
+  }
+}
+
+int wlEthAttach(FireflyWlEthAttachReq *req) {
+  if (!req) return 22;
+  if (!gEthLock) gEthLock = IOLockAlloc();
+  if (!gEthLock) return 12;
+  IOLockLock(gEthLock);
+  if (!gEthTxRing) {
+    gEthTxRing = static_cast<EthTxSlot *>(IOMalloc(sizeof(EthTxSlot) * kEthTxSlots));
+    if (!gEthTxRing) {
+      IOLockUnlock(gEthLock);
+      return 12;
+    }
+    gEthTxHead = 0u;
+    gEthTxTail = 0u;
+  }
+  memcpy(gEthMac, req->mac, 6);
+  if (gEthIfp) {
+    (void)ifnet_set_lladdr(gEthIfp, gEthMac, 6);
+    req->unit = gEthUnit;
+    snprintf(req->ifname, sizeof(req->ifname), kWlStrIfFmt, gEthUnit);
+    IOLockUnlock(gEthLock);
+    return 0;
+  }
+  const uint16_t unit = req->unit ? req->unit : 1u;
+  const uint32_t mtu  = (req->mtu >= 576u && req->mtu <= 1500u) ? req->mtu : 1500u;
+  IOLockUnlock(gEthLock);
+
+  struct ifnet_init_eparams ep;
+  bzero(&ep, sizeof(ep));
+  ep.ver            = IFNET_INIT_CURRENT_VERSION;
+  ep.len            = sizeof(ep);
+  ep.flags          = IFNET_INIT_LEGACY | IFNET_INIT_NX_NOAUTO;
+  ep.name           = kWlStrIfEn;
+  ep.unit           = unit;
+  ep.family         = IFNET_FAMILY_ETHERNET;
+  ep.subfamily      = IFNET_SUBFAMILY_ANY;
+  ep.type           = IFT_ETHER;
+  ep.output         = wlIfOutput;
+  ep.demux          = ether_demux;
+  ep.add_proto      = ether_add_proto;
+  ep.del_proto      = ether_del_proto;
+  ep.check_multi    = ether_check_multi;
+  ep.framer         = ether_frameout;
+  ep.ioctl          = wlIfIoctl;
+  ep.event          = wlIfEventStub;
+  ep.set_bpf_tap    = wlSetBpfTap;
+  ep.broadcast_addr = kWlBcast;
+  ep.broadcast_len  = 6;
+
+  ifnet_t ifp = nullptr;
+  errno_t e = ifnet_allocate_extended(&ep, &ifp);
+  if (e || !ifp) {
+    printf(kWlStrEthErr, e);
+    return e ? e : 12;
+  }
+  ifnet_set_mtu(ifp, mtu);
+  ifnet_set_flags(ifp, IFF_BROADCAST | IFF_SIMPLEX | IFF_MULTICAST | IFF_UP, 0xffff);
+  ifnet_set_baudrate(ifp, 150000000ULL);
+  ifnet_set_hdrlen(ifp, 14);
+  ifnet_set_addrlen(ifp, 6);
+  ifnet_set_eflags(ifp, IFEF_ENQUEUE_MULTI, IFEF_ENQUEUE_MULTI);
+  e = ifnet_attach(ifp, nullptr);
+  if (e) {
+    printf(kWlStrEthErr, e);
+    ifnet_release(ifp);
+    return e;
+  }
+  ifnet_set_lladdr(ifp, gEthMac, 6);
+  bpf_attach(ifp, DLT_EN10MB, 14, nullptr, nullptr);
+
+  IOLockLock(gEthLock);
+  gEthIfp  = ifp;
+  gEthUnit = static_cast<uint16_t>(ifnet_unit(ifp));
+  IOLockUnlock(gEthLock);
+
+  req->unit = gEthUnit;
+  snprintf(req->ifname, sizeof(req->ifname), kWlStrIfFmt, gEthUnit);
+  printf(kWlStrEthAtt, req->ifname, gEthMac[0], gEthMac[1], gEthMac[2],
+         gEthMac[3], gEthMac[4], gEthMac[5], mtu);
+  return 0;
+}
+
+int wlEthSetLink(const FireflyWlEthLinkReq *req) {
+  if (!req || !gEthIfp) return 6;
+  const bool up = (req->up != 0u);
+  const uint32_t spd = req->speed_mbps ? req->speed_mbps : 150u;
+  __atomic_store_n(&gEthSpeedMbps, up ? spd : 0u, __ATOMIC_RELEASE);
+  __atomic_store_n(&gEthLinkUp, up ? 1u : 0u, __ATOMIC_RELEASE);
+  if (gEthLock) {
+    IOLockLock(gEthLock);
+    if (!up) {
+      gEthTxHead = 0u;
+      gEthTxTail = 0u;
+    }
+    IOLockUnlock(gEthLock);
+    IOLockWakeup(gEthLock, &gEthTxChan, false);
+  }
+  if (up) {
+    ifnet_set_baudrate(gEthIfp, static_cast<uint64_t>(spd) * 1000000ULL);
+    ifnet_set_flags(gEthIfp, IFF_UP | IFF_RUNNING, IFF_UP | IFF_RUNNING);
+  } else {
+    ifnet_set_flags(gEthIfp, 0, IFF_RUNNING);
+  }
+  ifnet_touch_lastchange(gEthIfp);
+  wlPostLinkEvent(gEthIfp, up);
+  return 0;
+}
+
+int wlEthTxDeq(FireflyWlEthBatchReq *req) {
+  if (!req || !req->user_buf || req->buf_len < 16u || !gEthLock || !gEthTxRing) return 22;
+  uint32_t maxF = req->max_frames ? req->max_frames : 32u;
+  if (maxF > FIREFLY_WL_ETH_BATCH_MAX) maxF = FIREFLY_WL_ETH_BATCH_MAX;
+  uint32_t tmo = req->timeout_ms;
+  if (tmo > 500u) tmo = 500u;
+
+  IOLockLock(gEthLock);
+  if (gEthTxTail == gEthTxHead && tmo > 0u) {
+    uint64_t deadline = 0;
+    clock_interval_to_deadline(tmo, kMillisecondScale, &deadline);
+    (void)IOLockSleepDeadline(gEthLock, &gEthTxChan, deadline, THREAD_ABORTSAFE);
+  }
+  uint32_t outF = 0u, outB = 0u;
+  uint8_t kframe[2u + FIREFLY_WL_ETH_MAX_FRAME];
+  while (outF < maxF && gEthTxTail != gEthTxHead) {
+    const EthTxSlot *sl = &gEthTxRing[gEthTxTail];
+    const uint16_t flen = sl->len;
+    if (flen < 14u || flen > FIREFLY_WL_ETH_MAX_FRAME) {
+      gEthTxTail = (gEthTxTail + 1u) & (kEthTxSlots - 1u);
+      continue;
+    }
+    const uint32_t recLen = 2u + static_cast<uint32_t>(flen);
+    if (outB + recLen > req->buf_len) break;
+    kframe[0] = static_cast<uint8_t>(flen & 0xffu);
+    kframe[1] = static_cast<uint8_t>((flen >> 8) & 0xffu);
+    memcpy(kframe + 2, sl->data, flen);
+    gEthTxTail = (gEthTxTail + 1u) & (kEthTxSlots - 1u);
+    IOLockUnlock(gEthLock);
+    int cr = copyout(kframe, req->user_buf + outB, recLen);
+    if (cr != 0) {
+      req->out_frames = outF;
+      req->out_bytes  = outB;
+      return cr;
+    }
+    outB += recLen;
+    outF++;
+    IOLockLock(gEthLock);
+  }
+  IOLockUnlock(gEthLock);
+  req->out_frames = outF;
+  req->out_bytes  = outB;
+  return 0;
+}
+
+int wlEthRxEnq(FireflyWlEthBatchReq *req) {
+  if (!req || !req->user_buf || !gEthIfp) return 6;
+  uint32_t maxF = req->max_frames;
+  if (maxF > FIREFLY_WL_ETH_BATCH_MAX) maxF = FIREFLY_WL_ETH_BATCH_MAX;
+  if (req->buf_len > FIREFLY_WL_ETH_BATCH_BUF) return 22;
+  uint32_t off = 0u, doneF = 0u;
+  uint8_t kframe[FIREFLY_WL_ETH_MAX_FRAME];
+  while (doneF < maxF && off + 2u <= req->buf_len) {
+    uint16_t flen = 0u;
+    int cr = copyin(req->user_buf + off, &flen, 2u);
+    if (cr != 0) return cr;
+    off += 2u;
+    if (flen < 14u || flen > FIREFLY_WL_ETH_MAX_FRAME || off + flen > req->buf_len) break;
+    cr = copyin(req->user_buf + off, kframe, flen);
+    if (cr != 0) return cr;
+    off += flen;
+    wlDeliverRxFrame(kframe, flen);
+    doneF++;
+  }
+  req->out_frames = doneF;
+  req->out_bytes  = off;
+  return 0;
+}
 
 inline uint32_t rd32(volatile uint32_t *base, uint32_t off) {
   uint32_t v = base[off / 4u];
@@ -1378,6 +1705,18 @@ int rkwlIoctl(dev_t, unsigned long cmd, char *data, int, struct proc *) {
     req->status     = st;
     IOLockUnlock(gMutex);
     return rc;
+  }
+  if (cmd == FIREFLY_WL_IOC_ETH_ATTACH) {
+    return wlEthAttach(reinterpret_cast<FireflyWlEthAttachReq *>(data));
+  }
+  if (cmd == FIREFLY_WL_IOC_ETH_LINK) {
+    return wlEthSetLink(reinterpret_cast<const FireflyWlEthLinkReq *>(data));
+  }
+  if (cmd == FIREFLY_WL_IOC_ETH_TX_DEQ) {
+    return wlEthTxDeq(reinterpret_cast<FireflyWlEthBatchReq *>(data));
+  }
+  if (cmd == FIREFLY_WL_IOC_ETH_RX_ENQ) {
+    return wlEthRxEnq(reinterpret_cast<FireflyWlEthBatchReq *>(data));
   }
   return 25; // ENOTTY
 }

@@ -112,16 +112,44 @@ typedef struct FireflyWlPipePtrReq {
 } FireflyWlPipePtrReq;
 
 #define FIREFLY_WL_MAX_PIPE16_BYTES 16384u
+#define FIREFLY_WL_ETH_MAX_FRAME    1522u
+#define FIREFLY_WL_ETH_BATCH_MAX    64u
+#define FIREFLY_WL_ETH_BATCH_BUF    32768u
 
-#define FIREFLY_WL_IOC_INFO      (0x40000000UL | ((sizeof(FireflyWlInfo) & 0x1fffUL) << 16) | ('W' << 8) | 1UL)
-#define FIREFLY_WL_IOC_CTRL      (0xc0000000UL | ((sizeof(FireflyWlCtrlReq) & 0x1fffUL) << 16) | ('W' << 8) | 2UL)
-#define FIREFLY_WL_IOC_PIPE      (0xc0000000UL | ((sizeof(FireflyWlPipeReq) & 0x1fffUL) << 16) | ('W' << 8) | 3UL)
-#define FIREFLY_WL_IOC_SET_STATE (0x80000000UL | ((sizeof(FireflyWlStateUpdate) & 0x1fffUL) << 16) | ('W' << 8) | 4UL)
-#define FIREFLY_WL_IOC_RESET_TOG (0x20000000UL | ('W' << 8) | 5UL)
-#define FIREFLY_WL_IOC_SET_HS    (0xc0000000UL | ((sizeof(uint32_t) & 0x1fffUL) << 16) | ('W' << 8) | 6UL)
-#define FIREFLY_WL_IOC_PIPE_PTR  (0xc0000000UL | ((sizeof(FireflyWlPipePtrReq) & 0x1fffUL) << 16) | ('W' << 8) | 7UL)
-#define FIREFLY_WL_IOC_RX_STREAM (0xc0000000UL | ((sizeof(uint32_t) & 0x1fffUL) << 16) | ('W' << 8) | 8UL)
-#define FIREFLY_WL_IOC_RX_DEQ    (0xc0000000UL | ((sizeof(FireflyWlPipePtrReq) & 0x1fffUL) << 16) | ('W' << 8) | 9UL)
+typedef struct FireflyWlEthAttachReq {
+  uint8_t  mac[6];           /* in: hardware MAC address */
+  uint16_t unit;             /* in: requested unit (1 -> en1); out: actual unit */
+  uint32_t mtu;              /* in: 0 -> 1500 */
+  char     ifname[16];       /* out: e.g. "en1" */
+} FireflyWlEthAttachReq;
+
+typedef struct FireflyWlEthLinkReq {
+  uint32_t up;               /* in: 1 = link up, 0 = link down */
+  uint32_t speed_mbps;       /* in: negotiated speed in Mbps */
+} FireflyWlEthLinkReq;
+
+typedef struct FireflyWlEthBatchReq {
+  uint64_t user_buf;         /* in: packed [uint16_t len][uint8_t frame[len]] records */
+  uint32_t buf_len;          /* in: buffer capacity (TX_DEQ) or valid bytes (RX_ENQ) */
+  uint32_t max_frames;       /* in: max frames to dequeue (TX_DEQ) or frame count (RX_ENQ) */
+  uint32_t timeout_ms;       /* in: TX_DEQ wait timeout ms (0 = non-blocking) */
+  uint32_t out_frames;       /* out: frames dequeued/injected */
+  uint32_t out_bytes;        /* out: bytes copied */
+} FireflyWlEthBatchReq;
+
+#define FIREFLY_WL_IOC_INFO       (0x40000000UL | ((sizeof(FireflyWlInfo) & 0x1fffUL) << 16) | ('W' << 8) | 1UL)
+#define FIREFLY_WL_IOC_CTRL       (0xc0000000UL | ((sizeof(FireflyWlCtrlReq) & 0x1fffUL) << 16) | ('W' << 8) | 2UL)
+#define FIREFLY_WL_IOC_PIPE       (0xc0000000UL | ((sizeof(FireflyWlPipeReq) & 0x1fffUL) << 16) | ('W' << 8) | 3UL)
+#define FIREFLY_WL_IOC_SET_STATE  (0x80000000UL | ((sizeof(FireflyWlStateUpdate) & 0x1fffUL) << 16) | ('W' << 8) | 4UL)
+#define FIREFLY_WL_IOC_RESET_TOG  (0x20000000UL | ('W' << 8) | 5UL)
+#define FIREFLY_WL_IOC_SET_HS     (0xc0000000UL | ((sizeof(uint32_t) & 0x1fffUL) << 16) | ('W' << 8) | 6UL)
+#define FIREFLY_WL_IOC_PIPE_PTR   (0xc0000000UL | ((sizeof(FireflyWlPipePtrReq) & 0x1fffUL) << 16) | ('W' << 8) | 7UL)
+#define FIREFLY_WL_IOC_RX_STREAM  (0xc0000000UL | ((sizeof(uint32_t) & 0x1fffUL) << 16) | ('W' << 8) | 8UL)
+#define FIREFLY_WL_IOC_RX_DEQ     (0xc0000000UL | ((sizeof(FireflyWlPipePtrReq) & 0x1fffUL) << 16) | ('W' << 8) | 9UL)
+#define FIREFLY_WL_IOC_ETH_ATTACH (0xc0000000UL | ((sizeof(FireflyWlEthAttachReq) & 0x1fffUL) << 16) | ('W' << 8) | 10UL)
+#define FIREFLY_WL_IOC_ETH_LINK   (0x80000000UL | ((sizeof(FireflyWlEthLinkReq) & 0x1fffUL) << 16) | ('W' << 8) | 11UL)
+#define FIREFLY_WL_IOC_ETH_TX_DEQ (0xc0000000UL | ((sizeof(FireflyWlEthBatchReq) & 0x1fffUL) << 16) | ('W' << 8) | 12UL)
+#define FIREFLY_WL_IOC_ETH_RX_ENQ (0xc0000000UL | ((sizeof(FireflyWlEthBatchReq) & 0x1fffUL) << 16) | ('W' << 8) | 13UL)
 
 void firefly_wireless_start(void);
 void firefly_wireless_register_dev(void);
