@@ -506,7 +506,7 @@ static void *btInReaderThread(void *arg) {
                         tag, ep, dbgState, dbgType, dbgCtrl, dbgD0, (unsigned long long)dbgD1);
                 fflush(stderr);
             }
-            usleep(10000);
+            usleep(50000);
             continue;
         }
 
@@ -1311,12 +1311,14 @@ int main(int argc, const char *argv[]) {
             restartForRetry("enumeration incomplete after 35s", 12, YES);
         });
 
-        // Poll endpoints for Port 1 enumeration and continuously (lightweight 25 ms) for Port 2 BT HCI
+        // Poll EP0 every 20 ms during enumeration, then relax to 100 ms once enumerated.
         dispatch_source_t epTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, gCtrlQueue);
         dispatch_source_set_timer(epTimer, dispatch_time(DISPATCH_TIME_NOW, 500LL * NSEC_PER_MSEC),
                                   20LL * NSEC_PER_MSEC, 5LL * NSEC_PER_MSEC);
+        __block int epTick = 0;
         dispatch_source_set_event_handler(epTimer, ^{
-            if (gEndpoints.count) pollEndpoints();
+            epTick++;
+            if (gEndpoints.count && (!gEnumDone || (epTick % 5) == 0)) pollEndpoints();
         });
         dispatch_resume(epTimer);
 
