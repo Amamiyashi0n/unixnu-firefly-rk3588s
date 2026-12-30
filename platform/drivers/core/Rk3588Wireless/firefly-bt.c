@@ -163,6 +163,132 @@ static size_t build_avdtp_discover_l2cap(uint16_t dcid, uint8_t tx_label,
   return 6u;
 }
 
+typedef struct {
+  uint8_t seid;
+  uint8_t in_use;
+  uint8_t media_type; // 0=Audio, 1=Video, 2=Multimedia
+  uint8_t tsep;       // 0=Source, 1=Sink
+} AvdtpSepInfo;
+
+static int parse_avdtp_discover_resp(const uint8_t *l2cap, size_t len,
+                                     AvdtpSepInfo *seps, int max_seps) {
+  // L2CAP hdr(4) + AVDTP hdr(1, type=2 accept) + sig_id(1=0x01) + N * 2-byte SEP entries
+  if (len < 6u || (l2cap[4] & 0x03u) != 0x02u || l2cap[5] != 0x01u) return -1;
+  int cnt = 0;
+  for (size_t pos = 6u; pos + 1u < len && cnt < max_seps; pos += 2u) {
+    seps[cnt].seid       = (uint8_t)((l2cap[pos] >> 2) & 0x3fu);
+    seps[cnt].in_use     = (uint8_t)((l2cap[pos] >> 1) & 0x01u);
+    seps[cnt].media_type = (uint8_t)((l2cap[pos + 1u] >> 4) & 0x0fu);
+    seps[cnt].tsep       = (uint8_t)((l2cap[pos + 1u] >> 3) & 0x01u);
+    cnt++;
+  }
+  return cnt;
+}
+
+static size_t build_avdtp_get_caps_l2cap(uint16_t dcid, uint8_t tx_label, uint8_t acp_seid,
+                                         uint8_t *out, size_t cap) {
+  if (cap < 7u) return 0;
+  wr_le16(out, 3u);
+  wr_le16(out + 2, dcid);
+  out[4] = (uint8_t)((tx_label & 0x0fu) << 4);
+  out[5] = 0x02u; // AVDTP_GET_CAPABILITIES
+  out[6] = (uint8_t)((acp_seid & 0x3fu) << 2);
+  return 7u;
+}
+
+static size_t build_avdtp_set_config_sbc_l2cap(uint16_t dcid, uint8_t tx_label,
+                                               uint8_t acp_seid, uint8_t int_seid,
+                                               uint8_t freq_bit, uint8_t bitpool_max,
+                                               uint8_t *out, size_t cap) {
+  // Service Category: Media Transport(0x01,0) + Media Codec(0x07,6: audio,SBC,freq|mode,blk|sub|alloc,bp_min,bp_max)
+  if (cap < 18u) return 0;
+  wr_le16(out, 14u);
+  wr_le16(out + 2, dcid);
+  out[4]  = (uint8_t)((tx_label & 0x0fu) << 4);
+  out[5]  = 0x03u; // AVDTP_SET_CONFIGURATION
+  out[6]  = (uint8_t)((acp_seid & 0x3fu) << 2);
+  out[7]  = (uint8_t)((int_seid & 0x3fu) << 2);
+  out[8]  = 0x01u; out[9] = 0x00u; // Media Transport
+  out[10] = 0x07u; out[11] = 0x06u; // Media Codec (len=6)
+  out[12] = 0x00u; // Media Type: Audio
+  out[13] = 0x00u; // Codec: SBC
+  out[14] = (uint8_t)(freq_bit | 0x01u); // e.g. 0x20 (44.1kHz) or 0x10 (48kHz) | Joint Stereo
+  out[15] = 0x15u; // 16 blocks (0x10) | 8 subbands (0x04) | Loudness (0x01)
+  out[16] = 2u;    // Min bitpool
+  out[17] = bitpool_max;
+  return 18u;
+}
+
+static size_t build_avdtp_simple_seid_cmd(uint16_t dcid, uint8_t tx_label, uint8_t sig_id,
+                                          uint8_t acp_seid, uint8_t *out, size_t cap) {
+  if (cap < 7u) return 0;
+  wr_le16(out, 3u);
+  wr_le16(out + 2, dcid);
+  out[4] = (uint8_t)((tx_label & 0x0fu) << 4);
+  out[5] = sig_id; // 0x06=OPEN, 0x07=START, 0x08=CLOSE, 0x09=SUSPEND
+  out[6] = (uint8_t)((acp_seid & 0x3fu) << 2);
+  return 7u;
+}
+
+static uint8_t sbc_crc8_header(const uint8_t hdr[2], uint8_t bitpool) {
+  uint8_t crc = 0x0fu;
+  const uint8_t bytes[3] = { hdr[0], hdr[1], bitpool };
+  for (int i = 0; i < 3; ++i) {
+    crc ^= bytes[i];
+    for (int b = 0; b < 8; ++b) {
+      crc = (crc & 0x80u) ? (uint8_t)((crc << 1) ^ 0x1du) : (uint8_t)(crc << 1);
+    }
+  }
+  return crc;
+}
+
+static size_t build_a2dp_rtp_sbc_header(uint16_t seq, uint32_t ts, uint32_t ssrc,
+                                        uint8_t num_frames, uint8_t sbc_hdr1,
+                                        uint8_t bitpool, uint8_t *out, size_t cap) {
+  if (cap < 17u) return 0;
+  out[0] = 0x80u; out[1] = 0x60u; // RTP v2, PT=96 (dynamic)
+  out[2] = (uint8_t)(seq >> 8);   out[3] = (uint8_t)(seq & 0xffu);
+  out[4] = (uint8_t)(ts >> 24);   out[5] = (uint8_t)((ts >> 16) & 0xffu);
+  out[6] = (uint8_t)((ts >> 8) & 0xffu); out[7] = (uint8_t)(ts & 0xffu);
+  out[8] = (uint8_t)(ssrc >> 24); out[9] = (uint8_t)((ssrc >> 16) & 0xffu);
+  out[10] = (uint8_t)((ssrc >> 8) & 0xffu); out[11] = (uint8_t)(ssrc & 0xffu);
+  out[12] = (uint8_t)(num_frames & 0x0fu); // SBC media payload header
+  out[13] = 0x9cu;                // SBC syncword
+  out[14] = sbc_hdr1;             // freq|blocks|mode|alloc|subbands
+  out[15] = bitpool;
+  uint8_t h2[2] = { out[13], out[14] };
+  out[16] = sbc_crc8_header(h2, bitpool);
+  return 17u;
+}
+
+typedef struct {
+  uint8_t kind;     // 1=keyboard, 2=mouse
+  uint8_t mods;     // keyboard modifier byte / mouse buttons
+  int8_t  dx, dy, wheel;
+  uint8_t keys[6];
+} BtHidReport;
+
+static int parse_bt_hid_input_report(const uint8_t *pkt, size_t len, BtHidReport *out) {
+  // BT HID Interrupt framing: 0xA1 (DATA|INPUT), Report ID, payload
+  if (!pkt || !out || len < 5u || pkt[0] != 0xa1u) return -1;
+  memset(out, 0, sizeof(*out));
+  if (pkt[1] == 0x01u && len >= 10u) {
+    out->kind = 1u;
+    out->mods = pkt[2];
+    memcpy(out->keys, pkt + 4, 6);
+    return 0;
+  }
+  if (pkt[1] == 0x02u && len >= 5u) {
+    out->kind = 2u;
+    out->mods = pkt[2];
+    out->dx = (int8_t)pkt[3];
+    out->dy = (int8_t)pkt[4];
+    if (len >= 6u) out->wheel = (int8_t)pkt[5];
+    return 0;
+  }
+  return -1;
+}
+
 static int parse_sdp_search_resp_count(const uint8_t *l2cap, size_t len, uint16_t *tid_out) {
   // L2CAP hdr(4) + SDP PDU(1)=0x03 + tid(2) + param_len(2) + total_cnt(2) + current_cnt(2)
   if (len < 13u || l2cap[4] != 0x03u) return -1;
@@ -744,6 +870,143 @@ static int cmd_pair(int fd, const FireflyWlInfo *wi, const char *addr_str, int t
   return paired ? 0 : 1;
 }
 
+static int l2cap_open_psm(int fd, const FireflyWlInfo *wi, uint16_t handle,
+                          uint16_t psm, uint16_t scid, uint16_t mtu, uint16_t *dcid_out) {
+  uint8_t l2[32];
+  size_t l2n = build_l2cap_conn_req(psm, scid, 1, l2, sizeof(l2));
+  if (l2n == 0 || bt_send_acl(fd, wi->bt_acl_out_ep, handle, l2, l2n) != 0) return -1;
+  uint16_t dcid = 0;
+  int cfg_sent = 0, cfg_done = 0, peer_cfg_done = 0;
+  uint64_t sd = now_us() + 3000000ULL;
+  while (now_us() < sd && !(dcid && cfg_done && peer_cfg_done)) {
+    uint8_t ab[256]; uint16_t act = 0; uint32_t acc = 0;
+    if (wl_pipe(fd, wi->bt_acl_in_ep, 64, ab, 64, 150, &act, &acc) == 0 && act >= 12u) {
+      if (rd_le16(ab + 6) == 0x0001u) {
+        uint8_t code = ab[8], ident = ab[9];
+        if (code == 0x03u && act >= 18u && rd_le16(ab + 16) == 0u) {
+          dcid = rd_le16(ab + 12);
+          if (!cfg_sent) {
+            size_t cn = build_l2cap_config_req(dcid, mtu, 2, l2, sizeof(l2));
+            if (cn > 0) (void)bt_send_acl(fd, wi->bt_acl_out_ep, handle, l2, cn);
+            cfg_sent = 1;
+          }
+        } else if (code == 0x04u && act >= 14u) {
+          uint16_t rcid = dcid ? dcid : rd_le16(ab + 12);
+          size_t rn = build_l2cap_config_resp(rcid, ident, l2, sizeof(l2));
+          if (rn > 0) (void)bt_send_acl(fd, wi->bt_acl_out_ep, handle, l2, rn);
+          peer_cfg_done = 1;
+        } else if (code == 0x05u) {
+          cfg_done = 1;
+        }
+      }
+    }
+  }
+  if (!dcid) return -1;
+  *dcid_out = dcid;
+  return 0;
+}
+
+static int cmd_a2dp_probe(int fd, const FireflyWlInfo *wi, const char *addr_str, int timeout_s) {
+  uint8_t target[6];
+  if (parse_bd(addr_str, target) != 0) return 2;
+  EvtStream st; uint8_t rp[64]; uint32_t rlen = 0;
+  bt_drain(fd, wi->bt_evt_ep, wi->bt_evt_mps, &st);
+  bt_set_event_masks(fd, wi, &st);
+  uint8_t cc[13];
+  memcpy(cc, target, 6);
+  wr_le16(cc + 6, 0xcc18u); cc[8] = 0x01u; cc[9] = 0x00u; wr_le16(cc + 10, 0x0000u); cc[12] = 0x01u;
+  if (bt_cmd_sync(fd, wi->bt_evt_ep, wi->bt_evt_mps, &st, 0x0405u, cc, 13, rp, sizeof(rp), &rlen, 1000) != 0) return 1;
+  uint16_t handle = 0;
+  uint64_t dl = now_us() + (uint64_t)timeout_s * 1000000ULL;
+  while (now_us() < dl) {
+    uint8_t evt[260]; uint32_t elen = 0;
+    if (bt_recv_evt(fd, wi->bt_evt_ep, wi->bt_evt_mps, &st, evt, &elen, 250) != 0) continue;
+    if (evt[0] == 0x03u && elen >= 13u) {
+      if (evt[2] != 0) { fprintf(stderr, "firefly-bt: connect failed 0x%02x\n", evt[2]); return 1; }
+      handle = rd_le16(evt + 3);
+      break;
+    }
+  }
+  if (!handle) return 1;
+  uint16_t dcid = 0;
+  int rc = 1;
+  if (l2cap_open_psm(fd, wi, handle, 0x0019u, 0x0042u, 672u, &dcid) == 0) {
+    uint8_t l2[32];
+    size_t dn = build_avdtp_discover_l2cap(dcid, 1, l2, sizeof(l2));
+    if (dn > 0 && bt_send_acl(fd, wi->bt_acl_out_ep, handle, l2, dn) == 0) {
+      uint64_t rd = now_us() + 2500000ULL;
+      while (now_us() < rd) {
+        uint8_t ab[256]; uint16_t act = 0; uint32_t acc = 0;
+        if (wl_pipe(fd, wi->bt_acl_in_ep, 64, ab, 64, 150, &act, &acc) == 0 && act >= 10u) {
+          AvdtpSepInfo seps[16];
+          int n = parse_avdtp_discover_resp(ab + 4, (size_t)(act - 4u), seps, 16);
+          if (n >= 0) {
+            for (int i = 0; i < n; ++i) {
+              printf("avdtp_sep[%d] seid=%u in_use=%u media=%u role=%s\n",
+                     i, seps[i].seid, seps[i].in_use, seps[i].media_type,
+                     seps[i].tsep ? "SINK" : "SOURCE");
+            }
+            rc = 0;
+            break;
+          }
+        }
+      }
+    }
+  }
+  uint8_t dp[3]; wr_le16(dp, handle); dp[2] = 0x13u;
+  (void)bt_cmd_sync(fd, wi->bt_evt_ep, wi->bt_evt_mps, &st, 0x0406u, dp, 3, rp, sizeof(rp), &rlen, 1000);
+  printf("FIREFLY_BT_A2DP_PROBE rc=%d dcid=0x%04x\n", rc, dcid);
+  return rc;
+}
+
+static int cmd_hid_listen(int fd, const FireflyWlInfo *wi, const char *addr_str, int sec) {
+  uint8_t target[6];
+  if (parse_bd(addr_str, target) != 0) return 2;
+  EvtStream st; uint8_t rp[64]; uint32_t rlen = 0;
+  bt_drain(fd, wi->bt_evt_ep, wi->bt_evt_mps, &st);
+  bt_set_event_masks(fd, wi, &st);
+  uint8_t cc[13];
+  memcpy(cc, target, 6);
+  wr_le16(cc + 6, 0xcc18u); cc[8] = 0x01u; cc[9] = 0x00u; wr_le16(cc + 10, 0x0000u); cc[12] = 0x01u;
+  if (bt_cmd_sync(fd, wi->bt_evt_ep, wi->bt_evt_mps, &st, 0x0405u, cc, 13, rp, sizeof(rp), &rlen, 1000) != 0) return 1;
+  uint16_t handle = 0;
+  uint64_t dl = now_us() + 15000000ULL;
+  while (now_us() < dl) {
+    uint8_t evt[260]; uint32_t elen = 0;
+    if (bt_recv_evt(fd, wi->bt_evt_ep, wi->bt_evt_mps, &st, evt, &elen, 250) != 0) continue;
+    if (evt[0] == 0x03u && elen >= 13u) {
+      if (evt[2] != 0) return 1;
+      handle = rd_le16(evt + 3);
+      break;
+    }
+  }
+  if (!handle) return 1;
+  uint16_t ctl_cid = 0, intr_cid = 0;
+  int reports = 0;
+  if (l2cap_open_psm(fd, wi, handle, 0x0011u, 0x0044u, 672u, &ctl_cid) == 0 &&
+      l2cap_open_psm(fd, wi, handle, 0x0013u, 0x0045u, 672u, &intr_cid) == 0) {
+    uint64_t rd = now_us() + (uint64_t)sec * 1000000ULL;
+    while (now_us() < rd) {
+      uint8_t ab[256]; uint16_t act = 0; uint32_t acc = 0;
+      if (wl_pipe(fd, wi->bt_acl_in_ep, 64, ab, 64, 150, &act, &acc) == 0 && act >= 13u) {
+        BtHidReport rep;
+        if (parse_bt_hid_input_report(ab + 8, (size_t)(act - 8u), &rep) == 0) {
+          reports++;
+          if (rep.kind == 1u) {
+            printf("hid_kbd mods=0x%02x k0=0x%02x k1=0x%02x\n", rep.mods, rep.keys[0], rep.keys[1]);
+          } else {
+            printf("hid_mouse btns=0x%02x dx=%d dy=%d wheel=%d\n", rep.mods, rep.dx, rep.dy, rep.wheel);
+          }
+        }
+      }
+    }
+  }
+  uint8_t dp[3]; wr_le16(dp, handle); dp[2] = 0x13u;
+  (void)bt_cmd_sync(fd, wi->bt_evt_ep, wi->bt_evt_mps, &st, 0x0406u, dp, 3, rp, sizeof(rp), &rlen, 1000);
+  printf("FIREFLY_BT_HID_DONE ctl=0x%04x intr=0x%04x reports=%d\n", ctl_cid, intr_cid, reports);
+  return 0;
+}
+
 static int run_self_test(void) {
   uint8_t bd[6];
   if (parse_bd("02:11:22:33:44:55", bd) != 0) return 1;
@@ -760,12 +1023,25 @@ static int run_self_test(void) {
   if (build_l2cap_config_req(0x0041u, 672u, 2, l2, sizeof(l2)) != 16u || rd_le16(l2 + 14) != 672u) return 7;
   if (build_l2cap_config_resp(0x0041u, 3, l2, sizeof(l2)) != 14u || l2[4] != 0x05u) return 8;
   if (build_avdtp_discover_l2cap(0x0042u, 5, l2, sizeof(l2)) != 6u || l2[5] != 0x01u) return 9;
-  if (build_sdp_uuid_search_l2cap(0x0041u, 1, 0x110bu, l2, sizeof(l2)) != 17u) return 10;
-  if (rd_be16(l2 + 12) != 0x110bu) return 11;
+  const uint8_t av_rsp[] = { 4,0, 0x42,0, 0x52, 0x01, 0x04, 0x08 };
+  AvdtpSepInfo seps[4];
+  if (parse_avdtp_discover_resp(av_rsp, sizeof(av_rsp), seps, 4) != 1 || seps[0].seid != 1 || seps[0].tsep != 1) return 10;
+  if (build_avdtp_get_caps_l2cap(0x0042u, 2, 1, l2, sizeof(l2)) != 7u || l2[6] != 0x04u) return 11;
+  if (build_avdtp_set_config_sbc_l2cap(0x0042u, 3, 1, 1, 0x20u, 53u, l2, sizeof(l2)) != 18u || l2[17] != 53u) return 12;
+  if (build_avdtp_simple_seid_cmd(0x0042u, 4, 0x06u, 1, l2, sizeof(l2)) != 7u) return 13;
+  if (build_avdtp_simple_seid_cmd(0x0042u, 5, 0x07u, 1, l2, sizeof(l2)) != 7u) return 14;
+  if (build_a2dp_rtp_sbc_header(42u, 1024u, 0x12345678u, 7u, 0xbbu, 53u, l2, sizeof(l2)) != 17u || l2[13] != 0x9cu) return 15;
+  const uint8_t kbd[] = { 0xa1, 0x01, 0x02, 0x00, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00 };
+  const uint8_t mse[] = { 0xa1, 0x02, 0x01, 0x05, 0xfb, 0x01 };
+  BtHidReport hr;
+  if (parse_bt_hid_input_report(kbd, sizeof(kbd), &hr) != 0 || hr.kind != 1u || hr.mods != 0x02u || hr.keys[0] != 0x04u) return 16;
+  if (parse_bt_hid_input_report(mse, sizeof(mse), &hr) != 0 || hr.kind != 2u || hr.dx != 5 || hr.dy != -5 || hr.wheel != 1) return 17;
+  if (build_sdp_uuid_search_l2cap(0x0041u, 1, 0x110bu, l2, sizeof(l2)) != 17u) return 18;
+  if (rd_be16(l2 + 12) != 0x110bu) return 19;
   const uint8_t sdp_rsp[] = { 9,0, 0x40,0, 0x03, 0x00,0x01, 0x00,0x04, 0x00,0x02, 0x00,0x02 };
   uint16_t tid = 0;
-  if (parse_sdp_search_resp_count(sdp_rsp, sizeof(sdp_rsp), &tid) != 2 || tid != 1) return 12;
-  printf("FIREFLY_BT_SELFTEST_OK bd=%s eir=%s l2cap=12 cfg=16/14 avdtp=6 sdp=17/resp=2\n", s, name);
+  if (parse_sdp_search_resp_count(sdp_rsp, sizeof(sdp_rsp), &tid) != 2 || tid != 1) return 20;
+  printf("FIREFLY_BT_SELFTEST_OK bd=%s eir=%s l2cap=12 cfg=16/14 avdtp=6/sep=1 sbc_rtp=17 hid=kbd+mse sdp=17/resp=2\n", s, name);
   return 0;
 }
 
@@ -776,6 +1052,8 @@ int main(int argc, char **argv) {
            "  firefly-bt info [--reset]\n"
            "  firefly-bt scan [--classic | --ble | --both] [--sec N]\n"
            "  firefly-bt pair <AA:BB:CC:DD:EE:FF> [--timeout N] [--sdp]\n"
+           "  firefly-bt a2dp-probe <AA:BB:CC:DD:EE:FF> [--timeout N]\n"
+           "  firefly-bt hid-listen <AA:BB:CC:DD:EE:FF> [--sec N]\n"
            "  firefly-bt keys\n");
     return 0;
   }
@@ -815,6 +1093,18 @@ int main(int argc, char **argv) {
       else if (strcmp(argv[i], "--sdp") == 0) do_sdp = 1;
     }
     rc = cmd_pair(fd, &wi, argv[2], timeout_s, do_sdp);
+  } else if (strcmp(argv[1], "a2dp-probe") == 0 && argc >= 3) {
+    int timeout_s = 15;
+    for (int i = 3; i < argc; ++i) {
+      if (strcmp(argv[i], "--timeout") == 0 && i + 1 < argc) timeout_s = atoi(argv[++i]);
+    }
+    rc = cmd_a2dp_probe(fd, &wi, argv[2], timeout_s);
+  } else if (strcmp(argv[1], "hid-listen") == 0 && argc >= 3) {
+    int sec = 10;
+    for (int i = 3; i < argc; ++i) {
+      if (strcmp(argv[i], "--sec") == 0 && i + 1 < argc) sec = atoi(argv[++i]);
+    }
+    rc = cmd_hid_listen(fd, &wi, argv[2], sec);
   } else {
     fprintf(stderr, "firefly-bt: unknown command '%s'\n", argv[1]);
     rc = 2;
