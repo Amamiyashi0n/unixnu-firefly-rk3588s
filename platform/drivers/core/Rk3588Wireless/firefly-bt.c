@@ -937,7 +937,8 @@ static int cmd_pair(int fd, const FireflyWlInfo *wi, const char *addr_str, int t
       uint64_t rd = now_us() + 800000ULL;
       while (now_us() < rd) {
         uint8_t ab[256]; uint16_t act = 0; uint32_t acc = 0;
-        if (wl_pipe(fd, wi->bt_acl_in_ep, 64, ab, 64, 150, &act, &acc) == 0 && act >= 17u) {
+        if (wl_pipe(fd, wi->bt_acl_in_ep, 64, ab, sizeof(ab), 150, &act, &acc) == 0 &&
+            act >= 17u && rd_le16(ab + 6) == 0x0040u) {
           uint16_t tid = 0;
           int c = parse_sdp_search_resp_count(ab + 4, (size_t)(act - 4u), &tid);
           if (c >= 0 && tid == (uint16_t)(i + 1)) { cnt = c; break; }
@@ -1333,7 +1334,15 @@ static int cmd_hid_listen(int fd, const FireflyWlInfo *wi, const char *addr_str,
     uint64_t rd = now_us() + (uint64_t)sec * 1000000ULL;
     while (now_us() < rd) {
       uint8_t ab[256]; uint16_t act = 0; uint32_t acc = 0;
-      if (wl_pipe(fd, wi->bt_acl_in_ep, 64, ab, 64, 150, &act, &acc) == 0 && act >= 13u) {
+      if (wl_pipe(fd, wi->bt_acl_in_ep, 64, ab, sizeof(ab), 150, &act, &acc) == 0 && act >= 12u) {
+        uint16_t cid = rd_le16(ab + 6);
+        if (cid == 0x0001u && ab[8] == 0x08u) {
+          uint8_t er[8]; wr_le16(er, 4u); wr_le16(er + 2, 0x0001u);
+          er[4] = 0x09u; er[5] = ab[9]; wr_le16(er + 6, 0u);
+          (void)bt_send_acl(fd, wi->bt_acl_out_ep, handle, er, 8u);
+          continue;
+        }
+        if (cid != 0x0045u || act < 13u) continue;
         BtHidReport rep;
         if (parse_bt_hid_input_report(ab + 8, (size_t)(act - 8u), &rep) == 0) {
           reports++;

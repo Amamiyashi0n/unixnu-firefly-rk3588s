@@ -749,3 +749,7 @@
     - `l2cap_open_psm()` 校验 `scid` 防多通道串帧、处理 `L2CAP_CONN_RSP Pending (0x0001)` 与拒连快返、响应 `L2CAP_ECHO_REQ (0x08) -> L2CAP_ECHO_RSP (0x09)`。
     - `avdtp_wait_resp()` 与 `cmd_a2dp_probe()` 的 `wl_pipe` 接收缓冲由 `64 B` 升至 `256 B`（防多编码器 `AVDTP_GET_CAPABILITIES` TLV 截断），并限定 `dcid == 0x0042`。
   - **实机验证（`sequoia-probe-492.img`, `sha256=b3c325a2798d670b1758f01e889a393aad55cac2247e05c13fb39c76db7a7b8c`, 已晋升 `sequoia-probe.img` 并 `--keep 1` 回收 `148.00 MiB`）**：`firefly-bt --self-test`（`rtp=13/pkt5=607`）、`sbc-bench`（`31.43x` @ bp=53）、`hid-test`、`scan --ble --sec 2`（`ble=22 ble_reports=133`）、`SPAudioDataType` `4` 设备、`firefly-usb-bench`（`FIREFLY_USB5_E2E_PASS`）、`firefly-net-bench --uid501`（`FIREFLY_NET_BENCH_ALL_6_OF_6_PASSED`, `6.01 Mbps`）全部通过；全 `8/8` `/usr/local/bin/system_profiler` 域于 `2–5 s` 内正常返回。
+
+- **Probe 493 (`v330`, `cmd_pair`/`cmd_hid_listen` scid 过滤、256 B RX 与 HID Echo 保活)**:
+  - **修复（`firefly-bt.c`）**：`cmd_pair()` SDP 响应限定 `scid == 0x0040` 并扩 RX 至 `256 B`；`cmd_hid_listen()` 扩 RX 至 `256 B`、响应 `L2CAP_ECHO_REQ (0x08) -> L2CAP_ECHO_RSP (0x09)` 保活，并限定 interrupt 报文 `scid == 0x0045`。
+  - **实机验证（`sequoia-probe-493.img`, `sha256=269bdacdbb1d27e2253acaa64c20c58282e4b3df3134ad272e3c2bc18f06b821`, 已晋升 `sequoia-probe.img` 并 `--keep 1` 回收 `148.00 MiB`）**：`firefly-bt --self-test`、`sbc-bench`（`31.38x` @ bp=53）、`hid-test`、`scan --ble --sec 2`（`ble=27 ble_reports=118`）、`SPAudioDataType` `4` 设备、`device-verify.sh --quick`（`QUICK_HARDWARE_CHECK_PASSED`, `err=0`, `throttle_steps=0`, `fips20k_pass=1`）全部通过。
