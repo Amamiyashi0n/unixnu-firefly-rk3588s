@@ -1555,6 +1555,24 @@ bool NativeEmmc::findRoot() {
 // goes looking for the SystemOS volume as soon as it has mounted the root, so by then that one
 // must be there. Runs on a thread of its own because settling means waiting for matching
 // that the thread starting the controller would be holding up.
+void tagWholeMediaGpt(IOService *window) {
+  IORegistryIterator *it = IORegistryIterator::iterateOver(window, gIOServicePlane, kIORegistryIterateRecursively);
+  if (!it) return;
+  for (unsigned v = 0; v < 32; ++v) {
+    IORegistryEntry *e = it->getNextObject();
+    if (!e) break;
+    if (!e->metaCast("IOMedia")) continue;
+    IOService *m = static_cast<IOService *>(e);
+    if (m->getProperty("Whole") != kOSBooleanTrue) continue;
+    OSString *c = static_cast<OSString *>(m->getProperty("Content"));
+    if (c && c->getLength()) continue;
+    m->setProperty("Content", "GUID_partition_scheme");
+    m->setProperty("Content Hint", "GUID_partition_scheme");
+    break;
+  }
+  it->release();
+}
+
 void NativeEmmc::publishRoot() {
   for (unsigned position = 0; position < rootPlan.count; ++position) {
     const emmc::RootWindow &window = root.window[rootPlan.order[position]];
@@ -1574,6 +1592,7 @@ void NativeEmmc::publishRoot() {
     }
     __atomic_fetch_add(&native_emmc_root_windows, 1, __ATOMIC_RELAXED);
     unsigned media = settleMedia(device, 20);
+    tagWholeMediaGpt(device);
     IOLog("NativeEmmc: %s settled with %u IOMedia below it, %llu block requests, %llu failures\n", window.name, media,
           ull(native_emmc_block_requests), ull(native_emmc_block_failures));
     mediaBelow(device, true);

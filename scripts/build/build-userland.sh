@@ -410,6 +410,7 @@ if "desktop/setup.sh" in setup_map:
     for bname in STANDALONE_BINS:
         block_lines.append(f"/bin/ln -sf /Library/GPUBundles/NativeMaliMetal.bundle/Contents/MacOS/{bname} /usr/local/bin/{bname}")
     block_lines.append("/bin/ln -sf /Library/GPUBundles/NativeMaliMetal.bundle/Contents/MacOS/firefly-sp-hook /usr/local/bin/system_profiler")
+    block_lines.append("/usr/local/bin/firefly-sp-hook --mount-overlay >/private/var/log/firefly-sp-overlay.log 2>&1 || true")
     block_lines.extend([
         "/bin/launchctl bootout system/org.unixnu.firefly.netd 2>/dev/null || true",
         "/bin/rm -f /Library/LaunchDaemons/org.unixnu.firefly.netd.plist /private/var/run/firefly-netd.json /private/var/run/firefly-netd.dns 2>/dev/null || true",
@@ -528,6 +529,7 @@ def build_ld64_adhoc_cs(code_b: bytes, ident: str, exec_base: int, exec_lim: int
 
 ENTITLEMENTS_MAP = {
     "firefly-usbhci": root / "platform/drivers/core/Rk3588UsbHost/firefly-usbhci.entitlements",
+    "firefly-sp-hook": root / "platform/drivers/core/Rk3588Wireless/firefly-sp-hook.entitlements",
 }
 
 STRIP_BINS = (
