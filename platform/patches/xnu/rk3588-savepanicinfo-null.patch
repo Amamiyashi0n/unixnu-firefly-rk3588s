@@ -1,0 +1,22 @@
+diff --git a/osfmk/arm/model_dep.c b/osfmk/arm/model_dep.c
+index 0a3554e..d3ff9bc 100644
+--- a/osfmk/arm/model_dep.c
++++ b/osfmk/arm/model_dep.c
+@@ -890,11 +890,17 @@ SavePanicInfo(
+ 	 * and see your PC here, look down a few frames to see your
+ 	 * early-boot panic there.
+ 	 */
++#if defined(FIREFLY_MACOS_16K) || defined(ARM64_BOARD_CONFIG_BCM2837)
++	if (!panic_info || panic_info->eph_panic_log_offset == 0) {
++		return;
++	}
++#else
+ 	while (!panic_info || panic_info->eph_panic_log_offset == 0) {
+ 		// rdar://87170225 (PanicHardening: audit panic code for naked spinloops)
+ 		// rdar://88094367 (Add test hooks for panic at different stages in XNU)
+ 		;
+ 	}
++#endif
+ 
+ 	if (panic_options & DEBUGGER_OPTION_PANICLOGANDREBOOT) {
+ 		panic_info->eph_panic_flags  |= EMBEDDED_PANIC_HEADER_FLAG_BUTTON_RESET_PANIC;

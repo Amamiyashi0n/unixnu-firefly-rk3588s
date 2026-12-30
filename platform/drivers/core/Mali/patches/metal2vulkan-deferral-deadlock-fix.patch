@@ -1,0 +1,44 @@
+diff --git a/crates/metal2vulkan-runtime/src/render/deferral.rs b/crates/metal2vulkan-runtime/src/render/deferral.rs
+index 2b60e4ab7..311e6b06f 100644
+--- a/crates/metal2vulkan-runtime/src/render/deferral.rs
++++ b/crates/metal2vulkan-runtime/src/render/deferral.rs
+@@ -376,6 +376,8 @@ impl LoweringSlot {
+                     let mut state = lock(&self.state);
+                     let Some(turn) = state.next_turn() else {
+                         state.queued = false;
++                        drop(state);
++                        self.handed_back.notify_all();
+                         return;
+                     };
+                     state.busy = true;
+@@ -992,6 +994,7 @@ impl RenderCommandEncoder {
+ fn wait_for_room(slot: &LoweringSlot, device: &Device, worker: Option<&LoweringWorker>) {
+     let mut state = lock(&slot.state);
+     device.shared().counts.render_log_waited();
++    let mut idle_timeouts = 0u32;
+     loop {
+         if state.handed.len() < HANDED_BATCHES {
+             return;
+@@ -1000,7 +1003,21 @@ fn wait_for_room(slot: &LoweringSlot, device: &Device, worker: Option<&LoweringW
+         if !lowers || exit_guard::closed() || state.panicked {
+             break;
+         }
+-        state = (slot.handed_back.wait(state)).unwrap_or_else(std::sync::PoisonError::into_inner);
++        let (next, waited) = (slot
++            .handed_back
++            .wait_timeout(state, std::time::Duration::from_millis(2)))
++        .unwrap_or_else(std::sync::PoisonError::into_inner);
++        state = next;
++        if waited.timed_out() {
++            if !state.busy && state.handed.len() >= HANDED_BATCHES {
++                idle_timeouts += 1;
++                if idle_timeouts >= 5 {
++                    break;
++                }
++            } else {
++                idle_timeouts = 0;
++            }
++        }
+     }
+     slot.drain_locked(state, 0, |_, _| ());
+ }
