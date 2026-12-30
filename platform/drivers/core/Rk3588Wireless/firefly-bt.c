@@ -793,23 +793,34 @@ static int l2cap_open_psm(int fd, const FireflyWlInfo *wi, uint16_t handle,
   uint64_t sd = now_us() + 3000000ULL;
   while (now_us() < sd && !(dcid && cfg_done && peer_cfg_done)) {
     uint8_t ab[256]; uint16_t act = 0; uint32_t acc = 0;
-    if (wl_pipe(fd, wi->bt_acl_in_ep, 64, ab, 64, 150, &act, &acc) == 0 && act >= 12u) {
+    if (wl_pipe(fd, wi->bt_acl_in_ep, 64, ab, sizeof(ab), 150, &act, &acc) == 0 && act >= 12u) {
       if (rd_le16(ab + 6) == 0x0001u) {
         uint8_t code = ab[8], ident = ab[9];
-        if (code == 0x03u && act >= 18u && rd_le16(ab + 16) == 0u) {
-          dcid = rd_le16(ab + 12);
-          if (!cfg_sent) {
-            size_t cn = build_l2cap_config_req(dcid, mtu, 2, l2, sizeof(l2));
-            if (cn > 0) (void)bt_send_acl(fd, wi->bt_acl_out_ep, handle, l2, cn);
-            cfg_sent = 1;
+        if (code == 0x03u && act >= 18u && rd_le16(ab + 14) == scid) {
+          uint16_t res = rd_le16(ab + 16);
+          if (res == 0x0001u) {
+            sd = now_us() + 3000000ULL; // Pending
+          } else if (res != 0u) {
+            return -1; // Rejected
+          } else {
+            dcid = rd_le16(ab + 12);
+            if (!cfg_sent) {
+              size_t cn = build_l2cap_config_req(dcid, mtu, 2, l2, sizeof(l2));
+              if (cn > 0) (void)bt_send_acl(fd, wi->bt_acl_out_ep, handle, l2, cn);
+              cfg_sent = 1;
+            }
           }
-        } else if (code == 0x04u && act >= 14u) {
+        } else if (code == 0x04u && act >= 14u && rd_le16(ab + 12) == scid) {
           uint16_t rcid = dcid ? dcid : rd_le16(ab + 12);
           size_t rn = build_l2cap_config_resp(rcid, ident, l2, sizeof(l2));
           if (rn > 0) (void)bt_send_acl(fd, wi->bt_acl_out_ep, handle, l2, rn);
           peer_cfg_done = 1;
-        } else if (code == 0x05u) {
+        } else if (code == 0x05u && act >= 14u && rd_le16(ab + 12) == scid) {
           cfg_done = 1;
+        } else if (code == 0x08u) {
+          uint8_t er[8]; wr_le16(er, 4u); wr_le16(er + 2, 0x0001u);
+          er[4] = 0x09u; er[5] = ident; wr_le16(er + 6, 0u);
+          (void)bt_send_acl(fd, wi->bt_acl_out_ep, handle, er, 8u);
         }
       }
     }
@@ -957,7 +968,8 @@ static int cmd_a2dp_probe(int fd, const FireflyWlInfo *wi, const char *addr_str,
       uint64_t rd = now_us() + 2500000ULL;
       while (now_us() < rd) {
         uint8_t ab[256]; uint16_t act = 0; uint32_t acc = 0;
-        if (wl_pipe(fd, wi->bt_acl_in_ep, 64, ab, 64, 150, &act, &acc) == 0 && act >= 10u) {
+        if (wl_pipe(fd, wi->bt_acl_in_ep, 64, ab, sizeof(ab), 150, &act, &acc) == 0 &&
+            act >= 10u && rd_le16(ab + 6) == 0x0042u) {
           if ((ab[8] & 0x03u) == 0x03u && ab[9] == 0x01u) {
             printf("avdtp_reject sig=0x%02x err=0x%02x\n", ab[9], act >= 11u ? ab[10] : 0xffu);
             break;
@@ -985,7 +997,8 @@ static int cmd_a2dp_probe(int fd, const FireflyWlInfo *wi, const char *addr_str,
         uint64_t rd = now_us() + 2000000ULL;
         while (now_us() < rd) {
           uint8_t ab[256]; uint16_t act = 0; uint32_t acc = 0;
-          if (wl_pipe(fd, wi->bt_acl_in_ep, 64, ab, 64, 150, &act, &acc) == 0 && act >= 12u) {
+          if (wl_pipe(fd, wi->bt_acl_in_ep, 64, ab, sizeof(ab), 150, &act, &acc) == 0 &&
+              act >= 12u && rd_le16(ab + 6) == 0x0042u) {
             if ((ab[8] & 0x03u) == 0x03u && ab[9] == 0x02u) {
               printf("avdtp_reject sig=0x%02x err=0x%02x\n", ab[9], ab[10]);
               break;
@@ -1138,7 +1151,8 @@ static int avdtp_wait_resp(int fd, const FireflyWlInfo *wi, uint8_t sig_id,
   uint64_t rd = now_us() + (uint64_t)timeout_ms * 1000ULL;
   while (now_us() < rd) {
     uint8_t ab[256]; uint16_t act = 0; uint32_t acc = 0;
-    if (wl_pipe(fd, wi->bt_acl_in_ep, 64, ab, 64, 150, &act, &acc) == 0 && act >= 10u) {
+    if (wl_pipe(fd, wi->bt_acl_in_ep, 64, ab, sizeof(ab), 150, &act, &acc) == 0 &&
+        act >= 10u && rd_le16(ab + 6) == 0x0042u) {
       if (ab[9] == sig_id) {
         uint8_t msg_type = (uint8_t)(ab[8] & 0x03u);
         if (out && out_len) {

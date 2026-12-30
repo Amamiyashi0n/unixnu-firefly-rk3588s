@@ -743,3 +743,9 @@
     - 抽取 `a2dp_pack_rtp_sbc_packet()` 并在 `--self-test` 验证 5 帧 `607 B` L2CAP/RTP/SBC 打包与每帧 CRC-8；`a2dp-bridge` 增加开流清旧积压（`read_pos = write_pos`）、环缓冲溢出追赶（保留半缓冲）以及按采样率实时节拍发送（防止打满耳机抖动缓冲）。
   - **实机验证（`sequoia-probe-491.img`, `sha256=ed7b17a1cb281e7d0812abab93ad21bf14a6f6ce12bad9ec7036e0aa1c8b53ac`, 已晋升 `sequoia-probe.img` 并 `--keep 1` 回收 `148.00 MiB`）**：`firefly-bt --self-test`（`rtp=13/pkt5=607`）、`sbc-bench`（`33.22x` @ bp=53）、`hid-test`、`scan --ble --sec 2`（`ble=22 ble_reports=147`）、`SPAudioDataType` `4` 设备、`firefly-usb-bench`（`FIREFLY_USB5_E2E_PASS`）、`firefly-net-bench --uid501`（`FIREFLY_NET_BENCH_ALL_6_OF_6_PASSED`, `5.69 Mbps`）全部通过。
   - **外部硬件实查**：`diskutil list` 仅见内部 `disk0`/`disk1`；`en0` `status: inactive`；`debug.firefly_usb` `active_port=0 ext_disk=0 hid_kbd=0 hid_mouse=0`；`scan --classic --sec 4` 仅见邻近打印机设备（无配对模式耳机/键鼠）。
+
+- **Probe 492 (`v330`, L2CAP/AVDTP 协议健壮性加固 + 全 `8/8` `system_profiler` 域回归)**:
+  - **修复（`firefly-bt.c`）**：
+    - `l2cap_open_psm()` 校验 `scid` 防多通道串帧、处理 `L2CAP_CONN_RSP Pending (0x0001)` 与拒连快返、响应 `L2CAP_ECHO_REQ (0x08) -> L2CAP_ECHO_RSP (0x09)`。
+    - `avdtp_wait_resp()` 与 `cmd_a2dp_probe()` 的 `wl_pipe` 接收缓冲由 `64 B` 升至 `256 B`（防多编码器 `AVDTP_GET_CAPABILITIES` TLV 截断），并限定 `dcid == 0x0042`。
+  - **实机验证（`sequoia-probe-492.img`, `sha256=b3c325a2798d670b1758f01e889a393aad55cac2247e05c13fb39c76db7a7b8c`, 已晋升 `sequoia-probe.img` 并 `--keep 1` 回收 `148.00 MiB`）**：`firefly-bt --self-test`（`rtp=13/pkt5=607`）、`sbc-bench`（`31.43x` @ bp=53）、`hid-test`、`scan --ble --sec 2`（`ble=22 ble_reports=133`）、`SPAudioDataType` `4` 设备、`firefly-usb-bench`（`FIREFLY_USB5_E2E_PASS`）、`firefly-net-bench --uid501`（`FIREFLY_NET_BENCH_ALL_6_OF_6_PASSED`, `6.01 Mbps`）全部通过；全 `8/8` `/usr/local/bin/system_profiler` 域于 `2–5 s` 内正常返回。
