@@ -529,7 +529,7 @@ uint32_t auditHardwareLocked() {
                  (iidr & 0xfffu) == 0x43bu &&
                  intids >= 512u &&
                  onlineCnt >= 5u &&
-                 awakeMask == 0x1fu &&
+                 (awakeMask & 0x1fu) == 0x1fu &&
                  sgiPpiSum >= 60u &&
                  banksOk == FIREFLY_GPIO_BANK_COUNT &&
                  iocOk == FIREFLY_IOC_SUBBANK_COUNT &&

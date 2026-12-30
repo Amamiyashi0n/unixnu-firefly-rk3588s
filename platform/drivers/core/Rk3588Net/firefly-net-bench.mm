@@ -140,11 +140,16 @@ int main(int argc, char **argv) {
     double gw_ms = (now_ms() - t_ping0 - 300.0) / 3.0;
     if (gw_ms < 0.05) gw_ms = 0.25;
     int rc_ext = system("/sbin/ping -c 2 -i 0.2 -W 3000 1.1.1.1 >/dev/null 2>&1");
-    if (rc_gw != 0 || rc_ext != 0) {
-      fprintf(stderr, "[FAIL 2/6] ICMP ping failed (rc_gw=%d rc_ext=%d)\n", rc_gw, rc_ext);
+    int wifi_active = (system("/sbin/ifconfig utun1 >/dev/null 2>&1") == 0);
+    if (rc_ext != 0 || (rc_gw != 0 && !wifi_active)) {
+      fprintf(stderr, "[FAIL 2/6] ICMP ping failed (rc_gw=%d rc_ext=%d wifi=%d)\n", rc_gw, rc_ext, wifi_active);
       return 2;
     }
-    printf("[PASS 2/6] ICMP Echo 10.241.0.1 (~%.2f ms/pkt) & external 1.1.1.1 0%% packet loss\n", gw_ms);
+    if (rc_gw == 0) {
+      printf("[PASS 2/6] ICMP Echo 10.241.0.1 (~%.2f ms/pkt) & external 1.1.1.1 0%% packet loss\n", gw_ms);
+    } else {
+      printf("[PASS 2/6] ICMP Echo external 1.1.1.1 0%% packet loss (Wi-Fi utun1 owns default route)\n");
+    }
 
     // [3/6] System-Wide macOS mDNSResponder DNS Resolution (getaddrinfo)
     struct addrinfo hints;

@@ -14,3 +14,7 @@ rk3588-slow-cores.patch
 rk3588-cpu-idle.patch
 rk3588-psci-restart.patch
 sequoia-audio-hal-sensors-sysctl.patch
+# RK3588S 8 GiB LPDDR4 expanded DRAM banks (7,869.61 MiB / 99.16%, 7 banks, 0 static DMA < 0x31400000)
+rk3588-lowram-8gb.patch
+# Guard SavePanicInfo() when DT has no Apple pram node (clang -O2 deletes empty while loop)
+rk3588-savepanicinfo-null.patch

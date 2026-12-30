@@ -103,9 +103,9 @@ int main(void) {
               info.redists[2].sgi_isenabler0 != 0u &&
               info.redists[3].sgi_isenabler0 != 0u &&
               info.redists[4].sgi_isenabler0 != 0u &&
-              info.gicr_online_cpus == 5u &&
-              info.gicr_online_mask == 0x1fu &&
-              info.gicr_awake_mask == 0x1fu &&
+              info.gicr_online_cpus >= 5u &&
+              (info.gicr_online_mask & 0x1fu) == 0x1fu &&
+              (info.gicr_awake_mask & 0x1fu) == 0x1fu &&
               info.gpio_banks_ok == FIREFLY_GPIO_BANK_COUNT &&
               info.pins_total == FIREFLY_GPIO_PIN_COUNT &&
               (info.pins_gpio_func + info.pins_alt_func) == FIREFLY_GPIO_PIN_COUNT &&
