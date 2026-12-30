@@ -12,6 +12,7 @@
 //   firefly-bt hid-test
 //   firefly-bt audio-status
 //   firefly-bt sbc-bench [--sec N] [--bitpool N] [--ring]
+//   firefly-bt hfp-probe <AA:BB:CC:DD:EE:FF> [--sec N]
 //   firefly-bt keys
 
 #include <ctype.h>
@@ -29,6 +30,7 @@
 
 #include "Rk3588Wireless.h"
 #include "firefly-sbc.h"
+#include "firefly-hfp.h"
 #include "../Rk3588Audio/FireflyBtAudioAbi.h"
 
 #define BT_KEYS_DIR  "/private/var/db/firefly-bt"
@@ -1318,6 +1320,62 @@ static int cmd_a2dp_bridge(int fd, const FireflyWlInfo *wi, const char *addr_str
   return rc;
 }
 
+static int cmd_hfp_probe(int fd, const FireflyWlInfo *wi, const char *addr_str, int sec) {
+  EvtStream st; uint8_t rp[64]; uint32_t rlen = 0;
+  uint16_t handle = 0; int paired = 0, encrypted = 0;
+  if (bt_connect_and_auth(fd, wi, &st, addr_str, 15, &handle, &paired, &encrypted) != 0) return 1;
+
+  uint16_t dcid = 0;
+  int mux_up = 0, dlc_up = 0, at_cmds = 0;
+  FireflyHfpState hfp;
+  firefly_hfp_init(&hfp);
+  if (l2cap_open_psm(fd, wi, handle, 0x0003u, 0x0046u, 672u, &dcid) == 0) {
+    uint8_t tx[256];
+    size_t n = firefly_rfcomm_build_ctrl(dcid, 0u, 1, FIREFLY_RFCOMM_SABM | FIREFLY_RFCOMM_PF, tx, sizeof(tx));
+    if (n > 0 && bt_send_acl(fd, wi->bt_acl_out_ep, handle, tx, n) == 0) {
+      uint64_t end_us = now_us() + (uint64_t)sec * 1000000ULL;
+      while (now_us() < end_us) {
+        uint8_t ab[256]; uint16_t act = 0; uint32_t acc = 0;
+        if (wl_pipe(fd, wi->bt_acl_in_ep, 64, ab, sizeof(ab), 150, &act, &acc) != 0 || act < 8u) continue;
+        if (rd_le16(ab + 6) != 0x0046u) continue;
+        FireflyRfcommFrame rf;
+        if (firefly_rfcomm_parse(ab + 8, (size_t)(act - 8u), &rf) != 0 || !rf.fcs_ok) continue;
+        if (rf.ctrl == FIREFLY_RFCOMM_UA && rf.dlci == 0u && !mux_up) {
+          mux_up = 1;
+          size_t pnn = firefly_rfcomm_build_pn(dcid, 2u, 127u, tx, sizeof(tx));
+          if (pnn > 0) (void)bt_send_acl(fd, wi->bt_acl_out_ep, handle, tx, pnn);
+        } else if (rf.ctrl == FIREFLY_RFCOMM_UIH && rf.dlci == 0u && rf.payload_len >= 2u && !dlc_up) {
+          if ((rf.payload[0] & 0xfcu) == 0x80u) {
+            size_t dn = firefly_rfcomm_build_ctrl(dcid, 2u, 1, FIREFLY_RFCOMM_SABM | FIREFLY_RFCOMM_PF, tx, sizeof(tx));
+            if (dn > 0) (void)bt_send_acl(fd, wi->bt_acl_out_ep, handle, tx, dn);
+          }
+        } else if (rf.ctrl == FIREFLY_RFCOMM_UA && rf.dlci == 2u) {
+          dlc_up = 1;
+        } else if (rf.ctrl == FIREFLY_RFCOMM_UIH && rf.dlci == 2u && rf.payload_len > 0) {
+          char cmd[128], rsp[256];
+          size_t cl = rf.payload_len < 127u ? rf.payload_len : 127u;
+          memcpy(cmd, rf.payload, cl); cmd[cl] = '\0';
+          while (cl > 0 && (cmd[cl - 1] == '\r' || cmd[cl - 1] == '\n')) cmd[--cl] = '\0';
+          if (cl > 0) {
+            size_t rl = firefly_hfp_handle_at(&hfp, cmd, rsp, sizeof(rsp));
+            at_cmds++;
+            printf("hfp_at cmd=\"%s\" slc=%u vgs=%u\n", cmd, hfp.slc_ready, hfp.vgs);
+            size_t un = firefly_rfcomm_build_uih(dcid, 2u, 1, (const uint8_t *)rsp, rl, tx, sizeof(tx));
+            if (un > 0) (void)bt_send_acl(fd, wi->bt_acl_out_ep, handle, tx, un);
+          }
+        }
+      }
+    }
+    size_t dn = firefly_rfcomm_build_ctrl(dcid, 0u, 1, FIREFLY_RFCOMM_DISC | FIREFLY_RFCOMM_PF, tx, sizeof(tx));
+    if (dn > 0) (void)bt_send_acl(fd, wi->bt_acl_out_ep, handle, tx, dn);
+  }
+  uint8_t dp[3]; wr_le16(dp, handle); dp[2] = 0x13u;
+  (void)bt_cmd_sync(fd, wi->bt_evt_ep, wi->bt_evt_mps, &st, 0x0406u, dp, 3, rp, sizeof(rp), &rlen, 1000);
+  printf("FIREFLY_BT_HFP_PROBE dcid=0x%04x mux=%d dlc=%d at_cmds=%d slc=%u hf_feat=0x%x vgs=%u vgm=%u\n",
+         dcid, mux_up, dlc_up, at_cmds, hfp.slc_ready, hfp.hf_features, hfp.vgs, hfp.vgm);
+  return dlc_up ? 0 : 1;
+}
+
 static int cmd_hid_listen(int fd, const FireflyWlInfo *wi, const char *addr_str, int sec, int do_inject) {
   EvtStream st; uint8_t rp[64]; uint32_t rlen = 0;
   uint16_t handle = 0; int paired = 0, encrypted = 0;
@@ -1444,7 +1502,32 @@ static int run_self_test(void) {
     return 22;
   }
   unlink(ktmp);
-  printf("FIREFLY_BT_SELFTEST_OK bd=%s eir=%s l2cap=12 cfg=16/14 avdtp=6/sep=1/sbc=%u..%u sbc_enc=118/crc=ok rtp=13/pkt5=607 hid=kbd9+mse5 ring=%zu sdp=17/resp=2 keys=atomic_dedupe\n", s, name, bmin, bmax, sizeof(FireflyBtAudioRing));
+  {
+    uint8_t rfb[64];
+    FireflyRfcommFrame rf;
+    size_t rn = firefly_rfcomm_build_ctrl(0x0046u, 0u, 1, FIREFLY_RFCOMM_SABM | FIREFLY_RFCOMM_PF, rfb, sizeof(rfb));
+    if (rn != 8u || firefly_rfcomm_parse(rfb + 4, rn - 4u, &rf) != 0 || !rf.fcs_ok || rf.ctrl != FIREFLY_RFCOMM_SABM || rf.dlci != 0u) return 30;
+    size_t pn = firefly_rfcomm_build_pn(0x0046u, 2u, 127u, rfb, sizeof(rfb));
+    if (pn < 18u || firefly_rfcomm_parse(rfb + 4, pn - 4u, &rf) != 0 || !rf.fcs_ok || rf.ctrl != FIREFLY_RFCOMM_UIH || rf.payload_len != 10u) return 31;
+    const uint8_t at_in[] = "AT+BRSF=25\r";
+    size_t un = firefly_rfcomm_build_uih(0x0046u, 2u, 1, at_in, sizeof(at_in) - 1u, rfb, sizeof(rfb));
+    if (un < 18u || firefly_rfcomm_parse(rfb + 4, un - 4u, &rf) != 0 || !rf.fcs_ok || rf.dlci != 2u || rf.payload_len != sizeof(at_in) - 1u) return 32;
+    FireflyHfpState hfp;
+    firefly_hfp_init(&hfp);
+    char hrsp[256];
+    if (firefly_hfp_handle_at(&hfp, "AT+BRSF=25", hrsp, sizeof(hrsp)) == 0 || hfp.hf_features != 25u || !strstr(hrsp, "+BRSF: 592")) return 33;
+    if (firefly_hfp_handle_at(&hfp, "AT+CIND=?", hrsp, sizeof(hrsp)) == 0 || !strstr(hrsp, "callsetup")) return 34;
+    if (firefly_hfp_handle_at(&hfp, "AT+CIND?", hrsp, sizeof(hrsp)) == 0 || !strstr(hrsp, "+CIND: 1,0,0,0,4,0,5")) return 35;
+    if (firefly_hfp_handle_at(&hfp, "AT+CMER=3,0,0,1", hrsp, sizeof(hrsp)) == 0 || !hfp.ind_reporting) return 36;
+    if (firefly_hfp_handle_at(&hfp, "AT+CHLD=?", hrsp, sizeof(hrsp)) == 0 || !hfp.slc_ready) return 37;
+    if (firefly_hfp_handle_at(&hfp, "AT+VGS=12", hrsp, sizeof(hrsp)) == 0 || hfp.vgs != 12u) return 38;
+    const uint8_t avp[] = { 0x10u, 0x11u, 0x0eu, 0x00u, 0x48u, 0x7cu, 0x44u, 0x00u };
+    const uint8_t avr[] = { 0x20u, 0x11u, 0x0eu, 0x00u, 0x48u, 0x7cu, 0xc6u, 0x00u };
+    FireflyAvrcpEvent ae;
+    if (firefly_avrcp_parse_passthrough(avp, sizeof(avp), &ae) != 0 || ae.op_id != 0x44u || ae.released != 0u) return 39;
+    if (firefly_avrcp_parse_passthrough(avr, sizeof(avr), &ae) != 0 || ae.op_id != 0x46u || ae.released != 1u) return 40;
+  }
+  printf("FIREFLY_BT_SELFTEST_OK bd=%s eir=%s l2cap=12 cfg=16/14 avdtp=6/sep=1/sbc=%u..%u sbc_enc=118/crc=ok rtp=13/pkt5=607 hfp=rfcomm+slc avrcp=pt hid=kbd9+mse5 ring=%zu sdp=17/resp=2 keys=atomic_dedupe\n", s, name, bmin, bmax, sizeof(FireflyBtAudioRing));
   return 0;
 }
 
@@ -1461,6 +1544,7 @@ int main(int argc, char **argv) {
            "  firefly-bt hid-test\n"
            "  firefly-bt audio-status\n"
            "  firefly-bt sbc-bench [--sec N] [--bitpool N] [--ring]\n"
+           "  firefly-bt hfp-probe <AA:BB:CC:DD:EE:FF> [--sec N]\n"
            "  firefly-bt keys\n");
     return 0;
   }
@@ -1523,6 +1607,12 @@ int main(int argc, char **argv) {
       if (strcmp(argv[i], "--sec") == 0 && i + 1 < argc) sec = atoi(argv[++i]);
     }
     rc = cmd_a2dp_bridge(fd, &wi, argv[2], sec);
+  } else if (strcmp(argv[1], "hfp-probe") == 0 && argc >= 3) {
+    int sec = 10;
+    for (int i = 3; i < argc; ++i) {
+      if (strcmp(argv[i], "--sec") == 0 && i + 1 < argc) sec = atoi(argv[++i]);
+    }
+    rc = cmd_hfp_probe(fd, &wi, argv[2], sec);
   } else if (strcmp(argv[1], "hid-listen") == 0 && argc >= 3) {
     int sec = 10, do_inject = 0;
     for (int i = 3; i < argc; ++i) {

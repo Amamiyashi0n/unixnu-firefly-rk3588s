@@ -753,3 +753,9 @@
 - **Probe 493 (`v330`, `cmd_pair`/`cmd_hid_listen` scid 过滤、256 B RX 与 HID Echo 保活)**:
   - **修复（`firefly-bt.c`）**：`cmd_pair()` SDP 响应限定 `scid == 0x0040` 并扩 RX 至 `256 B`；`cmd_hid_listen()` 扩 RX 至 `256 B`、响应 `L2CAP_ECHO_REQ (0x08) -> L2CAP_ECHO_RSP (0x09)` 保活，并限定 interrupt 报文 `scid == 0x0045`。
   - **实机验证（`sequoia-probe-493.img`, `sha256=269bdacdbb1d27e2253acaa64c20c58282e4b3df3134ad272e3c2bc18f06b821`, 已晋升 `sequoia-probe.img` 并 `--keep 1` 回收 `148.00 MiB`）**：`firefly-bt --self-test`、`sbc-bench`（`31.38x` @ bp=53）、`hid-test`、`scan --ble --sec 2`（`ble=27 ble_reports=118`）、`SPAudioDataType` `4` 设备、`device-verify.sh --quick`（`QUICK_HARDWARE_CHECK_PASSED`, `err=0`, `throttle_steps=0`, `fips20k_pass=1`）全部通过。
+
+- **Probe 494 (`v330`, 零依赖 TS 07.10 RFCOMM + HFP 1.7 AG AT 握手 + AVRCP Pass-Through 解析器 `firefly-hfp.h`)**:
+  - **新增/修改**：
+    - `platform/drivers/core/Rk3588Wireless/firefly-hfp.h`：实现 TS 07.10 RFCOMM `SABM`/`UA`/`UIH`/`PN` 帧构造/解析与 FCS CRC-8（`poly=0xe0`, check `0xcf`）、HFP 1.7 AG AT 命令响应器（`AT+BRSF`/`AT+BAC`/`AT+CIND=?`/`AT+CIND?`/`AT+CMER`/`AT+CHLD=?`/`AT+VGS`/`AT+VGM`/`AT+CLIP`）以及 AVRCP 1.6 AVCTP Pass-Through（`0x41..0x4c`）解析器。
+    - `platform/drivers/core/Rk3588Wireless/firefly-bt.c`：接入 `firefly-hfp.h`，新增 `hfp-probe <BD_ADDR> [--sec N]` 与 `--self-test` 全量单测（`RFCOMM SABM/PN/UIH/FCS`、`HFP SLC`、`AVRCP PLAY/PAUSE`）。
+  - **实机验证（`sequoia-probe-494.img`, `sha256=e9f434c50f73ab7d546724d840541c7e238cfa6cb5094db54c1b7f7804ecc294`, 已晋升 `sequoia-probe.img` 并 `--keep 1` 回收 `148.00 MiB`）**：`firefly-bt --self-test`（`hfp=rfcomm+slc avrcp=pt`）、`sbc-bench`（`34.00x` @ bp=53）、`hid-test`、`scan --ble --sec 2`（`ble=15 ble_reports=47`）、`SPAudioDataType` `4` 设备、`device-verify.sh --quick`（`QUICK_HARDWARE_CHECK_PASSED`, `err=0`, `throttle_steps=0`, `fips20k_pass=1`）全部通过。
