@@ -55,7 +55,13 @@ if "firefly-hdmi-audio=1" not in toml_s:
 if "cpumask=31" in toml_s:
     toml_s = toml_s.replace("cpumask=31", "cpumask=255")
 if "rk3588-gpu=0" in toml_s:
-    toml_s = toml_s.replace("rk3588-gpu=0", "rk3588-gpu=1 rk3588-gpu-min=300 rk3588-gpu-max=800")
+    toml_s = toml_s.replace("rk3588-gpu=0", "rk3588-gpu=1 rk3588-gpu-min=300 rk3588-gpu-max=900")
+if "rk3588-gpu-max=800" in toml_s:
+    toml_s = toml_s.replace("rk3588-gpu-max=800", "rk3588-gpu-max=900")
+if "mali-pool=320" in toml_s:
+    toml_s = toml_s.replace("mali-pool=320", "mali-pool=512")
+if "bt-transport-override=" not in toml_s:
+    toml_s = toml_s.replace("rk3588-lowram=1\"", "rk3588-lowram=1 bt-transport-override=0\"")
 toml_b = toml_s.encode("utf-8")
 kern_b = subprocess.check_output(["mtype", "-i", str(base_img), "::/EFI/UniXNU/Payloads/kernel.macho"])
 adt_b = subprocess.check_output(["mtype", "-i", str(base_img), "::/EFI/UniXNU/Payloads/kernel.macho.adt"])
@@ -109,6 +115,12 @@ def ensure_adt_sysinfo(raw: bytes) -> bytes:
 
     tree, end = parse(0)
     assert end == len(raw), f"ADT parse trailing bytes: {end} != {len(raw)}"
+    defaults = find_child(tree, b"defaults")
+    if defaults is not None:
+        # Bare-metal RK3588S: clear vmm-present so unmodified bluetoothd enables bm3_usb
+        # instead of exiting with APPLE_VIRTUAL ("running inside a Virtual Machine").
+        # com.apple.watchdogd is disabled via launchctl.
+        set_prop(defaults, b"vmm-present", struct.pack("<I", 0))
     prod = find_child(tree, b"product")
     if prod is not None:
         set_prop(prod, b"product-soc-name", b"Rockchip RK3588S\x00")
