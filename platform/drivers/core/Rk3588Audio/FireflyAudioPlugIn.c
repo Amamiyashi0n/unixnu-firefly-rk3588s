@@ -24,7 +24,11 @@
 #include <stdatomic.h>
 #include <string.h>
 #include <os/log.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <sys/stat.h>
 #include "Evb10AudioAbi.h"
+#include "FireflyBtAudioAbi.h"
 
 // The main element (0): kAudioObjectPropertyElementMain in newer SDKs, ...ElementMaster in the macOS 11.3 headers the build fetches.
 #define kMainElement ((AudioObjectPropertyElement)0)
@@ -34,15 +38,18 @@ enum {
     kHdmiOutDevice = 7, kHdmiOutStream = 8, kHdmiVolume = 9,
     kAnalogMute = 10, kHdmiMute = 11,
     kInVolume = 12, kInMute = 13,
-    kOutDataSource = 14, kHdmiDataSource = 15, kInDataSource = 16
+    kOutDataSource = 14, kHdmiDataSource = 15, kInDataSource = 16,
+    kBtOutDevice = 17, kBtOutStream = 18, kBtVolume = 19, kBtMute = 20, kBtDataSource = 21
 };
 #define kPlugInBundleID "org.firefly.Rk3588Audio"
 #define kOutDeviceUID "FireflyRK3588SAudio_UID"
 #define kInDeviceUID "FireflyRK3588SMic_UID"
 #define kHdmiDeviceUID "FireflyRK3588SHdmi_UID"
+#define kBtDeviceUID "FireflyRK3588SBtAudio_UID"
 #define kOutModelUID "FireflyRK3588SAudio_OutModel"
 #define kInModelUID "FireflyRK3588SAudio_InModel"
 #define kHdmiModelUID "FireflyRK3588SAudio_HdmiModel"
+#define kBtModelUID "FireflyRK3588SAudio_BtModel"
 static const Float64 kRate = EVB10_AUDIO_RATE;
 static const UInt32 kZeroPeriod = EVB10_AUDIO_RING_FRAMES;
 static uint64_t gOutZeroOrigin, gOutZeroSeed, gInZeroOrigin, gInZeroSeed;
@@ -53,13 +60,18 @@ static atomic_uint gRefs = 1;
 static io_connect_t gConnect;
 static Evb10AudioControl *gControl;
 static int16_t *gOut, *gIn;
-static UInt32 gOutIoUsers, gAnalogOutIoUsers, gHdmiOutIoUsers, gInIoUsers;
+static UInt32 gOutIoUsers, gAnalogOutIoUsers, gHdmiOutIoUsers, gBtOutIoUsers, gInIoUsers;
 static Float32 gVolume = 1.0f;       // analog 3.5mm volume scalar
 static Float32 gHdmiVolume = 1.0f;   // HDMI0 digital volume scalar
+static Float32 gBtVolume = 1.0f;     // Bluetooth A2DP output volume scalar
 static Float32 gInVolume = 1.0f;     // ES8388 microphone input gain scalar
 static UInt32 gAnalogMuted = 0;      // analog 3.5mm mute toggle
 static UInt32 gHdmiMuted = 0;        // HDMI0 digital mute toggle
+static UInt32 gBtMuted = 0;          // Bluetooth A2DP output mute toggle
 static UInt32 gInMuted = 0;          // ES8388 microphone input mute toggle
+static FireflyBtAudioRing *gBtRing;  // mmap shared ring for firefly-bt A2DP bridge
+static Boolean gBtRingTried = false;
+static uint64_t gBtWriteCursor = 0;
 static Boolean gHasHdmiAudio = true; // refreshed from Evb10Audio IORegistry HdmiAudioActive
 static Float64 gHostTicksPerFrame;
 static void noteHostClock(void);
@@ -178,16 +190,50 @@ static Float32 toDb(Float32 scalar) {const Float32 r = 1.0f - (scalar < 0 ? 0 : 
 static Float32 toScalar(Float32 db) {return db <= kMinDb ? 0.0f : db >= 0 ? 1.0f : 1.0f - sqrtf(db / kMinDb);}
 static Float32 gainFor(Float32 vol) {return vol <= 0.0f ? 0.0f : powf(10.0f, toDb(vol) / 20.0f);}
 
+static void ensureBtAudioRing(void) {
+    if (gBtRing || gBtRingTried) return;
+    gBtRingTried = true;
+    int fd = open(FIREFLY_BT_AUDIO_RING_PATH, O_RDWR | O_CREAT, 0666);
+    if (fd < 0) {
+        os_log_error(OS_LOG_DEFAULT, "FireflyAudio: BT ring open failed path=%{public}s", FIREFLY_BT_AUDIO_RING_PATH);
+        return;
+    }
+    (void)fchmod(fd, 0666);
+    const size_t sz = sizeof(FireflyBtAudioRing);
+    if (ftruncate(fd, (off_t)sz) != 0) {
+        close(fd);
+        return;
+    }
+    void *m = mmap(NULL, sz, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    close(fd);
+    if (m == MAP_FAILED) {
+        os_log_error(OS_LOG_DEFAULT, "FireflyAudio: BT ring mmap failed");
+        return;
+    }
+    FireflyBtAudioRing *r = m;
+    r->magic = FIREFLY_BT_AUDIO_MAGIC;
+    r->version = FIREFLY_BT_AUDIO_VERSION;
+    r->sample_rate = FIREFLY_BT_AUDIO_RATE;
+    r->channels = FIREFLY_BT_AUDIO_CHANNELS;
+    r->ring_frames = FIREFLY_BT_AUDIO_RING_FRAMES;
+    r->active = 0;
+    r->peak_s16 = 0;
+    r->reserved = 0;
+    gBtRing = r;
+    os_log_info(OS_LOG_DEFAULT, "FireflyAudio: BT audio ring mapped (%zu B)", sz);
+}
+
 static OSStatus setProperty(AudioObjectID o, const AudioObjectPropertyAddress *a, UInt32 size, const void *data) {
-    if ((o == kVolume || o == kHdmiVolume || o == kInVolume) && size >= sizeof(Float32)) {
+    if ((o == kVolume || o == kHdmiVolume || o == kBtVolume || o == kInVolume) && size >= sizeof(Float32)) {
         Float32 v = *(const Float32 *)data;
         if (a->mSelector == kAudioLevelControlPropertyDecibelValue) v = toScalar(v);
         else if (a->mSelector != kAudioLevelControlPropertyScalarValue) return kAudioHardwareUnknownPropertyError;
         v = v < 0 ? 0 : v > 1 ? 1 : v;
         if (o == kVolume) gVolume = v;
         else if (o == kHdmiVolume) gHdmiVolume = v;
+        else if (o == kBtVolume) gBtVolume = v;
         else gInVolume = v;
-        if (gControl && o != kInVolume) {
+        if (gControl && o != kInVolume && o != kBtVolume) {
             Evb10AudioDiag *diag = (Evb10AudioDiag *)((uint8_t *)gControl + EVB10_AUDIO_DIAG_OFFSET);
             diag->volume_milli = (UInt32)(v * 1000.0f);
             diag->volume_sets += 1;
@@ -197,22 +243,23 @@ static OSStatus setProperty(AudioObjectID o, const AudioObjectPropertyAddress *a
         gHost->PropertiesChanged(gHost, o, 2, changed);
         return 0;
     }
-    if ((o == kAnalogMute || o == kHdmiMute || o == kInMute) && a->mSelector == kAudioBooleanControlPropertyValue && size >= sizeof(UInt32)) {
+    if ((o == kAnalogMute || o == kHdmiMute || o == kBtMute || o == kInMute) && a->mSelector == kAudioBooleanControlPropertyValue && size >= sizeof(UInt32)) {
         const UInt32 m = (*(const UInt32 *)data) ? 1u : 0u;
         if (o == kAnalogMute) gAnalogMuted = m;
         else if (o == kHdmiMute) gHdmiMuted = m;
+        else if (o == kBtMute) gBtMuted = m;
         else gInMuted = m;
         AudioObjectPropertyAddress changed[1] = {{kAudioBooleanControlPropertyValue, kAudioObjectPropertyScopeGlobal, kMainElement}};
         gHost->PropertiesChanged(gHost, o, 1, changed);
         return 0;
     }
-    if ((o == kOutStream || o == kHdmiOutStream || o == kInStream) && (a->mSelector == kAudioStreamPropertyVirtualFormat || a->mSelector == kAudioStreamPropertyPhysicalFormat)) {
+    if ((o == kOutStream || o == kHdmiOutStream || o == kBtOutStream || o == kInStream) && (a->mSelector == kAudioStreamPropertyVirtualFormat || a->mSelector == kAudioStreamPropertyPhysicalFormat)) {
         const AudioStreamBasicDescription *f = data;
         return size >= sizeof *f && f->mSampleRate == kRate && f->mChannelsPerFrame == (o == kInStream ? 1u : 2u) ? 0 : kAudioDeviceUnsupportedFormatError;
     }
-    if ((o == kOutDevice || o == kHdmiOutDevice || o == kInDevice) && a->mSelector == kAudioDevicePropertyNominalSampleRate)
+    if ((o == kOutDevice || o == kHdmiOutDevice || o == kBtOutDevice || o == kInDevice) && a->mSelector == kAudioDevicePropertyNominalSampleRate)
         return size >= sizeof(Float64) && *(const Float64 *)data == kRate ? 0 : kAudioDeviceUnsupportedFormatError;
-    if ((o == kOutStream || o == kHdmiOutStream || o == kInStream) && a->mSelector == kAudioStreamPropertyIsActive) return size >= sizeof(UInt32) ? 0 : kAudioHardwareBadPropertySizeError;
+    if ((o == kOutStream || o == kHdmiOutStream || o == kBtOutStream || o == kInStream) && a->mSelector == kAudioStreamPropertyIsActive) return size >= sizeof(UInt32) ? 0 : kAudioHardwareBadPropertySizeError;
     return kAudioHardwareUnknownPropertyError;
 }
 
@@ -243,11 +290,14 @@ static UInt32 objects(AudioObjectID o, AudioObjectPropertyScope scope, AudioObje
     if (o == kPlugIn) {
         list[n++] = kOutDevice;
         if (gHasHdmiAudio) list[n++] = kHdmiOutDevice;
+        list[n++] = kBtOutDevice;
         list[n++] = kInDevice;
     } else if (o == kOutDevice) {
         if (scope != kAudioObjectPropertyScopeInput) { list[n++] = kOutStream; list[n++] = kVolume; list[n++] = kAnalogMute; list[n++] = kOutDataSource; }
     } else if (o == kHdmiOutDevice) {
         if (scope != kAudioObjectPropertyScopeInput) { list[n++] = kHdmiOutStream; list[n++] = kHdmiVolume; list[n++] = kHdmiMute; list[n++] = kHdmiDataSource; }
+    } else if (o == kBtOutDevice) {
+        if (scope != kAudioObjectPropertyScopeInput) { list[n++] = kBtOutStream; list[n++] = kBtVolume; list[n++] = kBtMute; list[n++] = kBtDataSource; }
     } else if (o == kInDevice) {
         if (scope != kAudioObjectPropertyScopeOutput) { list[n++] = kInStream; list[n++] = kInVolume; list[n++] = kInMute; list[n++] = kInDataSource; }
     }
@@ -257,8 +307,8 @@ static UInt32 objects(AudioObjectID o, AudioObjectPropertyScope scope, AudioObje
 static OSStatus propertyData(AudioObjectID o, const AudioObjectPropertyAddress *a, UInt32 qs, const void *q, UInt32 inDataSize,
                              UInt32 *outDataSize, void *outData) {
     const AudioObjectPropertySelector s = a->mSelector;
-    if (o <= kInDataSource && (s == kAudioObjectPropertyCustomPropertyInfoList || ((s == kAudioPlugInPropertyBoxList ||
-        s == kAudioPlugInPropertyClockDeviceList) && o == kPlugIn) || ((s == 'taps') && (o == kOutStream || o == kHdmiOutStream || o == kInStream)))) {
+    if (o <= kBtDataSource && (s == kAudioObjectPropertyCustomPropertyInfoList || ((s == kAudioPlugInPropertyBoxList ||
+        s == kAudioPlugInPropertyClockDeviceList) && o == kPlugIn) || ((s == 'taps') && (o == kOutStream || o == kHdmiOutStream || o == kBtOutStream || o == kInStream)))) {
         *outDataSize = 0;
         return 0;
     }
@@ -271,7 +321,7 @@ static OSStatus propertyData(AudioObjectID o, const AudioObjectPropertyAddress *
         case kAudioObjectPropertyManufacturer: REPLY_STR("Firefly / UniXNU");
         case kAudioObjectPropertyOwnedObjects:
         case kAudioPlugInPropertyDeviceList: {
-            AudioObjectID devs[3];
+            AudioObjectID devs[4];
             UInt32 n = objects(kPlugIn, kAudioObjectPropertyScopeGlobal, devs), out = 0;
             for (UInt32 i = 0; i < n && (out + 1) * sizeof(AudioObjectID) <= inDataSize; ++i) ((AudioObjectID *)outData)[out++] = devs[i];
             *outDataSize = out * (UInt32)sizeof(AudioObjectID); return 0;
@@ -282,6 +332,7 @@ static OSStatus propertyData(AudioObjectID o, const AudioObjectPropertyAddress *
             if (uid) {
                 if (CFStringCompare(uid, CFSTR(kOutDeviceUID), 0) == kCFCompareEqualTo) found = kOutDevice;
                 else if (gHasHdmiAudio && CFStringCompare(uid, CFSTR(kHdmiDeviceUID), 0) == kCFCompareEqualTo) found = kHdmiOutDevice;
+                else if (CFStringCompare(uid, CFSTR(kBtDeviceUID), 0) == kCFCompareEqualTo) found = kBtOutDevice;
                 else if (CFStringCompare(uid, CFSTR(kInDeviceUID), 0) == kCFCompareEqualTo) found = kInDevice;
             }
             REPLY(AudioObjectID, found);
@@ -291,6 +342,7 @@ static OSStatus propertyData(AudioObjectID o, const AudioObjectPropertyAddress *
         }
     case kOutDevice:
     case kHdmiOutDevice:
+    case kBtOutDevice:
     case kInDevice:
         if (o == kHdmiOutDevice && !gHasHdmiAudio) return kAudioHardwareBadObjectError;
         switch (s) {
@@ -300,22 +352,27 @@ static OSStatus propertyData(AudioObjectID o, const AudioObjectPropertyAddress *
         case kAudioObjectPropertyName:
             if (o == kOutDevice) REPLY_STR("Firefly RK3588S Audio");
             if (o == kHdmiOutDevice) REPLY_STR("Firefly RK3588S HDMI0 Audio");
+            if (o == kBtOutDevice) REPLY_STR("Firefly Bluetooth Audio");
             REPLY_STR("Firefly RK3588S Microphone");
         case kAudioObjectPropertyManufacturer: REPLY_STR("UniXNU");
         case kAudioDevicePropertyDeviceUID:
             if (o == kOutDevice) REPLY_STR(kOutDeviceUID);
             if (o == kHdmiOutDevice) REPLY_STR(kHdmiDeviceUID);
+            if (o == kBtOutDevice) REPLY_STR(kBtDeviceUID);
             REPLY_STR(kInDeviceUID);
         case kAudioDevicePropertyModelUID:
             if (o == kOutDevice) REPLY_STR(kOutModelUID);
             if (o == kHdmiOutDevice) REPLY_STR(kHdmiModelUID);
+            if (o == kBtOutDevice) REPLY_STR(kBtModelUID);
             REPLY_STR(kInModelUID);
         case kAudioObjectPropertyModelName:
             if (o == kHdmiOutDevice) REPLY_STR("ROC-RK3588S-PC HDMI0 I2S5 Digital Audio");
+            if (o == kBtOutDevice) REPLY_STR("RTL8821CU Bluetooth 4.2 A2DP SBC Bridge");
             REPLY_STR("ROC-RK3588S-PC I2S Audio");
         case kAudioObjectPropertySerialNumber:
             if (o == kOutDevice) REPLY_STR("0001");
             if (o == kHdmiOutDevice) REPLY_STR("0003");
+            if (o == kBtOutDevice) REPLY_STR("0004");
             REPLY_STR("0002");
         case kAudioObjectPropertyFirmwareVersion: REPLY_STR("1.1");
         case kAudioObjectPropertyIdentify: REPLY(UInt32, 0);
@@ -324,9 +381,11 @@ static OSStatus propertyData(AudioObjectID o, const AudioObjectPropertyAddress *
         case kAudioObjectPropertyElementName: REPLY_STR("");
         case kAudioDevicePropertyConfigurationApplication: REPLY_STR("com.apple.Preferences");
         case kAudioDevicePropertyTransportType:
-            REPLY(UInt32, o == kHdmiOutDevice ? kAudioDeviceTransportTypeHDMI : kAudioDeviceTransportTypeBuiltIn);
+            REPLY(UInt32, o == kHdmiOutDevice ? kAudioDeviceTransportTypeHDMI :
+                          o == kBtOutDevice   ? kAudioDeviceTransportTypeBluetooth :
+                                                kAudioDeviceTransportTypeBuiltIn);
         case kAudioDevicePropertyRelatedDevices: {
-            AudioObjectID rel[3];
+            AudioObjectID rel[4];
             UInt32 n = objects(kPlugIn, kAudioObjectPropertyScopeGlobal, rel), out = 0;
             for (UInt32 i = 0; i < n && (out + 1) * sizeof(AudioObjectID) <= inDataSize; ++i) ((AudioObjectID *)outData)[out++] = rel[i];
             *outDataSize = out * (UInt32)sizeof(AudioObjectID); return 0;
@@ -334,11 +393,11 @@ static OSStatus propertyData(AudioObjectID o, const AudioObjectPropertyAddress *
         case kAudioDevicePropertyClockDomain: REPLY(UInt32, 0);
         case kAudioDevicePropertyDeviceIsAlive: REPLY(UInt32, 1);
         case kAudioDevicePropertyDeviceIsRunning:
-            REPLY(UInt32, (o == kOutDevice ? gAnalogOutIoUsers : o == kHdmiOutDevice ? gHdmiOutIoUsers : gInIoUsers) > 0);
+            REPLY(UInt32, (o == kOutDevice ? gAnalogOutIoUsers : o == kHdmiOutDevice ? gHdmiOutIoUsers : o == kBtOutDevice ? gBtOutIoUsers : gInIoUsers) > 0);
         case kAudioDevicePropertyDeviceCanBeDefaultDevice:
-            REPLY(UInt32, (o == kOutDevice || o == kHdmiOutDevice) ? (a->mScope != kAudioObjectPropertyScopeInput) : (a->mScope != kAudioObjectPropertyScopeOutput));
+            REPLY(UInt32, (o == kOutDevice || o == kHdmiOutDevice || o == kBtOutDevice) ? (a->mScope != kAudioObjectPropertyScopeInput) : (a->mScope != kAudioObjectPropertyScopeOutput));
         case kAudioDevicePropertyDeviceCanBeDefaultSystemDevice:
-            REPLY(UInt32, (o == kOutDevice || o == kHdmiOutDevice) && a->mScope != kAudioObjectPropertyScopeInput ? 1u : 0u);
+            REPLY(UInt32, (o == kOutDevice || o == kHdmiOutDevice || o == kBtOutDevice) && a->mScope != kAudioObjectPropertyScopeInput ? 1u : 0u);
         case kAudioDevicePropertyLatency: REPLY(UInt32, latencyFrames());
         case kAudioDevicePropertySafetyOffset: REPLY(UInt32, latencyFrames() + 2 * EVB10_AUDIO_PERIOD_FRAMES);
         case kAudioDevicePropertyNominalSampleRate: REPLY(Float64, kRate);
@@ -370,9 +429,9 @@ static OSStatus propertyData(AudioObjectID o, const AudioObjectPropertyAddress *
             AudioObjectID list[5];
             UInt32 n = objects(o, a->mScope, list), out = 0;
             for (UInt32 i = 0; i < n; ++i) {
-                const Boolean isCtrl = (list[i] == kVolume || list[i] == kHdmiVolume || list[i] == kInVolume ||
-                                        list[i] == kAnalogMute || list[i] == kHdmiMute || list[i] == kInMute ||
-                                        list[i] == kOutDataSource || list[i] == kHdmiDataSource || list[i] == kInDataSource);
+                const Boolean isCtrl = (list[i] == kVolume || list[i] == kHdmiVolume || list[i] == kBtVolume || list[i] == kInVolume ||
+                                        list[i] == kAnalogMute || list[i] == kHdmiMute || list[i] == kBtMute || list[i] == kInMute ||
+                                        list[i] == kOutDataSource || list[i] == kHdmiDataSource || list[i] == kBtDataSource || list[i] == kInDataSource);
                 if (s == kAudioDevicePropertyStreams && isCtrl) continue;
                 if (s == kAudioObjectPropertyControlList && !isCtrl) continue;
                 if ((out + 1) * sizeof(AudioObjectID) > inDataSize) break;
@@ -384,16 +443,18 @@ static OSStatus propertyData(AudioObjectID o, const AudioObjectPropertyAddress *
         }
     case kOutStream:
     case kHdmiOutStream:
+    case kBtOutStream:
     case kInStream: {
         const UInt32 channels = o == kInStream ? 1 : 2;
         switch (s) {
         case kAudioObjectPropertyBaseClass: REPLY(AudioClassID, kAudioObjectClassID);
         case kAudioObjectPropertyClass: REPLY(AudioClassID, kAudioStreamClassID);
         case kAudioObjectPropertyOwner:
-            REPLY(AudioObjectID, o == kOutStream ? kOutDevice : o == kHdmiOutStream ? kHdmiOutDevice : kInDevice);
+            REPLY(AudioObjectID, o == kOutStream ? kOutDevice : o == kHdmiOutStream ? kHdmiOutDevice : o == kBtOutStream ? kBtOutDevice : kInDevice);
         case kAudioObjectPropertyName:
             if (o == kOutStream) REPLY_STR("Headphone / Line Out (ES8388)");
             if (o == kHdmiOutStream) REPLY_STR("HDMI0 Digital LPCM (I2S5)");
+            if (o == kBtOutStream) REPLY_STR("Bluetooth A2DP Stereo (RTL8821CU SBC)");
             REPLY_STR("Microphone");
         case kAudioObjectPropertyOwnedObjects: *outDataSize = 0; return 0;
         case kAudioStreamPropertyIsActive: REPLY(UInt32, 1);
@@ -415,12 +476,13 @@ static OSStatus propertyData(AudioObjectID o, const AudioObjectPropertyAddress *
     }
     case kVolume:
     case kHdmiVolume:
+    case kBtVolume:
     case kInVolume: {
-        const Float32 curVol = (o == kVolume) ? gVolume : (o == kHdmiVolume) ? gHdmiVolume : gInVolume;
+        const Float32 curVol = (o == kVolume) ? gVolume : (o == kHdmiVolume) ? gHdmiVolume : (o == kBtVolume) ? gBtVolume : gInVolume;
         switch (s) {
         case kAudioObjectPropertyBaseClass: REPLY(AudioClassID, kAudioLevelControlClassID);
         case kAudioObjectPropertyClass: REPLY(AudioClassID, kAudioVolumeControlClassID);
-        case kAudioObjectPropertyOwner: REPLY(AudioObjectID, o == kVolume ? kOutDevice : o == kHdmiVolume ? kHdmiOutDevice : kInDevice);
+        case kAudioObjectPropertyOwner: REPLY(AudioObjectID, o == kVolume ? kOutDevice : o == kHdmiVolume ? kHdmiOutDevice : o == kBtVolume ? kBtOutDevice : kInDevice);
         case kAudioObjectPropertyOwnedObjects: *outDataSize = 0; return 0;
         case kAudioControlPropertyScope: REPLY(AudioObjectPropertyScope, o == kInVolume ? kAudioObjectPropertyScopeInput : kAudioObjectPropertyScopeOutput);
         case kAudioControlPropertyElement: REPLY(AudioObjectPropertyElement, kMainElement);
@@ -438,12 +500,13 @@ static OSStatus propertyData(AudioObjectID o, const AudioObjectPropertyAddress *
     }
     case kAnalogMute:
     case kHdmiMute:
+    case kBtMute:
     case kInMute: {
-        const UInt32 curMute = (o == kAnalogMute) ? gAnalogMuted : (o == kHdmiMute) ? gHdmiMuted : gInMuted;
+        const UInt32 curMute = (o == kAnalogMute) ? gAnalogMuted : (o == kHdmiMute) ? gHdmiMuted : (o == kBtMute) ? gBtMuted : gInMuted;
         switch (s) {
         case kAudioObjectPropertyBaseClass: REPLY(AudioClassID, kAudioBooleanControlClassID);
         case kAudioObjectPropertyClass: REPLY(AudioClassID, kAudioMuteControlClassID);
-        case kAudioObjectPropertyOwner: REPLY(AudioObjectID, o == kAnalogMute ? kOutDevice : o == kHdmiMute ? kHdmiOutDevice : kInDevice);
+        case kAudioObjectPropertyOwner: REPLY(AudioObjectID, o == kAnalogMute ? kOutDevice : o == kHdmiMute ? kHdmiOutDevice : o == kBtMute ? kBtOutDevice : kInDevice);
         case kAudioObjectPropertyOwnedObjects: *outDataSize = 0; return 0;
         case kAudioControlPropertyScope: REPLY(AudioObjectPropertyScope, o == kInMute ? kAudioObjectPropertyScopeInput : kAudioObjectPropertyScopeOutput);
         case kAudioControlPropertyElement: REPLY(AudioObjectPropertyElement, kMainElement);
@@ -453,12 +516,13 @@ static OSStatus propertyData(AudioObjectID o, const AudioObjectPropertyAddress *
     }
     case kOutDataSource:
     case kHdmiDataSource:
+    case kBtDataSource:
     case kInDataSource: {
-        const UInt32 dsId = (o == kHdmiDataSource) ? 'hdmo' : (o == kOutDataSource) ? 'hpou' : 'imic';
+        const UInt32 dsId = (o == kHdmiDataSource) ? 'hdmo' : (o == kBtDataSource) ? 'btou' : (o == kOutDataSource) ? 'hpou' : 'imic';
         switch (s) {
         case kAudioObjectPropertyBaseClass: REPLY(AudioClassID, kAudioSelectorControlClassID);
         case kAudioObjectPropertyClass: REPLY(AudioClassID, kAudioDataSourceControlClassID);
-        case kAudioObjectPropertyOwner: REPLY(AudioObjectID, o == kOutDataSource ? kOutDevice : o == kHdmiDataSource ? kHdmiOutDevice : kInDevice);
+        case kAudioObjectPropertyOwner: REPLY(AudioObjectID, o == kOutDataSource ? kOutDevice : o == kHdmiDataSource ? kHdmiOutDevice : o == kBtDataSource ? kBtOutDevice : kInDevice);
         case kAudioObjectPropertyOwnedObjects: *outDataSize = 0; return 0;
         case kAudioControlPropertyScope: REPLY(AudioObjectPropertyScope, o == kInDataSource ? kAudioObjectPropertyScopeInput : kAudioObjectPropertyScopeOutput);
         case kAudioControlPropertyElement: REPLY(AudioObjectPropertyElement, kMainElement);
@@ -466,6 +530,7 @@ static OSStatus propertyData(AudioObjectID o, const AudioObjectPropertyAddress *
         case kAudioSelectorControlPropertyAvailableItems: REPLY(UInt32, dsId);
         case kAudioSelectorControlPropertyItemName: {
             if (o == kHdmiDataSource) REPLY_STR("HDMI0 Digital LPCM (I2S5)");
+            if (o == kBtDataSource)   REPLY_STR("Bluetooth A2DP Audio (RTL8821CU SBC)");
             if (o == kOutDataSource)  REPLY_STR("3.5mm Headphone / Line Out (ES8388)");
             REPLY_STR("Built-in Microphone (ES8388)");
         }
@@ -624,10 +689,11 @@ __attribute__((constructor)) static void watchAudioServer(void) {_dyld_register_
 // ---- IO ----------------------------------------------------------------------------------------------------------------------------
 static OSStatus StartIO(AudioServerPlugInDriverRef d, AudioObjectID o, UInt32 client) {
     (void)d; (void)client;
-    const Boolean isOut = (o == kOutDevice || o == kHdmiOutDevice);
+    const Boolean isOut = (o == kOutDevice || o == kHdmiOutDevice || o == kBtOutDevice);
     if (!isOut && o != kInDevice) return kAudioHardwareBadObjectError;
     pthread_mutex_lock(&gLock);
     OSStatus r = 0;
+    if (o == kBtOutDevice) ensureBtAudioRing();
     UInt32 *users = isOut ? &gOutIoUsers : &gInIoUsers;
     if (*users == 0) {
         if (connectService() || !gControl) r = kAudioHardwareNotRunningError;
@@ -646,8 +712,12 @@ static OSStatus StartIO(AudioServerPlugInDriverRef d, AudioObjectID o, UInt32 cl
         (*users)++;
         if (o == kOutDevice) gAnalogOutIoUsers++;
         else if (o == kHdmiOutDevice) gHdmiOutIoUsers++;
+        else if (o == kBtOutDevice) {
+            gBtOutIoUsers++;
+            if (gBtRing) gBtRing->active = 1u;
+        }
         if (gControl && isOut) {
-            gControl->out_holes = (gAnalogOutIoUsers ? 1u : 0u) | (gHdmiOutIoUsers ? 2u : 0u);
+            gControl->out_holes = (gAnalogOutIoUsers ? 1u : 0u) | (gHdmiOutIoUsers ? 2u : 0u) | (gBtOutIoUsers ? 4u : 0u);
         }
     }
     pthread_mutex_unlock(&gLock);
@@ -655,13 +725,14 @@ static OSStatus StartIO(AudioServerPlugInDriverRef d, AudioObjectID o, UInt32 cl
 }
 static OSStatus StopIO(AudioServerPlugInDriverRef d, AudioObjectID o, UInt32 client) {
     (void)d; (void)client;
-    const Boolean isOut = (o == kOutDevice || o == kHdmiOutDevice);
+    const Boolean isOut = (o == kOutDevice || o == kHdmiOutDevice || o == kBtOutDevice);
     if (!isOut && o != kInDevice) return kAudioHardwareBadObjectError;
     pthread_mutex_lock(&gLock);
     if (o == kOutDevice && gAnalogOutIoUsers) gAnalogOutIoUsers--;
     else if (o == kHdmiOutDevice && gHdmiOutIoUsers) gHdmiOutIoUsers--;
+    else if (o == kBtOutDevice && gBtOutIoUsers && --gBtOutIoUsers == 0 && gBtRing) gBtRing->active = 0u;
     if (gControl && isOut) {
-        gControl->out_holes = (gAnalogOutIoUsers ? 1u : 0u) | (gHdmiOutIoUsers ? 2u : 0u);
+        gControl->out_holes = (gAnalogOutIoUsers ? 1u : 0u) | (gHdmiOutIoUsers ? 2u : 0u) | (gBtOutIoUsers ? 4u : 0u);
     }
     UInt32 *users = isOut ? &gOutIoUsers : &gInIoUsers;
     if (*users && --(*users) == 0) {
@@ -672,7 +743,7 @@ static OSStatus StopIO(AudioServerPlugInDriverRef d, AudioObjectID o, UInt32 cli
 }
 static OSStatus GetZeroTimeStamp(AudioServerPlugInDriverRef d, AudioObjectID o, UInt32 client, Float64 *sampleTime, UInt64 *hostTime, UInt64 *seed) {
     (void)d; (void)client;
-    const Boolean isOut = (o == kOutDevice || o == kHdmiOutDevice);
+    const Boolean isOut = (o == kOutDevice || o == kHdmiOutDevice || o == kBtOutDevice);
     if (!gControl || (!isOut && o != kInDevice)) return kAudioHardwareNotRunningError;
     uint32_t seq;
     uint64_t anchor;
@@ -690,7 +761,7 @@ static OSStatus GetZeroTimeStamp(AudioServerPlugInDriverRef d, AudioObjectID o, 
 }
 static OSStatus WillDoIOOperation(AudioServerPlugInDriverRef d, AudioObjectID o, UInt32 client, UInt32 op, Boolean *will, Boolean *inPlace) {
     (void)d; (void)client;
-    *will = ((o == kOutDevice || o == kHdmiOutDevice) && op == kAudioServerPlugInIOOperationWriteMix) ||
+    *will = ((o == kOutDevice || o == kHdmiOutDevice || o == kBtOutDevice) && op == kAudioServerPlugInIOOperationWriteMix) ||
             (o == kInDevice && op == kAudioServerPlugInIOOperationReadInput);
     *inPlace = true;
     return 0;
@@ -729,6 +800,29 @@ static OSStatus DoIOOperation(AudioServerPlugInDriverRef d, AudioObjectID o, Aud
     const uint64_t host = mach_absolute_time(), anchor = gControl->anchor_host;
     const int64_t nowFrames = host > anchor ? (int64_t)((Float64)(host - anchor) / gHostTicksPerFrame) : 0;
     Evb10AudioDiag *diag = (Evb10AudioDiag *)((uint8_t *)gControl + EVB10_AUDIO_DIAG_OFFSET);
+    if (op == kAudioServerPlugInIOOperationWriteMix && stream == kBtOutStream) {
+        if (gBtRing) {
+            const Float32 *src = main;
+            const Float32 g = gBtMuted ? 0.0f : gainFor(gBtVolume);
+            uint32_t peak = 0;
+            uint64_t wp = gBtWriteCursor;
+            for (UInt32 i = 0; i < frames; ++i, ++wp) {
+                int16_t l = toS16(src[2 * i] * g);
+                int16_t r = toS16(src[2 * i + 1] * g);
+                uint32_t al = (uint32_t)(l < 0 ? -l : l);
+                uint32_t ar = (uint32_t)(r < 0 ? -r : r);
+                if (al > peak) peak = al;
+                if (ar > peak) peak = ar;
+                int16_t *dst = gBtRing->pcm + 2u * (wp % FIREFLY_BT_AUDIO_RING_FRAMES);
+                dst[0] = l;
+                dst[1] = r;
+            }
+            gBtWriteCursor = wp;
+            gBtRing->peak_s16 = peak;
+            __atomic_store_n(&gBtRing->write_pos, wp, __ATOMIC_RELEASE);
+        }
+        return 0;
+    }
     if (op == kAudioServerPlugInIOOperationWriteMix && (stream == kOutStream || stream == kHdmiOutStream)) {
         const int32_t ahead = (int32_t)((int64_t)info->mOutputTime.mSampleTime - nowFrames);
         const int32_t skew = (int32_t)((int64_t)info->mCurrentTime.mSampleTime - nowFrames);

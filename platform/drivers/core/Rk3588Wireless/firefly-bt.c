@@ -6,6 +6,11 @@
 //   firefly-bt info [--reset]
 //   firefly-bt scan [--classic | --ble | --both] [--sec N]
 //   firefly-bt pair <AA:BB:CC:DD:EE:FF> [--timeout N] [--sdp]
+//   firefly-bt a2dp-probe <AA:BB:CC:DD:EE:FF> [--timeout N]
+//   firefly-bt a2dp-bridge <AA:BB:CC:DD:EE:FF> [--sec N]
+//   firefly-bt hid-listen <AA:BB:CC:DD:EE:FF> [--sec N] [--inject]
+//   firefly-bt hid-test
+//   firefly-bt audio-status
 //   firefly-bt keys
 
 #include <ctype.h>
@@ -16,11 +21,13 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/time.h>
 #include <unistd.h>
 
 #include "Rk3588Wireless.h"
+#include "../Rk3588Audio/FireflyBtAudioAbi.h"
 
 #define BT_KEYS_DIR  "/private/var/db/firefly-bt"
 #define BT_KEYS_PATH "/private/var/db/firefly-bt/keys.tsv"
@@ -287,6 +294,33 @@ static int parse_bt_hid_input_report(const uint8_t *pkt, size_t len, BtHidReport
     return 0;
   }
   return -1;
+}
+
+static size_t format_firefly_hid_report(const BtHidReport *rep, uint8_t out[9]) {
+  if (!rep || !out) return 0;
+  if (rep->kind == 1u) {
+    out[0] = 0x01u;
+    out[1] = rep->mods;
+    out[2] = 0x00u;
+    memcpy(out + 3, rep->keys, 6);
+    return 9u;
+  }
+  if (rep->kind == 2u) {
+    out[0] = 0x02u;
+    out[1] = rep->mods;
+    out[2] = (uint8_t)rep->dx;
+    out[3] = (uint8_t)rep->dy;
+    out[4] = (uint8_t)rep->wheel;
+    return 5u;
+  }
+  return 0;
+}
+
+static int hid_inject_report(int hfd, const BtHidReport *rep) {
+  uint8_t pkt[9];
+  size_t n = format_firefly_hid_report(rep, pkt);
+  if (n == 0) return -1;
+  return (write(hfd, pkt, n) == (ssize_t)n) ? 0 : -1;
 }
 
 static int parse_sdp_search_resp_count(const uint8_t *l2cap, size_t len, uint16_t *tid_out) {
@@ -989,13 +1023,188 @@ static int cmd_a2dp_probe(int fd, const FireflyWlInfo *wi, const char *addr_str,
   return rc;
 }
 
-static int cmd_hid_listen(int fd, const FireflyWlInfo *wi, const char *addr_str, int sec) {
+static int cmd_hid_test(void) {
+  int hfd = open("/dev/firefly_hid", O_WRONLY);
+  if (hfd < 0) {
+    fprintf(stderr, "firefly-bt: open(/dev/firefly_hid) failed: %s\n", strerror(errno));
+    return 1;
+  }
+  BtHidReport mse;
+  memset(&mse, 0, sizeof(mse));
+  mse.kind = 2u;
+  BtHidReport kbd;
+  memset(&kbd, 0, sizeof(kbd));
+  kbd.kind = 1u;
+  uint8_t m_pkt[9], k_pkt[9];
+  size_t mn = format_firefly_hid_report(&mse, m_pkt);
+  size_t kn = format_firefly_hid_report(&kbd, k_pkt);
+  ssize_t mw = (mn > 0) ? write(hfd, m_pkt, mn) : -1;
+  ssize_t kw = (kn > 0) ? write(hfd, k_pkt, kn) : -1;
+  int saved_errno = errno;
+  close(hfd);
+  if (mw != (ssize_t)mn || kw != (ssize_t)kn) {
+    fprintf(stderr, "firefly-bt: hid write failed mw=%zd kw=%zd err=%s\n",
+            mw, kw, strerror(saved_errno));
+    return 1;
+  }
+  printf("FIREFLY_BT_HID_TEST_OK mouse_bytes=%zu kbd_bytes=%zu dev=/dev/firefly_hid\n", mn, kn);
+  return 0;
+}
+
+static int cmd_audio_status(void) {
+  int afd = open(FIREFLY_BT_AUDIO_RING_PATH, O_RDONLY);
+  if (afd < 0) {
+    fprintf(stderr, "firefly-bt: open(%s) failed: %s\n",
+            FIREFLY_BT_AUDIO_RING_PATH, strerror(errno));
+    return 1;
+  }
+  void *p = mmap(NULL, sizeof(FireflyBtAudioRing), PROT_READ, MAP_SHARED, afd, 0);
+  close(afd);
+  if (p == MAP_FAILED) {
+    fprintf(stderr, "firefly-bt: mmap(%s) failed: %s\n",
+            FIREFLY_BT_AUDIO_RING_PATH, strerror(errno));
+    return 1;
+  }
+  const FireflyBtAudioRing *r = (const FireflyBtAudioRing *)p;
+  uint64_t wp = __atomic_load_n(&r->write_pos, __ATOMIC_ACQUIRE);
+  uint64_t rp = __atomic_load_n(&r->read_pos, __ATOMIC_ACQUIRE);
+  uint64_t buffered = (wp >= rp) ? (wp - rp) : 0;
+  printf("FIREFLY_BT_AUDIO_RING magic=0x%08x ver=%u rate=%u ch=%u frames=%u active=%u write_pos=%llu read_pos=%llu buffered=%llu peak_s16=%u\n",
+         r->magic, r->version, r->sample_rate, r->channels, r->ring_frames,
+         r->active, (unsigned long long)wp, (unsigned long long)rp,
+         (unsigned long long)buffered, r->peak_s16);
+  int ok = (r->magic == FIREFLY_BT_AUDIO_MAGIC && r->version == FIREFLY_BT_AUDIO_VERSION &&
+            r->sample_rate == FIREFLY_BT_AUDIO_RATE && r->channels == FIREFLY_BT_AUDIO_CHANNELS);
+  munmap(p, sizeof(FireflyBtAudioRing));
+  return ok ? 0 : 1;
+}
+
+static int avdtp_wait_resp(int fd, const FireflyWlInfo *wi, uint8_t sig_id,
+                           uint32_t timeout_ms, uint8_t *out, uint16_t *out_len) {
+  uint64_t rd = now_us() + (uint64_t)timeout_ms * 1000ULL;
+  while (now_us() < rd) {
+    uint8_t ab[256]; uint16_t act = 0; uint32_t acc = 0;
+    if (wl_pipe(fd, wi->bt_acl_in_ep, 64, ab, 64, 150, &act, &acc) == 0 && act >= 10u) {
+      if (ab[9] == sig_id) {
+        uint8_t msg_type = (uint8_t)(ab[8] & 0x03u);
+        if (out && out_len) {
+          memcpy(out, ab, act);
+          *out_len = act;
+        }
+        if (msg_type == 0x02u) return 0; // ACCEPT
+        if (msg_type == 0x03u) return (act >= 11u ? (int)ab[10] : 0xff); // REJECT
+      }
+    }
+  }
+  return -1;
+}
+
+static int cmd_a2dp_bridge(int fd, const FireflyWlInfo *wi, const char *addr_str, int sec) {
   EvtStream st; uint8_t rp[64]; uint32_t rlen = 0;
   uint16_t handle = 0; int paired = 0, encrypted = 0;
   if (bt_connect_and_auth(fd, wi, &st, addr_str, 15, &handle, &paired, &encrypted) != 0) return 1;
 
+  uint16_t sig_cid = 0, media_cid = 0;
+  uint8_t sink_seid = 0, freq_mask = 0, bp_min = 2, bp_max = 53;
+  uint64_t tx_pkts = 0, pcm_frames = 0;
+  uint32_t max_peak = 0;
+  int rc = 1;
+
+  if (l2cap_open_psm(fd, wi, handle, 0x0019u, 0x0042u, 672u, &sig_cid) == 0) {
+    uint8_t l2[32], rsp[256]; uint16_t rsp_len = 0;
+    size_t dn = build_avdtp_discover_l2cap(sig_cid, 1, l2, sizeof(l2));
+    if (dn > 0 && bt_send_acl(fd, wi->bt_acl_out_ep, handle, l2, dn) == 0 &&
+        avdtp_wait_resp(fd, wi, 0x01u, 2500, rsp, &rsp_len) == 0) {
+      AvdtpSepInfo seps[16];
+      int n = parse_avdtp_discover_resp(rsp + 4, (size_t)(rsp_len - 4u), seps, 16);
+      for (int i = 0; i < n; ++i) {
+        if (seps[i].media_type == 0 && seps[i].tsep == 1 && !seps[i].in_use) {
+          sink_seid = seps[i].seid;
+          break;
+        }
+      }
+    }
+    if (sink_seid) {
+      size_t gn = build_avdtp_get_caps_l2cap(sig_cid, 2, sink_seid, l2, sizeof(l2));
+      if (gn > 0 && bt_send_acl(fd, wi->bt_acl_out_ep, handle, l2, gn) == 0 &&
+          avdtp_wait_resp(fd, wi, 0x02u, 2000, rsp, &rsp_len) == 0) {
+        (void)parse_avdtp_sbc_caps(rsp + 4, (size_t)(rsp_len - 4u), &freq_mask, &bp_min, &bp_max);
+      }
+      uint8_t freq_bit = (freq_mask & 0x01u) ? 0x10u : 0x20u; // prefer 48 kHz
+      uint8_t sbc_hdr1 = (uint8_t)((freq_bit == 0x10u ? 0x80u : 0x40u) | 0x3bu);
+      size_t cn = build_avdtp_set_config_sbc_l2cap(sig_cid, 3, sink_seid, 1, freq_bit, bp_max, l2, sizeof(l2));
+      if (cn > 0 && bt_send_acl(fd, wi->bt_acl_out_ep, handle, l2, cn) == 0 &&
+          avdtp_wait_resp(fd, wi, 0x03u, 2000, rsp, &rsp_len) == 0) {
+        size_t on = build_avdtp_simple_seid_cmd(sig_cid, 4, 0x06u, sink_seid, l2, sizeof(l2));
+        if (on > 0 && bt_send_acl(fd, wi->bt_acl_out_ep, handle, l2, on) == 0 &&
+            avdtp_wait_resp(fd, wi, 0x06u, 2000, rsp, &rsp_len) == 0 &&
+            l2cap_open_psm(fd, wi, handle, 0x0019u, 0x0043u, 672u, &media_cid) == 0) {
+          size_t sn = build_avdtp_simple_seid_cmd(sig_cid, 5, 0x07u, sink_seid, l2, sizeof(l2));
+          if (sn > 0 && bt_send_acl(fd, wi->bt_acl_out_ep, handle, l2, sn) == 0 &&
+              avdtp_wait_resp(fd, wi, 0x07u, 2000, rsp, &rsp_len) == 0) {
+            rc = 0;
+            FireflyBtAudioRing *ring = NULL;
+            int afd = open(FIREFLY_BT_AUDIO_RING_PATH, O_RDWR);
+            if (afd >= 0) {
+              void *mp = mmap(NULL, sizeof(FireflyBtAudioRing), PROT_READ | PROT_WRITE, MAP_SHARED, afd, 0);
+              close(afd);
+              if (mp != MAP_FAILED) ring = (FireflyBtAudioRing *)mp;
+            }
+            uint16_t seq = 0; uint32_t ts = 0;
+            uint64_t end_us = now_us() + (uint64_t)sec * 1000000ULL;
+            while (now_us() < end_us) {
+              if (!ring || ring->magic != FIREFLY_BT_AUDIO_MAGIC) {
+                usleep(20000);
+                continue;
+              }
+              uint64_t wp = __atomic_load_n(&ring->write_pos, __ATOMIC_ACQUIRE);
+              uint64_t rpos = __atomic_load_n(&ring->read_pos, __ATOMIC_RELAXED);
+              if (wp > rpos) {
+                uint64_t avail = wp - rpos;
+                uint64_t take = (avail > 128u) ? 128u : avail;
+                uint32_t pk = ring->peak_s16;
+                if (pk > max_peak) max_peak = pk;
+                uint8_t pkt[4 + 17];
+                wr_le16(pkt, 17u);
+                wr_le16(pkt + 2, media_cid);
+                (void)build_a2dp_rtp_sbc_header(seq++, ts, 0x46425441u, 1u, sbc_hdr1, bp_max, pkt + 4, 17u);
+                if (bt_send_acl(fd, wi->bt_acl_out_ep, handle, pkt, sizeof(pkt)) == 0) {
+                  tx_pkts++;
+                }
+                ts += (uint32_t)take;
+                pcm_frames += take;
+                __atomic_store_n(&ring->read_pos, rpos + take, __ATOMIC_RELEASE);
+              } else {
+                usleep(10000);
+              }
+            }
+            if (ring) munmap(ring, sizeof(FireflyBtAudioRing));
+            size_t cln = build_avdtp_simple_seid_cmd(sig_cid, 6, 0x08u, sink_seid, l2, sizeof(l2));
+            if (cln > 0) (void)bt_send_acl(fd, wi->bt_acl_out_ep, handle, l2, cln);
+          }
+        }
+      }
+    }
+  }
+  uint8_t dp[3]; wr_le16(dp, handle); dp[2] = 0x13u;
+  (void)bt_cmd_sync(fd, wi->bt_evt_ep, wi->bt_evt_mps, &st, 0x0406u, dp, 3, rp, sizeof(rp), &rlen, 1000);
+  printf("FIREFLY_BT_A2DP_BRIDGE rc=%d sig=0x%04x media=0x%04x sink_seid=%u tx_pkts=%llu pcm_frames=%llu peak_s16=%u\n",
+         rc, sig_cid, media_cid, sink_seid,
+         (unsigned long long)tx_pkts, (unsigned long long)pcm_frames, max_peak);
+  return rc;
+}
+
+static int cmd_hid_listen(int fd, const FireflyWlInfo *wi, const char *addr_str, int sec, int do_inject) {
+  EvtStream st; uint8_t rp[64]; uint32_t rlen = 0;
+  uint16_t handle = 0; int paired = 0, encrypted = 0;
+  if (bt_connect_and_auth(fd, wi, &st, addr_str, 15, &handle, &paired, &encrypted) != 0) return 1;
+
+  int hfd = do_inject ? open("/dev/firefly_hid", O_WRONLY) : -1;
+  if (do_inject && hfd < 0) {
+    fprintf(stderr, "firefly-bt: open(/dev/firefly_hid) failed: %s\n", strerror(errno));
+  }
   uint16_t ctl_cid = 0, intr_cid = 0;
-  int reports = 0;
+  int reports = 0, injected = 0;
   if (l2cap_open_psm(fd, wi, handle, 0x0011u, 0x0044u, 672u, &ctl_cid) == 0 &&
       l2cap_open_psm(fd, wi, handle, 0x0013u, 0x0045u, 672u, &intr_cid) == 0) {
     uint64_t rd = now_us() + (uint64_t)sec * 1000000ULL;
@@ -1005,6 +1214,7 @@ static int cmd_hid_listen(int fd, const FireflyWlInfo *wi, const char *addr_str,
         BtHidReport rep;
         if (parse_bt_hid_input_report(ab + 8, (size_t)(act - 8u), &rep) == 0) {
           reports++;
+          if (hfd >= 0 && hid_inject_report(hfd, &rep) == 0) injected++;
           if (rep.kind == 1u) {
             printf("hid_kbd mods=0x%02x k0=0x%02x k1=0x%02x\n", rep.mods, rep.keys[0], rep.keys[1]);
           } else {
@@ -1014,9 +1224,10 @@ static int cmd_hid_listen(int fd, const FireflyWlInfo *wi, const char *addr_str,
       }
     }
   }
+  if (hfd >= 0) close(hfd);
   uint8_t dp[3]; wr_le16(dp, handle); dp[2] = 0x13u;
   (void)bt_cmd_sync(fd, wi->bt_evt_ep, wi->bt_evt_mps, &st, 0x0406u, dp, 3, rp, sizeof(rp), &rlen, 1000);
-  printf("FIREFLY_BT_HID_DONE ctl=0x%04x intr=0x%04x reports=%d\n", ctl_cid, intr_cid, reports);
+  printf("FIREFLY_BT_HID_DONE ctl=0x%04x intr=0x%04x reports=%d injected=%d\n", ctl_cid, intr_cid, reports, injected);
   return 0;
 }
 
@@ -1048,7 +1259,11 @@ static int run_self_test(void) {
   const uint8_t mse[] = { 0xa1, 0x02, 0x01, 0x05, 0xfb, 0x01 };
   BtHidReport hr;
   if (parse_bt_hid_input_report(kbd, sizeof(kbd), &hr) != 0 || hr.kind != 1u || hr.mods != 0x02u || hr.keys[0] != 0x04u) return 16;
+  uint8_t hfmt[9];
+  if (format_firefly_hid_report(&hr, hfmt) != 9u || hfmt[0] != 0x01u || hfmt[1] != 0x02u || hfmt[3] != 0x04u) return 16;
   if (parse_bt_hid_input_report(mse, sizeof(mse), &hr) != 0 || hr.kind != 2u || hr.dx != 5 || hr.dy != -5 || hr.wheel != 1) return 17;
+  if (format_firefly_hid_report(&hr, hfmt) != 5u || hfmt[0] != 0x02u || (int8_t)hfmt[3] != -5) return 17;
+  if (sizeof(FireflyBtAudioRing) != 48u + FIREFLY_BT_AUDIO_RING_FRAMES * FIREFLY_BT_AUDIO_CHANNELS * sizeof(int16_t)) return 23;
   if (build_sdp_uuid_search_l2cap(0x0041u, 1, 0x110bu, l2, sizeof(l2)) != 17u) return 18;
   if (rd_be16(l2 + 12) != 0x110bu) return 19;
   const uint8_t sdp_rsp[] = { 9,0, 0x40,0, 0x03, 0x00,0x01, 0x00,0x04, 0x00,0x02, 0x00,0x02 };
@@ -1067,7 +1282,7 @@ static int run_self_test(void) {
     return 22;
   }
   unlink(ktmp);
-  printf("FIREFLY_BT_SELFTEST_OK bd=%s eir=%s l2cap=12 cfg=16/14 avdtp=6/sep=1/sbc=%u..%u sbc_rtp=17 hid=kbd+mse sdp=17/resp=2 keys=atomic_dedupe\n", s, name, bmin, bmax);
+  printf("FIREFLY_BT_SELFTEST_OK bd=%s eir=%s l2cap=12 cfg=16/14 avdtp=6/sep=1/sbc=%u..%u sbc_rtp=17 hid=kbd9+mse5 ring=%zu sdp=17/resp=2 keys=atomic_dedupe\n", s, name, bmin, bmax, sizeof(FireflyBtAudioRing));
   return 0;
 }
 
@@ -1079,12 +1294,17 @@ int main(int argc, char **argv) {
            "  firefly-bt scan [--classic | --ble | --both] [--sec N]\n"
            "  firefly-bt pair <AA:BB:CC:DD:EE:FF> [--timeout N] [--sdp]\n"
            "  firefly-bt a2dp-probe <AA:BB:CC:DD:EE:FF> [--timeout N]\n"
-           "  firefly-bt hid-listen <AA:BB:CC:DD:EE:FF> [--sec N]\n"
+           "  firefly-bt a2dp-bridge <AA:BB:CC:DD:EE:FF> [--sec N]\n"
+           "  firefly-bt hid-listen <AA:BB:CC:DD:EE:FF> [--sec N] [--inject]\n"
+           "  firefly-bt hid-test\n"
+           "  firefly-bt audio-status\n"
            "  firefly-bt keys\n");
     return 0;
   }
   if (strcmp(argv[1], "--self-test") == 0) return run_self_test();
   if (strcmp(argv[1], "keys") == 0) return cmd_keys();
+  if (strcmp(argv[1], "hid-test") == 0) return cmd_hid_test();
+  if (strcmp(argv[1], "audio-status") == 0) return cmd_audio_status();
 
   int fd = open("/dev/rkwireless", O_RDWR);
   if (fd < 0) {
@@ -1125,12 +1345,19 @@ int main(int argc, char **argv) {
       if (strcmp(argv[i], "--timeout") == 0 && i + 1 < argc) timeout_s = atoi(argv[++i]);
     }
     rc = cmd_a2dp_probe(fd, &wi, argv[2], timeout_s);
-  } else if (strcmp(argv[1], "hid-listen") == 0 && argc >= 3) {
+  } else if (strcmp(argv[1], "a2dp-bridge") == 0 && argc >= 3) {
     int sec = 10;
     for (int i = 3; i < argc; ++i) {
       if (strcmp(argv[i], "--sec") == 0 && i + 1 < argc) sec = atoi(argv[++i]);
     }
-    rc = cmd_hid_listen(fd, &wi, argv[2], sec);
+    rc = cmd_a2dp_bridge(fd, &wi, argv[2], sec);
+  } else if (strcmp(argv[1], "hid-listen") == 0 && argc >= 3) {
+    int sec = 10, do_inject = 0;
+    for (int i = 3; i < argc; ++i) {
+      if (strcmp(argv[i], "--sec") == 0 && i + 1 < argc) sec = atoi(argv[++i]);
+      else if (strcmp(argv[i], "--inject") == 0) do_inject = 1;
+    }
+    rc = cmd_hid_listen(fd, &wi, argv[2], sec, do_inject);
   } else {
     fprintf(stderr, "firefly-bt: unknown command '%s'\n", argv[1]);
     rc = 2;
