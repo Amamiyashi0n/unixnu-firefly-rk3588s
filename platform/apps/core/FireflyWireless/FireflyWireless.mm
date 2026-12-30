@@ -1480,8 +1480,17 @@ static int runGuiWorker(bool interactiveLoop, const char *optSsid, const char *o
     st.interactiveUi = interactiveLoop;
     (void)loadLiveStaStatusIntoState(&st);
 
-    if (interactiveLoop && st.staOnline) {
-      // Non-disruptive interactive launch while EHCI1 Wi-Fi STA is already online!
+    bool staBusy = st.staOnline;
+    if (!staBusy) {
+      int lfd = open("/private/var/run/firefly-wifi-sta.lock", O_RDONLY);
+      if (lfd >= 0) {
+        if (flock(lfd, LOCK_EX | LOCK_NB) != 0) staBusy = true;
+        else (void)flock(lfd, LOCK_UN);
+        close(lfd);
+      }
+    }
+    if (staBusy) {
+      // Non-disruptive launch (interactive OR benchmark) while EHCI1 Wi-Fi STA is active!
       int fd = open("/dev/rkwireless", O_RDWR);
       if (fd >= 0) {
         (void)ioctl(fd, FIREFLY_WL_IOC_INFO, &st.hwInfo);
@@ -1491,14 +1500,14 @@ static int runGuiWorker(bool interactiveLoop, const char *optSsid, const char *o
       st.ap5gCount = (strncmp(st.staBand, "5", 1) == 0) ? 1u : 0u;
       st.ap2gCount = st.ap5gCount ? 0u : 1u;
       snprintf(st.aps[0].ssid, sizeof(st.aps[0].ssid), "%s", st.staSsid[0] ? st.staSsid : "Connected-AP");
-      snprintf(st.aps[0].bssid, sizeof(st.aps[0].bssid), "ONLINE (%s)", st.staIfname);
+      snprintf(st.aps[0].bssid, sizeof(st.aps[0].bssid), "ONLINE (%s)", st.staIfname[0] ? st.staIfname : "en1");
       st.aps[0].is5g = (st.ap5gCount == 1u);
       st.aps[0].channel = st.staChannel;
       st.aps[0].rssiDbm = st.staRssi;
       snprintf(st.aps[0].phyMode, sizeof(st.aps[0].phyMode), "802.11ac %uM", st.staBwMhz ? st.staBwMhz : 80u);
       snprintf(st.aps[0].security, sizeof(st.aps[0].security), "WPA2-CCMP");
       printf("[1/6] Live Wi-Fi STA Active (%s %s ch%u %d dBm ip=%s) — preserving live EHCI1 link\n",
-             st.staIfname, st.staBand, st.staChannel, st.staRssi, st.staIp);
+             st.staIfname[0] ? st.staIfname : "en1", st.staBand, st.staChannel, st.staRssi, st.staIp);
       // Concurrent non-disruptive Bluetooth 4.2 BLE Active Scan over EHCI1 Interface 0 (zero Wi-Fi MAC touch)
       if (runActiveBle42Scan(&st, 800u)) {
         printf("[2/6] Concurrent BLE 4.2 Scan over EHCI1 OK: peers=%u reports=%u strongest=%d dBm\n",

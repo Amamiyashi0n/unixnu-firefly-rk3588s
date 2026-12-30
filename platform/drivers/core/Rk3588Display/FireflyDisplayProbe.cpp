@@ -760,7 +760,10 @@ void native_legacy_display_late_probe(void) {
                     }
                     sgx->registerService();
                     if (agxSvc) {
+                        const uint32_t gpuVend = 0x13b5u, gpuDev = 0xa867u;
                         agxSvc->setProperty("model", "Arm Mali-G610 MC4");
+                        if (OSData *vd = OSData::withBytes(&gpuVend, 4)) { agxSvc->setProperty("vendor-id", vd); vd->release(); }
+                        if (OSData *dd = OSData::withBytes(&gpuDev, 4))  { agxSvc->setProperty("device-id", dd); dd->release(); }
                         agxSvc->setProperty("gpu-core-count", 4ULL, 32);
                         agxSvc->setProperty("VRAM,totalMB", static_cast<uint64_t>(poolMib), 32);
                         agxSvc->setProperty("IOFBMemorySize", vramBytes, 32);

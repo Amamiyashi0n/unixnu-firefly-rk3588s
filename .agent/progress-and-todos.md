@@ -665,3 +665,12 @@
   - `WindowServer` 采样确认非死锁/非自旋（`__psynch_cvwait` `2,288`、`mali-fence #6240 timeouts=0`）；`en1` 41.3 MB 镜像下载 `3.24 MB/s` (`25.9 Mbps`, `base rtt=3 ms`)；`en1` 断线自动重连实测恢复 `DHCPv4 + IPv6 SLAAC + 3/3 0% loss + HTTPS 200 (0.213s)`。
   - 全量验证（冷启动零手动复位）：`firefly-net-bench --uid501` `6/6 PASS`、`FireflyStatusBar --self-test` `OK`、`FireflyMonitor`/`FireflyEdgeServer`/`FireflyControlDeck` `PASS`、`firefly-drivers-e2e` `23/23` `136/136` `fails=0`、`firefly-usb-bench` `64/64`、`firefly-gicphy-iov-e2e` `4/4`、`firefly-audio-bench` `underruns=0`、`mali-vk-bench` `1,354.6 FPS / YCbCr 117.3/131.3 FPS`、`firefly-4k-codec-bench` / `firefly-avfoundation-bench` / `firefly-hdr10-vt-bench` 全绿；eMMC `fsync` 写 `115.7 MB/s`；`/usr/bin/{python3,git,clang}` 全部原生可用。
   - 镜像 `sequoia-probe-435.img` (`sha256=1f29adbf2a71cfca3c0632dc8b51c2f94a6ba62e5ac2625a88992420b7a503b4`)。
+
+- **Probe 436 (`v330`, hook 与内核属性适配收口全部剩余 6 项缺口)**:
+  - `NativeEmmc.cpp` 在 `NativeEmmcBlock::start()` 注入 `Protocol Characteristics`（`Physical Interconnect=eMMC`、`Location=Internal/External`）、`Device Characteristics`（`Rockchip` / `RK3588S eMMC 5.1` / `Solid State`）与 `Internal=true`；实机 `diskutil list` 显示 `(internal, physical)`、`SPStorageDataType` 显示 `Device Name: RK3588S eMMC 5.1 / Medium Type: SSD / Protocol: eMMC / Internal: Yes`。
+  - `FireflyDisplayProbe.cpp` 在 `agxSvc` 补齐 `vendor-id=0x13b5` / `device-id=0xa867`。
+  - 新增 `firefly-sp-hook.m`（安装至 `/usr/local/bin/system_profiler`，支持文本与 `-xml` 双模式），动态读取 `debug.firefly_wireless` 实时补全 `SPBluetoothDataType`（`State: On`、`Chipset: Realtek RTL8821CU (Bluetooth 4.2)`、真实 `Address`/FW、`Transport: USB`、`Vendor ID: 0x0BDA`）与 `SPDisplaysDataType`（`Arm Mali-G610 MC4`、`Vendor: ARM (0x13b5)`），其余参数零开销直通 `/usr/sbin/system_profiler`。
+  - `FireflyWireless.mm` 在 `firefly-wifi-sta` 持有锁或在线时自动走无扰并发路径（含 `--benchmark` 模式），实测在线 `en1` 下 `29` 个 BLE 节点、`326.6 FPS`、`usb_err=0`、`ALL PASSED` 且零断连。
+  - `build-userland.sh` 禁用冗余的 `com.apple.PerfPowerServices` 与 `com.apple.spindump`，`launchctl list` 非零退出项归零。
+  - `hw.physmem` 保持 Apple ABI 兼容 32 位 `SYSCTL_COMPAT_UINT`（`4,261,412,864`），真实 64 位内存由 `hw.memsize=hw.memsize_usable=8,251,883,520`（`7,869.61 MiB` / `99.16%`）完整暴露。
+  - `v330` 段尺寸精确一致，PAC 符号对齐同步 `48 + 200 = 248`；镜像 `sequoia-probe-436.img` (`sha256=c7bbb79b15880950c543415d2278ac71c8a300b1e4b09a711b4cbc7302b1ee46`)。

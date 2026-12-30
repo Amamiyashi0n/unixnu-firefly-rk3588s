@@ -14,7 +14,7 @@ CORE_TARGETS=(
   FireflyWireless FireflyStatusBar FireflyMonitor FireflyVision FireflyAudioStudio
   FireflyMediaForge FireflyControlDeck FireflyEdgeServer FireflyAudio
   firefly-adbd firefly-netd firefly-net-bench
-  firefly-wifi-scan firefly-wifi-sta firefly-wifi-xpc-stub firefly-wireless-bench
+  firefly-wifi-scan firefly-wifi-sta firefly-wifi-xpc-stub firefly-sp-hook firefly-wireless-bench
   firefly-gmac-bench firefly-usb-bench firefly-usbhci firefly-drivers-e2e
 )
 
@@ -138,7 +138,7 @@ build_one() {
       ;;
     # Group F: arm64/arm64e C daemons & wireless tools
     firefly-wifi-scan|firefly-wireless-bench) build_c_bin arm64 core/Rk3588Wireless "$name" ;;
-    firefly-wifi-xpc-stub)
+    firefly-wifi-xpc-stub|firefly-sp-hook)
       "$FIREFLY_LLVM_CLANG" \
         -target arm64-apple-macos15.0 -isysroot "$SDK_PATH" \
         -Wl,-syslibroot,"$FIREFLY_SDK_STUBS" \
@@ -148,7 +148,7 @@ build_one() {
         -Wall -Wextra -Wno-deprecated-declarations -B"$FIREFLY_CLT_BIN" \
         -Wl,-dead_strip -Wl,-adhoc_codesign -Wl,-S -Wl,-x \
         -framework Foundation -framework CoreFoundation \
-        "$REPO_ROOT/platform/drivers/core/Rk3588Wireless/firefly-wifi-xpc-stub.m" \
+        "$REPO_ROOT/platform/drivers/core/Rk3588Wireless/$name.m" \
         -o "$FIREFLY_SCRATCH/$name"
       ;;
     firefly-wifi-sta)
@@ -375,6 +375,7 @@ SETUP_APPS = [
 STANDALONE_BINS = [
     "firefly-gmac-bench", "firefly-usb-bench", "firefly-usbhci", "firefly-drivers-e2e",
     "firefly-netd", "firefly-net-bench", "firefly-wifi-sta", "firefly-wifi-xpc-stub",
+    "firefly-sp-hook",
 ]
 
 setup_map = {n: (m & 0o777, b) for (n, m, b) in files}
@@ -408,6 +409,7 @@ if "desktop/setup.sh" in setup_map:
             block_lines.append(f"/bin/ln -sf /Library/GPUBundles/NativeMaliMetal.bundle/Contents/MacOS/{e2e} /usr/local/bin/{e2e}")
     for bname in STANDALONE_BINS:
         block_lines.append(f"/bin/ln -sf /Library/GPUBundles/NativeMaliMetal.bundle/Contents/MacOS/{bname} /usr/local/bin/{bname}")
+    block_lines.append("/bin/ln -sf /Library/GPUBundles/NativeMaliMetal.bundle/Contents/MacOS/firefly-sp-hook /usr/local/bin/system_profiler")
     block_lines.extend([
         "/bin/launchctl bootout system/org.unixnu.firefly.netd 2>/dev/null || true",
         "/bin/rm -f /Library/LaunchDaemons/org.unixnu.firefly.netd.plist /private/var/run/firefly-netd.json /private/var/run/firefly-netd.dns 2>/dev/null || true",
@@ -440,7 +442,7 @@ if "desktop/setup.sh" in setup_map:
         "if [ -f /Library/GPUBundles/NativeMaliMetal.bundle/Contents/MacOS/FireflyPlayer ] && [ -d /Applications/FireflyPlayer.app/Contents/MacOS ]; then",
         "  /bin/ln -sf /Library/GPUBundles/NativeMaliMetal.bundle/Contents/MacOS/FireflyPlayer /Applications/FireflyPlayer.app/Contents/MacOS/FireflyPlayer 2>/dev/null || true",
         "fi",
-        "for svc in com.apple.oahd com.apple.oahd-root-helper com.apple.RosettaUpdateService com.apple.iomfb_fdr_loader com.apple.ucupdate.plist com.apple.remotemanagementd com.apple.accessoryupdaterd com.apple.mdmclient.daemon com.apple.mobile.NRDUpdated com.apple.bridgeOSUpdateProxy com.apple.idleassetsd com.apple.usbctelemetryd com.apple.AssetCache.builtin com.apple.AssetCacheLocatorService com.apple.AssetCacheTetheratorService com.apple.InstallerDiagnostics.installerdiagd com.apple.SoftwareUpdateNotificationManager com.apple.liquiddetectiond com.apple.modelmanagerd com.apple.dprivacyd com.apple.mobileactivationd com.apple.security.cryptexd com.apple.nfcd com.apple.scsid com.apple.airportd com.apple.AirPlayXPCHelper com.apple.dasd com.apple.deviceinterfaced; do",
+        "for svc in com.apple.oahd com.apple.oahd-root-helper com.apple.RosettaUpdateService com.apple.iomfb_fdr_loader com.apple.ucupdate.plist com.apple.remotemanagementd com.apple.accessoryupdaterd com.apple.mdmclient.daemon com.apple.mobile.NRDUpdated com.apple.bridgeOSUpdateProxy com.apple.idleassetsd com.apple.usbctelemetryd com.apple.AssetCache.builtin com.apple.AssetCacheLocatorService com.apple.AssetCacheTetheratorService com.apple.InstallerDiagnostics.installerdiagd com.apple.SoftwareUpdateNotificationManager com.apple.liquiddetectiond com.apple.modelmanagerd com.apple.dprivacyd com.apple.mobileactivationd com.apple.security.cryptexd com.apple.nfcd com.apple.scsid com.apple.airportd com.apple.AirPlayXPCHelper com.apple.dasd com.apple.deviceinterfaced com.apple.PerfPowerServices com.apple.spindump; do",
         "  /bin/launchctl disable \"system/$svc\" 2>/dev/null || true",
         "done",
         "for dom in user/0 user/202 gui/501; do",

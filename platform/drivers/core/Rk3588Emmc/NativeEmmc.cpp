@@ -593,6 +593,25 @@ bool NativeEmmcBlock::start(IOService *provider) {
   setProperty("IOMaximumSegmentCountWrite", static_cast<uint64_t>(emmc::kMaxAdmaDesc), 64);
   setProperty("IOMaximumSegmentByteCountRead", static_cast<uint64_t>(kChunkBytes), 64);
   setProperty("IOMaximumSegmentByteCountWrite", static_cast<uint64_t>(kChunkBytes), 64);
+  if (OSDictionary *proto = OSDictionary::withCapacity(2)) {
+    const char *loc = (extIo || ram) ? "External" : "Internal";
+    const char *bus = extIo ? "USB" : (ram ? "RAM" : "eMMC");
+    if (OSString *s = OSString::withCString(bus)) { proto->setObject("Physical Interconnect", s); s->release(); }
+    if (OSString *s = OSString::withCString(loc)) { proto->setObject("Physical Interconnect Location", s); s->release(); }
+    setProperty("Protocol Characteristics", proto);
+    proto->release();
+  }
+  if (!extIo && !ram) {
+    setProperty("Internal", kOSBooleanTrue);
+    if (OSDictionary *devc = OSDictionary::withCapacity(4)) {
+      if (OSString *s = OSString::withCString("Rockchip"))           { devc->setObject("Vendor Name", s); s->release(); }
+      if (OSString *s = OSString::withCString("RK3588S eMMC 5.1"))   { devc->setObject("Product Name", s); s->release(); }
+      if (OSString *s = OSString::withCString("Solid State"))        { devc->setObject("Medium Type", s); s->release(); }
+      if (OSString *s = OSString::withCString("1.0"))                { devc->setObject("Product Revision Level", s); s->release(); }
+      setProperty("Device Characteristics", devc);
+      devc->release();
+    }
+  }
   online = true;
   registerService();
   return true;
