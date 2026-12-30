@@ -736,3 +736,10 @@
     - `firefly-bt --self-test`：`FIREFLY_BT_SELFTEST_OK ... sbc_enc=118/crc=ok rtp=13 hid=kbd9+mse5 ring=65584 ...`。
     - `firefly-bt sbc-bench`：`sine bp=35` `375` 帧 `31.01 ms`（`32.25x`）；`sine bp=53` `750` 帧 `36.72 ms`（`54.47x`）；`CoreAudio -> FireflyBtAudioRing`（`68096` 帧, `peak_s16=13106`）→ `sbc-bench --ring --bitpool 53`：`375` 帧 `44250 B` **`9.61 ms`（`104.06x` 实时速度，`crc_ok=375/375`）**。
     - `hid-test`（`mouse_bytes=5 kbd_bytes=9 dev=/dev/firefly_hid`）、`scan --ble --sec 3`（`ble=30 ble_reports=241`）、`SPAudioDataType` `4` 设备全部通过。
+
+- **Probe 491 (`v330`, 修复 `bt_send_acl` 512 B 截断 + `a2dp-bridge` 实时节拍与积压清理 + 多帧 RTP/SBC 自检)**:
+  - **关键修复（`firefly-bt.c`）**：
+    - `bt_send_acl()` 缓冲区由 `512 B` 升至 `1024 B`（对齐 `RTL8821CU` `acl_mtu=1021` 且低于 `FIREFLY_WL_MAX_PIPE_BYTES=4608`），修复多帧 SBC RTP 包（如 5 帧 `bitpool=53` 的 `607 B` 包）被静默丢弃的问题。
+    - 抽取 `a2dp_pack_rtp_sbc_packet()` 并在 `--self-test` 验证 5 帧 `607 B` L2CAP/RTP/SBC 打包与每帧 CRC-8；`a2dp-bridge` 增加开流清旧积压（`read_pos = write_pos`）、环缓冲溢出追赶（保留半缓冲）以及按采样率实时节拍发送（防止打满耳机抖动缓冲）。
+  - **实机验证（`sequoia-probe-491.img`, `sha256=ed7b17a1cb281e7d0812abab93ad21bf14a6f6ce12bad9ec7036e0aa1c8b53ac`, 已晋升 `sequoia-probe.img` 并 `--keep 1` 回收 `148.00 MiB`）**：`firefly-bt --self-test`（`rtp=13/pkt5=607`）、`sbc-bench`（`33.22x` @ bp=53）、`hid-test`、`scan --ble --sec 2`（`ble=22 ble_reports=147`）、`SPAudioDataType` `4` 设备、`firefly-usb-bench`（`FIREFLY_USB5_E2E_PASS`）、`firefly-net-bench --uid501`（`FIREFLY_NET_BENCH_ALL_6_OF_6_PASSED`, `5.69 Mbps`）全部通过。
+  - **外部硬件实查**：`diskutil list` 仅见内部 `disk0`/`disk1`；`en0` `status: inactive`；`debug.firefly_usb` `active_port=0 ext_disk=0 hid_kbd=0 hid_mouse=0`；`scan --classic --sec 4` 仅见邻近打印机设备（无配对模式耳机/键鼠）。

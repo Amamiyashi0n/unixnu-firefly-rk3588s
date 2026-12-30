@@ -448,7 +448,7 @@ static void bt_set_event_masks(int fd, const FireflyWlInfo *wi, EvtStream *st) {
 }
 
 static int bt_send_acl(int fd, uint8_t acl_out_ep, uint16_t handle, const uint8_t *l2cap, size_t len) {
-  uint8_t pkt[512];
+  uint8_t pkt[1024];
   if (4u + len > sizeof(pkt)) return -1;
   wr_le16(pkt, (uint16_t)((handle & 0x0fffu) | (0x02u << 12))); // PB=10 first non-auto-flushable
   wr_le16(pkt + 2, (uint16_t)len);
@@ -1153,6 +1153,25 @@ static int avdtp_wait_resp(int fd, const FireflyWlInfo *wi, uint8_t sig_id,
   return -1;
 }
 
+static size_t a2dp_pack_rtp_sbc_packet(FireflySbcEncoder *sbc, uint16_t media_cid,
+                                       uint16_t seq, uint32_t ts, uint32_t ssrc,
+                                       const int16_t *pcm_interleaved, size_t nfr,
+                                       uint8_t *pkt, size_t pkt_cap) {
+  const size_t flen = firefly_sbc_frame_len(sbc->bitpool);
+  const size_t need = 4u + 13u + nfr * flen;
+  if (!sbc || !pcm_interleaved || !pkt || nfr == 0 || nfr > 15u || need > pkt_cap) return 0;
+  size_t off = 4u + build_a2dp_rtp_sbc_header(seq, ts, ssrc, (uint8_t)nfr, pkt + 4, pkt_cap - 4u);
+  for (size_t f = 0; f < nfr; ++f) {
+    size_t wrote = firefly_sbc_encode_frame(sbc, pcm_interleaved + f * FIREFLY_SBC_PCM_FRAMES * 2u,
+                                            pkt + off, pkt_cap - off);
+    if (wrote != flen) return 0;
+    off += wrote;
+  }
+  wr_le16(pkt, (uint16_t)(off - 4u));
+  wr_le16(pkt + 2, media_cid);
+  return off;
+}
+
 static int cmd_a2dp_bridge(int fd, const FireflyWlInfo *wi, const char *addr_str, int sec) {
   EvtStream st; uint8_t rp[64]; uint32_t rlen = 0;
   uint16_t handle = 0; int paired = 0, encrypted = 0;
@@ -1212,9 +1231,16 @@ static int cmd_a2dp_bridge(int fd, const FireflyWlInfo *wi, const char *addr_str
               close(afd);
               if (mp != MAP_FAILED) ring = (FireflyBtAudioRing *)mp;
             }
+            const uint32_t sr_hz = (freq_idx == 3u) ? 48000u : 44100u;
+            if (ring && ring->magic == FIREFLY_BT_AUDIO_MAGIC) {
+              uint64_t wp0 = __atomic_load_n(&ring->write_pos, __ATOMIC_ACQUIRE);
+              __atomic_store_n(&ring->read_pos, wp0, __ATOMIC_RELEASE);
+            }
             uint16_t seq = 0; uint32_t ts = 0;
-            uint64_t end_us = now_us() + (uint64_t)sec * 1000000ULL;
-            int16_t pcm[FIREFLY_SBC_PCM_FRAMES * 2];
+            uint64_t now0 = now_us();
+            uint64_t next_send_us = now0;
+            uint64_t end_us = now0 + (uint64_t)sec * 1000000ULL;
+            int16_t pcm[7 * FIREFLY_SBC_PCM_FRAMES * 2];
             uint8_t pkt[4 + 13 + 7 * FIREFLY_SBC_MAX_FRAME_BYTES];
             while (now_us() < end_us) {
               if (!ring || ring->magic != FIREFLY_BT_AUDIO_MAGIC) {
@@ -1224,28 +1250,38 @@ static int cmd_a2dp_bridge(int fd, const FireflyWlInfo *wi, const char *addr_str
               uint64_t wp = __atomic_load_n(&ring->write_pos, __ATOMIC_ACQUIRE);
               uint64_t rpos = __atomic_load_n(&ring->read_pos, __ATOMIC_RELAXED);
               uint64_t avail = (wp > rpos) ? (wp - rpos) : 0;
+              if (avail > FIREFLY_BT_AUDIO_RING_FRAMES) {
+                rpos = wp - (FIREFLY_BT_AUDIO_RING_FRAMES / 2u);
+                avail = wp - rpos;
+              }
               if (avail >= FIREFLY_SBC_PCM_FRAMES) {
+                uint64_t cur = now_us();
+                if (cur < next_send_us) {
+                  uint64_t wait_us = next_send_us - cur;
+                  usleep((useconds_t)(wait_us > 20000u ? 20000u : wait_us));
+                  continue;
+                }
                 size_t nfr = (size_t)(avail / FIREFLY_SBC_PCM_FRAMES);
                 if (nfr > max_fr) nfr = max_fr;
                 uint32_t pk = ring->peak_s16;
                 if (pk > max_peak) max_peak = pk;
-                size_t off = 4 + build_a2dp_rtp_sbc_header(seq++, ts, 0x46425441u, (uint8_t)nfr, pkt + 4, 13u);
                 for (size_t f = 0; f < nfr; ++f) {
                   for (uint32_t i = 0; i < FIREFLY_SBC_PCM_FRAMES; ++i) {
                     uint32_t idx = (uint32_t)((rpos + f * FIREFLY_SBC_PCM_FRAMES + i) & (FIREFLY_BT_AUDIO_RING_FRAMES - 1u));
-                    pcm[i * 2 + 0] = ring->pcm[idx * 2 + 0];
-                    pcm[i * 2 + 1] = ring->pcm[idx * 2 + 1];
+                    pcm[(f * FIREFLY_SBC_PCM_FRAMES + i) * 2 + 0] = ring->pcm[idx * 2 + 0];
+                    pcm[(f * FIREFLY_SBC_PCM_FRAMES + i) * 2 + 1] = ring->pcm[idx * 2 + 1];
                   }
-                  off += firefly_sbc_encode_frame(&sbc, pcm, pkt + off, sizeof(pkt) - off);
                 }
-                wr_le16(pkt, (uint16_t)(off - 4u));
-                wr_le16(pkt + 2, media_cid);
-                if (bt_send_acl(fd, wi->bt_acl_out_ep, handle, pkt, off) == 0) {
+                size_t off = a2dp_pack_rtp_sbc_packet(&sbc, media_cid, seq++, ts, 0x46425441u,
+                                                      pcm, nfr, pkt, sizeof(pkt));
+                if (off > 0 && bt_send_acl(fd, wi->bt_acl_out_ep, handle, pkt, off) == 0) {
                   tx_pkts++;
                 }
                 uint64_t consumed = (uint64_t)nfr * FIREFLY_SBC_PCM_FRAMES;
                 ts += (uint32_t)consumed;
                 pcm_frames += consumed;
+                uint64_t pkt_dur_us = (consumed * 1000000ULL) / sr_hz;
+                next_send_us = (next_send_us + pkt_dur_us > cur) ? (next_send_us + pkt_dur_us) : (cur + pkt_dur_us);
                 __atomic_store_n(&ring->read_pos, rpos + consumed, __ATOMIC_RELEASE);
               } else {
                 usleep(4000);
@@ -1343,6 +1379,20 @@ static int run_self_test(void) {
     if (sfrm[3] != firefly_sbc_crc8(cb, sizeof(cb))) return 26;
     uint32_t nz = 0; for (size_t i = 12; i < 118u; ++i) nz += (sfrm[i] != 0);
     if (nz < 16u) return 27;
+    int16_t mpcm[5 * FIREFLY_SBC_PCM_FRAMES * 2];
+    uint8_t mpkt[4 + 13 + 5 * FIREFLY_SBC_MAX_FRAME_BYTES];
+    for (uint32_t i = 0; i < 5u * FIREFLY_SBC_PCM_FRAMES; ++i) {
+      int16_t v = (int16_t)(10000.0 * sin(2.0 * 3.14159265358979323846 * 440.0 * (double)i / 48000.0));
+      mpcm[i * 2 + 0] = v;
+      mpcm[i * 2 + 1] = v;
+    }
+    size_t mlen = a2dp_pack_rtp_sbc_packet(&sbc, 0x0043u, 7u, 640u, 0x46425441u, mpcm, 5u, mpkt, sizeof(mpkt));
+    if (mlen != 4u + 13u + 5u * 118u || rd_le16(mpkt) != 13u + 5u * 118u || mpkt[16] != 5u) return 28;
+    for (size_t f = 0; f < 5u; ++f) {
+      const uint8_t *fp = mpkt + 17u + f * 118u;
+      uint8_t fcb[10]; fcb[0] = fp[1]; fcb[1] = fp[2]; memcpy(fcb + 2, fp + 4, 8);
+      if (fp[0] != 0x9cu || fp[1] != 0xf9u || fp[3] != firefly_sbc_crc8(fcb, sizeof(fcb))) return 29;
+    }
   }
   const uint8_t kbd[] = { 0xa1, 0x01, 0x02, 0x00, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00 };
   const uint8_t mse[] = { 0xa1, 0x02, 0x01, 0x05, 0xfb, 0x01 };
@@ -1371,7 +1421,7 @@ static int run_self_test(void) {
     return 22;
   }
   unlink(ktmp);
-  printf("FIREFLY_BT_SELFTEST_OK bd=%s eir=%s l2cap=12 cfg=16/14 avdtp=6/sep=1/sbc=%u..%u sbc_enc=118/crc=ok rtp=13 hid=kbd9+mse5 ring=%zu sdp=17/resp=2 keys=atomic_dedupe\n", s, name, bmin, bmax, sizeof(FireflyBtAudioRing));
+  printf("FIREFLY_BT_SELFTEST_OK bd=%s eir=%s l2cap=12 cfg=16/14 avdtp=6/sep=1/sbc=%u..%u sbc_enc=118/crc=ok rtp=13/pkt5=607 hid=kbd9+mse5 ring=%zu sdp=17/resp=2 keys=atomic_dedupe\n", s, name, bmin, bmax, sizeof(FireflyBtAudioRing));
   return 0;
 }
 
