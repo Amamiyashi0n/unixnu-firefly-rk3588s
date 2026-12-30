@@ -14,7 +14,7 @@ CORE_TARGETS=(
   FireflyWireless FireflyStatusBar FireflyMonitor FireflyVision FireflyAudioStudio
   FireflyMediaForge FireflyControlDeck FireflyEdgeServer FireflyAudio
   firefly-adbd firefly-netd firefly-net-bench
-  firefly-wifi-scan firefly-wifi-sta firefly-wifi-xpc-stub firefly-sp-hook firefly-wireless-bench
+  firefly-wifi-scan firefly-wifi-sta firefly-wifi-xpc-stub firefly-sp-hook firefly-bt firefly-wireless-bench
   firefly-gmac-bench firefly-usb-bench firefly-usbhci firefly-drivers-e2e
 )
 
@@ -137,7 +137,7 @@ build_one() {
         -o "$FIREFLY_SCRATCH/FireflyAudio"
       ;;
     # Group F: arm64/arm64e C daemons & wireless tools
-    firefly-wifi-scan|firefly-wireless-bench) build_c_bin arm64 core/Rk3588Wireless "$name" ;;
+    firefly-wifi-scan|firefly-bt|firefly-wireless-bench) build_c_bin arm64 core/Rk3588Wireless "$name" ;;
     firefly-wifi-xpc-stub|firefly-sp-hook)
       "$FIREFLY_LLVM_CLANG" \
         -target arm64-apple-macos15.0 -isysroot "$SDK_PATH" \
@@ -375,7 +375,7 @@ SETUP_APPS = [
 STANDALONE_BINS = [
     "firefly-gmac-bench", "firefly-usb-bench", "firefly-usbhci", "firefly-drivers-e2e",
     "firefly-netd", "firefly-net-bench", "firefly-wifi-sta", "firefly-wifi-xpc-stub",
-    "firefly-sp-hook",
+    "firefly-sp-hook", "firefly-bt",
 ]
 
 setup_map = {n: (m & 0o777, b) for (n, m, b) in files}

@@ -1,0 +1,738 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// firefly-bt.c: Standalone Classic BR/EDR + BLE HCI userland utility directly over
+// /dev/rkwireless (Realtek RTL8821CU Bluetooth 4.2 radio), independent of closed-source bluetoothd.
+// Commands:
+//   firefly-bt --self-test
+//   firefly-bt info [--reset]
+//   firefly-bt scan [--classic | --ble | --both] [--sec N]
+//   firefly-bt pair <AA:BB:CC:DD:EE:FF> [--timeout N] [--sdp]
+//   firefly-bt keys
+
+#include <ctype.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <sys/stat.h>
+#include <sys/time.h>
+#include <unistd.h>
+
+#include "Rk3588Wireless.h"
+
+#define BT_KEYS_DIR  "/private/var/db/firefly-bt"
+#define BT_KEYS_PATH "/private/var/db/firefly-bt/keys.tsv"
+
+static uint64_t now_us(void) {
+  struct timeval tv;
+  gettimeofday(&tv, NULL);
+  return (uint64_t)tv.tv_sec * 1000000ULL + (uint64_t)tv.tv_usec;
+}
+
+static uint16_t rd_le16(const uint8_t *p) { return (uint16_t)p[0] | ((uint16_t)p[1] << 8); }
+static uint16_t rd_be16(const uint8_t *p) { return ((uint16_t)p[0] << 8) | (uint16_t)p[1]; }
+static void wr_le16(uint8_t *p, uint16_t v) { p[0] = (uint8_t)(v & 0xffu); p[1] = (uint8_t)(v >> 8); }
+
+static void fmt_bd(const uint8_t le[6], char out[18]) {
+  snprintf(out, 18, "%02X:%02X:%02X:%02X:%02X:%02X",
+           le[5], le[4], le[3], le[2], le[1], le[0]);
+}
+
+static int parse_bd(const char *s, uint8_t le[6]) {
+  unsigned b[6];
+  if (!s || sscanf(s, "%02x:%02x:%02x:%02x:%02x:%02x",
+                   &b[0], &b[1], &b[2], &b[3], &b[4], &b[5]) != 6) {
+    return -1;
+  }
+  for (int i = 0; i < 6; ++i) {
+    if (b[i] > 0xffu) return -1;
+    le[5 - i] = (uint8_t)b[i];
+  }
+  return 0;
+}
+
+static int parse_eir_name(const uint8_t *buf, size_t len, char *out, size_t out_cap) {
+  out[0] = '\0';
+  size_t pos = 0;
+  while (pos < len) {
+    uint8_t flen = buf[pos++];
+    if (flen == 0 || pos + flen > len) break;
+    uint8_t ftype = buf[pos];
+    if (ftype == 0x09u || ftype == 0x08u) {
+      size_t n = (size_t)(flen - 1);
+      if (n >= out_cap) n = out_cap - 1;
+      for (size_t i = 0; i < n; ++i) {
+        unsigned char c = buf[pos + 1 + i];
+        out[i] = (c >= 32 && c < 127) ? (char)c : '?';
+      }
+      out[n] = '\0';
+      if (ftype == 0x09u) return 1;
+    }
+    pos += flen;
+  }
+  return out[0] ? 1 : 0;
+}
+
+static int parse_eir_has_uuid16(const uint8_t *buf, size_t len, uint16_t target) {
+  size_t pos = 0;
+  while (pos < len) {
+    uint8_t flen = buf[pos++];
+    if (flen == 0 || pos + flen > len) break;
+    uint8_t ftype = buf[pos];
+    if (ftype == 0x02u || ftype == 0x03u) {
+      for (size_t i = 1; i + 1 < flen; i += 2) {
+        if (rd_le16(buf + pos + i) == target) return 1;
+      }
+    }
+    pos += flen;
+  }
+  return 0;
+}
+
+static size_t build_sdp_uuid_search_l2cap(uint16_t dcid, uint16_t tid, uint16_t uuid16,
+                                          uint8_t *out, size_t cap) {
+  // SDP_ServiceSearchRequest: PDU=0x02, tid(2), param_len(2),
+  //   ServiceSearchPattern: seq(0x35, 3), uuid16(0x19, hi, lo),
+  //   MaxServiceRecordCount(2), ContinuationState(0)
+  const uint8_t sdp[] = {
+    0x02, (uint8_t)(tid >> 8), (uint8_t)(tid & 0xffu),
+    0x00, 0x08,
+    0x35, 0x03, 0x19, (uint8_t)(uuid16 >> 8), (uint8_t)(uuid16 & 0xffu),
+    0x00, 0x04,
+    0x00
+  };
+  if (cap < 4u + sizeof(sdp)) return 0;
+  wr_le16(out, (uint16_t)sizeof(sdp));
+  wr_le16(out + 2, dcid);
+  memcpy(out + 4, sdp, sizeof(sdp));
+  return 4u + sizeof(sdp);
+}
+
+static size_t build_l2cap_conn_req(uint16_t psm, uint16_t scid, uint8_t ident,
+                                   uint8_t *out, size_t cap) {
+  if (cap < 12u) return 0;
+  wr_le16(out, 8u);
+  wr_le16(out + 2, 0x0001u); // L2CAP Signaling CID
+  out[4] = 0x02u;            // Connection Request
+  out[5] = ident;
+  wr_le16(out + 6, 4u);
+  wr_le16(out + 8, psm);
+  wr_le16(out + 10, scid);
+  return 12u;
+}
+
+static int wl_ctrl(int fd, const uint8_t setup[8], void *data, uint16_t len, uint32_t timeout_ms) {
+  FireflyWlCtrlReq req;
+  memset(&req, 0, sizeof(req) - sizeof(req.data));
+  req.addr = 0;
+  req.mps = 64;
+  memcpy(req.setup, setup, 8);
+  req.len = len;
+  req.timeout_ms = timeout_ms;
+  if (len > 0 && !(setup[0] & 0x80u) && data) memcpy(req.data, data, len);
+  if (ioctl(fd, FIREFLY_WL_IOC_CTRL, &req) != 0) return -1;
+  if (len > 0 && (setup[0] & 0x80u) && data && req.actual_len > 0) memcpy(data, req.data, req.actual_len);
+  return 0;
+}
+
+static int wl_pipe(int fd, uint8_t ep, uint16_t mps, void *data, uint16_t len,
+                   uint32_t timeout_ms, uint16_t *actual_out, uint32_t *cc_out) {
+  FireflyWlPipeReq req;
+  memset(&req, 0, sizeof(req) - sizeof(req.data));
+  req.addr = 0;
+  req.ep = ep;
+  req.mps = mps;
+  req.len = len;
+  req.timeout_ms = timeout_ms;
+  if (len > 0 && !(ep & 0x80u) && data) memcpy(req.data, data, len);
+  int rc = ioctl(fd, FIREFLY_WL_IOC_PIPE, &req);
+  if (cc_out) *cc_out = req.ohci_cc;
+  if (actual_out) *actual_out = req.actual_len;
+  if (req.actual_len > 0 && (ep & 0x80u) && data) memcpy(data, req.data, req.actual_len);
+  return rc;
+}
+
+typedef struct {
+  uint8_t  buf[1024];
+  uint32_t len;
+} EvtStream;
+
+static int bt_send_cmd(int fd, uint16_t opcode, const void *param, uint8_t plen) {
+  uint8_t cmd[260];
+  wr_le16(cmd, opcode);
+  cmd[2] = plen;
+  if (plen > 0 && param) memcpy(cmd + 3, param, plen);
+  uint16_t clen = (uint16_t)(3u + plen);
+  uint8_t setup[8] = { 0x20u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u,
+                       (uint8_t)(clen & 0xffu), (uint8_t)(clen >> 8) };
+  for (int i = 0; i < 4; ++i) {
+    if (wl_ctrl(fd, setup, cmd, clen, 500) == 0) return 0;
+    usleep(10000);
+  }
+  return -1;
+}
+
+static int bt_recv_evt(int fd, uint8_t ep, uint8_t mps, EvtStream *st,
+                       uint8_t *out, uint32_t *out_len, uint32_t timeout_ms) {
+  uint64_t deadline = now_us() + (uint64_t)timeout_ms * 1000ULL;
+  while (1) {
+    if (st->len >= 2) {
+      uint32_t need = 2u + (uint32_t)st->buf[1];
+      if (st->len >= need) {
+        memcpy(out, st->buf, need);
+        *out_len = need;
+        if (st->len > need) memmove(st->buf, st->buf + need, st->len - need);
+        st->len -= need;
+        return 0;
+      }
+    }
+    uint64_t now = now_us();
+    if (now >= deadline) return -1;
+    uint32_t rem = (uint32_t)((deadline - now) / 1000ULL);
+    if (rem == 0) rem = 1;
+    uint32_t slice = (rem > 40u) ? 40u : rem;
+    uint8_t pkt[64];
+    uint16_t act = 0, ask = mps ? mps : 16;
+    uint32_t cc = 0;
+    int rc = wl_pipe(fd, ep, ask, pkt, ask, slice, &act, &cc);
+    if (act > 0) {
+      if (st->len + act <= sizeof(st->buf)) {
+        memcpy(st->buf + st->len, pkt, act);
+        st->len += act;
+      } else {
+        st->len = 0;
+      }
+    } else if (rc != 0 && cc != 0xfu && cc != 0u && cc != 9u) {
+      usleep(2000);
+    }
+  }
+}
+
+static void bt_drain(int fd, uint8_t ep, uint8_t mps, EvtStream *st) {
+  st->len = 0;
+  uint16_t ask = mps ? mps : 16;
+  for (int i = 0; i < 8; ++i) {
+    uint8_t pkt[64];
+    uint16_t act = 0;
+    uint32_t cc = 0;
+    wl_pipe(fd, ep, ask, pkt, ask, 8, &act, &cc);
+    if (act == 0) break;
+  }
+}
+
+static int bt_cmd_sync(int fd, uint8_t ep, uint8_t mps, EvtStream *st,
+                       uint16_t opcode, const void *param, uint8_t plen,
+                       uint8_t *rp, uint32_t rp_cap, uint32_t *rp_len, uint32_t timeout_ms) {
+  if (bt_send_cmd(fd, opcode, param, plen) != 0) return -1;
+  uint64_t deadline = now_us() + (uint64_t)timeout_ms * 1000ULL;
+  while (now_us() < deadline) {
+    uint8_t evt[260];
+    uint32_t elen = 0;
+    uint32_t rem = (uint32_t)((deadline - now_us()) / 1000ULL);
+    if (bt_recv_evt(fd, ep, mps, st, evt, &elen, rem ? rem : 1) != 0) break;
+    if (evt[0] == 0x0eu && elen >= 5u && rd_le16(evt + 3) == opcode) {
+      uint32_t pay = elen - 5u;
+      if (rp && pay > 0) memcpy(rp, evt + 5, (pay < rp_cap) ? pay : rp_cap);
+      if (rp_len) *rp_len = pay;
+      return 0;
+    }
+    if (evt[0] == 0x0fu && elen >= 6u && rd_le16(evt + 4) == opcode) {
+      if (rp && rp_cap > 0) rp[0] = evt[2];
+      if (rp_len) *rp_len = 1;
+      return (evt[2] == 0) ? 0 : -2;
+    }
+  }
+  return -1;
+}
+
+static int bt_send_acl(int fd, uint8_t acl_out_ep, uint16_t handle, const uint8_t *l2cap, size_t len) {
+  uint8_t pkt[512];
+  if (4u + len > sizeof(pkt)) return -1;
+  wr_le16(pkt, (uint16_t)((handle & 0x0fffu) | (0x02u << 12))); // PB=10 first non-auto-flushable
+  wr_le16(pkt + 2, (uint16_t)len);
+  memcpy(pkt + 4, l2cap, len);
+  uint16_t act = 0;
+  uint32_t cc = 0;
+  return (wl_pipe(fd, acl_out_ep, 64, pkt, (uint16_t)(4u + len), 400, &act, &cc) == 0 && act == 4u + len) ? 0 : -1;
+}
+
+static int load_link_key(const uint8_t bd_le[6], uint8_t key_out[16]) {
+  char want[18];
+  fmt_bd(bd_le, want);
+  FILE *f = fopen(BT_KEYS_PATH, "r");
+  if (!f) return -1;
+  char line[256];
+  while (fgets(line, sizeof(line), f)) {
+    char bd[32], hex[64];
+    if (sscanf(line, "%31s %63s", bd, hex) == 2 && strcasecmp(bd, want) == 0 && strlen(hex) == 32) {
+      for (int i = 0; i < 16; ++i) {
+        unsigned v = 0;
+        if (sscanf(hex + i * 2, "%02x", &v) != 1) { fclose(f); return -1; }
+        key_out[i] = (uint8_t)v;
+      }
+      fclose(f);
+      return 0;
+    }
+  }
+  fclose(f);
+  return -1;
+}
+
+static int save_link_key(const uint8_t bd_le[6], const uint8_t key[16], uint8_t key_type) {
+  mkdir("/private/var/db", 0755);
+  mkdir(BT_KEYS_DIR, 0700);
+  char bd[18], hex[33];
+  fmt_bd(bd_le, bd);
+  for (int i = 0; i < 16; ++i) snprintf(hex + i * 2, 3, "%02x", key[i]);
+  hex[32] = '\0';
+  FILE *f = fopen(BT_KEYS_PATH, "a");
+  if (!f) return -1;
+  fprintf(f, "%s\t%s\t%u\n", bd, hex, (unsigned)key_type);
+  fclose(f);
+  chmod(BT_KEYS_PATH, 0600);
+  return 0;
+}
+
+static int cmd_keys(void) {
+  FILE *f = fopen(BT_KEYS_PATH, "r");
+  if (!f) {
+    printf("No paired Classic Bluetooth keys stored (%s).\n", BT_KEYS_PATH);
+    return 0;
+  }
+  char line[256];
+  int n = 0;
+  while (fgets(line, sizeof(line), f)) {
+    char bd[32], hex[64];
+    unsigned kt = 0;
+    if (sscanf(line, "%31s %63s %u", bd, hex, &kt) >= 2) {
+      printf("paired[%d] addr=%s key_type=%u key_len=%zu\n", n++, bd, kt, strlen(hex) / 2);
+    }
+  }
+  fclose(f);
+  if (n == 0) printf("No paired Classic Bluetooth keys stored.\n");
+  return 0;
+}
+
+static int cmd_info(int fd, const FireflyWlInfo *wi, int do_reset) {
+  EvtStream st;
+  bt_drain(fd, wi->bt_evt_ep, wi->bt_evt_mps, &st);
+  uint8_t rp[64];
+  uint32_t rlen = 0;
+  if (do_reset) {
+    if (bt_cmd_sync(fd, wi->bt_evt_ep, wi->bt_evt_mps, &st, 0x0c03u, NULL, 0, rp, sizeof(rp), &rlen, 1000) != 0) {
+      fprintf(stderr, "firefly-bt: HCI_Reset failed\n");
+      return 1;
+    }
+  }
+  if (bt_cmd_sync(fd, wi->bt_evt_ep, wi->bt_evt_mps, &st, 0x1001u, NULL, 0, rp, sizeof(rp), &rlen, 1000) != 0 || rlen < 9) {
+    fprintf(stderr, "firefly-bt: Read_Local_Version failed\n");
+    return 1;
+  }
+  uint8_t hci_ver = rp[1], lmp_ver = rp[4];
+  uint16_t hci_rev = rd_le16(rp + 2), mfr = rd_le16(rp + 5), lmp_sub = rd_le16(rp + 7);
+  uint8_t bd[6] = {0};
+  if (bt_cmd_sync(fd, wi->bt_evt_ep, wi->bt_evt_mps, &st, 0x1009u, NULL, 0, rp, sizeof(rp), &rlen, 1000) == 0 && rlen >= 7) {
+    memcpy(bd, rp + 1, 6);
+  }
+  uint16_t acl_mtu = 0, acl_pkts = 0;
+  uint8_t sco_mtu = 0;
+  if (bt_cmd_sync(fd, wi->bt_evt_ep, wi->bt_evt_mps, &st, 0x1005u, NULL, 0, rp, sizeof(rp), &rlen, 1000) == 0 && rlen >= 8) {
+    acl_mtu = rd_le16(rp + 1);
+    sco_mtu = rp[3];
+    acl_pkts = rd_le16(rp + 4);
+  }
+  char bds[18];
+  fmt_bd(bd, bds);
+  printf("FIREFLY_BT_INFO bd=%s mfr=0x%04x hci_ver=%u hci_rev=0x%04x lmp_ver=%u lmp_sub=0x%04x acl_mtu=%u acl_pkts=%u sco_mtu=%u evt_ep=0x%02x acl_out=0x%02x acl_in=0x%02x\n",
+         bds, mfr, hci_ver, hci_rev, lmp_ver, lmp_sub, acl_mtu, acl_pkts, sco_mtu,
+         wi->bt_evt_ep, wi->bt_acl_out_ep, wi->bt_acl_in_ep);
+  return 0;
+}
+
+typedef struct {
+  uint8_t  bd[6];
+  uint8_t  kind; // 0=classic, 1=ble
+  uint8_t  addr_type;
+  uint8_t  psrm;
+  uint32_t cod;
+  int8_t   rssi;
+  char     name[64];
+  uint8_t  has_a2dp, has_hfp, has_hid, has_avrcp;
+} PeerEntry;
+
+static int find_or_add_peer(PeerEntry *peers, int *cnt, int max, const uint8_t bd[6], uint8_t kind) {
+  for (int i = 0; i < *cnt; ++i) {
+    if (peers[i].kind == kind && memcmp(peers[i].bd, bd, 6) == 0) return i;
+  }
+  if (*cnt >= max) return -1;
+  int idx = (*cnt)++;
+  memset(&peers[idx], 0, sizeof(peers[idx]));
+  memcpy(peers[idx].bd, bd, 6);
+  peers[idx].kind = kind;
+  peers[idx].rssi = -127;
+  return idx;
+}
+
+static int cmd_scan(int fd, const FireflyWlInfo *wi, int do_classic, int do_ble, int sec) {
+  EvtStream st;
+  uint8_t rp[64];
+  uint32_t rlen = 0;
+  PeerEntry peers[64];
+  int np = 0;
+  if (sec < 1) sec = 1;
+  if (sec > 30) sec = 30;
+
+  bt_drain(fd, wi->bt_evt_ep, wi->bt_evt_mps, &st);
+
+  if (do_classic) {
+    uint8_t inq_mode = 0x02u; // Extended Inquiry Result
+    (void)bt_cmd_sync(fd, wi->bt_evt_ep, wi->bt_evt_mps, &st, 0x0c45u, &inq_mode, 1, rp, sizeof(rp), &rlen, 500);
+    uint8_t ssp = 0x01u;
+    (void)bt_cmd_sync(fd, wi->bt_evt_ep, wi->bt_evt_mps, &st, 0x0c56u, &ssp, 1, rp, sizeof(rp), &rlen, 500);
+    uint8_t cod[3] = { 0x00u, 0x01u, 0x04u };
+    (void)bt_cmd_sync(fd, wi->bt_evt_ep, wi->bt_evt_mps, &st, 0x0c24u, cod, 3, rp, sizeof(rp), &rlen, 500);
+    uint8_t name[248];
+    memset(name, 0, sizeof(name));
+    strlcpy((char *)name, "Firefly-RK3588S", sizeof(name));
+    (void)bt_cmd_sync(fd, wi->bt_evt_ep, wi->bt_evt_mps, &st, 0x0c13u, name, 248, rp, sizeof(rp), &rlen, 500);
+    uint8_t scan_en = 0x03u;
+    (void)bt_cmd_sync(fd, wi->bt_evt_ep, wi->bt_evt_mps, &st, 0x0c1au, &scan_en, 1, rp, sizeof(rp), &rlen, 500);
+
+    // HCI_Inquiry: GIAC (0x9e8b33), length in 1.28s units, max 0 (unlimited)
+    uint8_t inq_len = (uint8_t)((sec * 100 + 127) / 128);
+    if (inq_len < 1) inq_len = 1;
+    if (inq_len > 24) inq_len = 24;
+    uint8_t inq_param[5] = { 0x33u, 0x8bu, 0x9eu, inq_len, 0x00u };
+    int rc = bt_cmd_sync(fd, wi->bt_evt_ep, wi->bt_evt_mps, &st, 0x0401u, inq_param, 5, rp, sizeof(rp), &rlen, 1000);
+    if (rc == 0) {
+      uint64_t deadline = now_us() + (uint64_t)(sec + 2) * 1000000ULL;
+      while (now_us() < deadline) {
+        uint8_t evt[260];
+        uint32_t elen = 0;
+        if (bt_recv_evt(fd, wi->bt_evt_ep, wi->bt_evt_mps, &st, evt, &elen, 250) != 0) continue;
+        if (evt[0] == 0x01u) break; // Inquiry Complete
+        if (evt[0] == 0x2fu && elen >= 17u) { // Extended Inquiry Result
+          int idx = find_or_add_peer(peers, &np, 64, evt + 3, 0);
+          if (idx >= 0) {
+            peers[idx].psrm = evt[9];
+            peers[idx].cod = (uint32_t)evt[11] | ((uint32_t)evt[12] << 8) | ((uint32_t)evt[13] << 16);
+            peers[idx].rssi = (int8_t)evt[16];
+            if (elen > 17u) {
+              parse_eir_name(evt + 17, elen - 17u, peers[idx].name, sizeof(peers[idx].name));
+              peers[idx].has_a2dp  |= (uint8_t)parse_eir_has_uuid16(evt + 17, elen - 17u, 0x110bu);
+              peers[idx].has_hfp   |= (uint8_t)parse_eir_has_uuid16(evt + 17, elen - 17u, 0x111eu);
+              peers[idx].has_hid   |= (uint8_t)parse_eir_has_uuid16(evt + 17, elen - 17u, 0x1124u);
+              peers[idx].has_avrcp |= (uint8_t)parse_eir_has_uuid16(evt + 17, elen - 17u, 0x110eu);
+            }
+          }
+        } else if (evt[0] == 0x22u && elen >= 17u) { // Inquiry Result with RSSI
+          uint8_t num = evt[2];
+          for (uint8_t j = 0; j < num && (size_t)(3u + (j + 1u) * 14u) <= elen; ++j) {
+            const uint8_t *r = evt + 3u + j * 14u;
+            int idx = find_or_add_peer(peers, &np, 64, r, 0);
+            if (idx >= 0) {
+              peers[idx].psrm = r[6];
+              peers[idx].cod = (uint32_t)r[8] | ((uint32_t)r[9] << 8) | ((uint32_t)r[10] << 16);
+              peers[idx].rssi = (int8_t)r[13];
+            }
+          }
+        }
+      }
+      // Best-effort Remote Name Request for up to 3 Classic peers missing names
+      int resolved = 0;
+      for (int i = 0; i < np && resolved < 3; ++i) {
+        if (peers[i].kind != 0 || peers[i].name[0]) continue;
+        resolved++;
+        uint8_t rn[10];
+        memcpy(rn, peers[i].bd, 6);
+        rn[6] = peers[i].psrm; rn[7] = 0; rn[8] = 0; rn[9] = 0;
+        if (bt_cmd_sync(fd, wi->bt_evt_ep, wi->bt_evt_mps, &st, 0x0419u, rn, 10, rp, sizeof(rp), &rlen, 500) == 0) {
+          uint64_t nd = now_us() + 1800000ULL;
+          while (now_us() < nd) {
+            uint8_t evt[260]; uint32_t elen = 0;
+            if (bt_recv_evt(fd, wi->bt_evt_ep, wi->bt_evt_mps, &st, evt, &elen, 200) != 0) continue;
+            if (evt[0] == 0x07u && elen >= 9u && memcmp(evt + 3, peers[i].bd, 6) == 0) {
+              if (evt[2] == 0) {
+                size_t nn = elen - 9u;
+                if (nn >= sizeof(peers[i].name)) nn = sizeof(peers[i].name) - 1;
+                memcpy(peers[i].name, evt + 9, nn);
+                peers[i].name[nn] = '\0';
+              }
+              break;
+            }
+          }
+        }
+      }
+    } else {
+      fprintf(stderr, "firefly-bt: Classic Inquiry failed (rc=%d)\n", rc);
+    }
+  }
+
+  int ble_reports = 0;
+  if (do_ble) {
+    if (do_classic) {
+      uint8_t scan_off = 0x00u;
+      (void)bt_cmd_sync(fd, wi->bt_evt_ep, wi->bt_evt_mps, &st, 0x0402u, NULL, 0, rp, sizeof(rp), &rlen, 300);
+      (void)bt_cmd_sync(fd, wi->bt_evt_ep, wi->bt_evt_mps, &st, 0x0c1au, &scan_off, 1, rp, sizeof(rp), &rlen, 300);
+      bt_drain(fd, wi->bt_evt_ep, wi->bt_evt_mps, &st);
+    }
+    const uint8_t evt_mask[8]    = { 0xffu, 0xffu, 0xffu, 0xffu, 0xffu, 0xffu, 0xffu, 0x3fu };
+    const uint8_t le_evt_mask[8] = { 0xffu, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u };
+    (void)bt_cmd_sync(fd, wi->bt_evt_ep, wi->bt_evt_mps, &st, 0x0c01u, evt_mask, 8, rp, sizeof(rp), &rlen, 500);
+    (void)bt_cmd_sync(fd, wi->bt_evt_ep, wi->bt_evt_mps, &st, 0x2001u, le_evt_mask, 8, rp, sizeof(rp), &rlen, 500);
+    uint8_t sd_pre[2] = { 0x00u, 0x00u };
+    (void)bt_cmd_sync(fd, wi->bt_evt_ep, wi->bt_evt_mps, &st, 0x200cu, sd_pre, 2, rp, sizeof(rp), &rlen, 300);
+    uint8_t sp[7] = { 0x01u, 0x10u, 0x00u, 0x10u, 0x00u, 0x00u, 0x00u };
+    (void)bt_cmd_sync(fd, wi->bt_evt_ep, wi->bt_evt_mps, &st, 0x200bu, sp, 7, rp, sizeof(rp), &rlen, 500);
+    uint8_t se[2] = { 0x01u, 0x00u };
+    (void)bt_cmd_sync(fd, wi->bt_evt_ep, wi->bt_evt_mps, &st, 0x200cu, se, 2, rp, sizeof(rp), &rlen, 500);
+    uint64_t deadline = now_us() + (uint64_t)sec * 1000000ULL;
+    while (now_us() < deadline) {
+      uint8_t evt[260]; uint32_t elen = 0;
+      if (bt_recv_evt(fd, wi->bt_evt_ep, wi->bt_evt_mps, &st, evt, &elen, 150) != 0) continue;
+      if (evt[0] == 0x3eu && elen >= 4u && evt[2] == 0x02u) {
+        uint8_t num = evt[3];
+        size_t pos = 4u;
+        for (uint8_t j = 0; j < num && pos + 9u <= elen; ++j) {
+          uint8_t at = evt[pos + 1u];
+          const uint8_t *bd = evt + pos + 2u;
+          uint8_t dlen = evt[pos + 8u];
+          if (pos + 10u + dlen > elen) break;
+          int8_t rssi = (int8_t)evt[pos + 9u + dlen];
+          ble_reports++;
+          int idx = find_or_add_peer(peers, &np, 64, bd, 1);
+          if (idx >= 0) {
+            peers[idx].addr_type = at;
+            if (rssi > peers[idx].rssi) peers[idx].rssi = rssi;
+            if (!peers[idx].name[0]) {
+              parse_eir_name(evt + pos + 9u, dlen, peers[idx].name, sizeof(peers[idx].name));
+            }
+          }
+          pos += 10u + dlen;
+        }
+      }
+    }
+    uint8_t sd[2] = { 0x00u, 0x00u };
+    (void)bt_cmd_sync(fd, wi->bt_evt_ep, wi->bt_evt_mps, &st, 0x200cu, sd, 2, rp, sizeof(rp), &rlen, 500);
+  }
+
+  int n_classic = 0, n_ble = 0;
+  for (int i = 0; i < np; ++i) {
+    char bds[18];
+    fmt_bd(peers[i].bd, bds);
+    if (peers[i].kind == 0) {
+      n_classic++;
+      printf("classic[%d] addr=%s cod=0x%06x rssi=%d profiles=%s%s%s%s name=\"%s\"\n",
+             n_classic - 1, bds, peers[i].cod, peers[i].rssi,
+             peers[i].has_a2dp ? "A2DP," : "",
+             peers[i].has_hfp ? "HFP," : "",
+             peers[i].has_hid ? "HID," : "",
+             peers[i].has_avrcp ? "AVRCP" : "",
+             peers[i].name);
+    } else {
+      n_ble++;
+      printf("ble[%d] addr=%s type=%u rssi=%d name=\"%s\"\n",
+             n_ble - 1, bds, peers[i].addr_type, peers[i].rssi, peers[i].name);
+    }
+  }
+  printf("FIREFLY_BT_SCAN_DONE classic=%d ble=%d ble_reports=%d sec=%d\n",
+         n_classic, n_ble, ble_reports, sec);
+  return 0;
+}
+
+static int cmd_pair(int fd, const FireflyWlInfo *wi, const char *addr_str, int timeout_s, int do_sdp) {
+  uint8_t target[6];
+  if (parse_bd(addr_str, target) != 0) {
+    fprintf(stderr, "firefly-bt: invalid BD_ADDR: %s\n", addr_str);
+    return 2;
+  }
+  EvtStream st;
+  uint8_t rp[64];
+  uint32_t rlen = 0;
+  bt_drain(fd, wi->bt_evt_ep, wi->bt_evt_mps, &st);
+
+  uint8_t ssp = 0x01u;
+  (void)bt_cmd_sync(fd, wi->bt_evt_ep, wi->bt_evt_mps, &st, 0x0c56u, &ssp, 1, rp, sizeof(rp), &rlen, 500);
+
+  uint8_t cc[13];
+  memcpy(cc, target, 6);
+  wr_le16(cc + 6, 0xcc18u); // DM1/DH1/DM3/DH3/DM5/DH5
+  cc[8] = 0x01u;            // Page scan repetition mode R1
+  cc[9] = 0x00u;            // Reserved
+  wr_le16(cc + 10, 0x0000u);
+  cc[12] = 0x01u;           // Allow role switch
+  if (bt_cmd_sync(fd, wi->bt_evt_ep, wi->bt_evt_mps, &st, 0x0405u, cc, 13, rp, sizeof(rp), &rlen, 1000) != 0) {
+    fprintf(stderr, "firefly-bt: Create_Connection command failed\n");
+    return 1;
+  }
+
+  uint16_t handle = 0;
+  int paired = 0, encrypted = 0;
+  uint64_t deadline = now_us() + (uint64_t)timeout_s * 1000000ULL;
+  while (now_us() < deadline) {
+    uint8_t evt[260]; uint32_t elen = 0;
+    if (bt_recv_evt(fd, wi->bt_evt_ep, wi->bt_evt_mps, &st, evt, &elen, 250) != 0) continue;
+    if (evt[0] == 0x03u && elen >= 13u) { // Connection Complete
+      uint8_t status = evt[2];
+      if (status != 0) {
+        fprintf(stderr, "firefly-bt: Connection failed status=0x%02x\n", status);
+        return 1;
+      }
+      handle = rd_le16(evt + 3);
+      printf("FIREFLY_BT_CONNECTED handle=0x%04x addr=%s\n", handle, addr_str);
+      uint8_t ap[2]; wr_le16(ap, handle);
+      (void)bt_send_cmd(fd, 0x0411u, ap, 2); // Authentication_Requested
+    } else if (evt[0] == 0x31u && elen >= 8u) { // IO Capability Request
+      uint8_t rep[9];
+      memcpy(rep, evt + 2, 6);
+      rep[6] = 0x03u; // NoInputNoOutput
+      rep[7] = 0x00u; // OOB absent
+      rep[8] = 0x00u; // MITM Not Required - No Bonding/Just Works
+      (void)bt_send_cmd(fd, 0x042bu, rep, 9);
+    } else if (evt[0] == 0x33u && elen >= 12u) { // User Confirmation Request
+      uint8_t rep[6];
+      memcpy(rep, evt + 2, 6);
+      (void)bt_send_cmd(fd, 0x042cu, rep, 6);
+    } else if (evt[0] == 0x17u && elen >= 8u) { // Link Key Request
+      uint8_t key[16];
+      if (load_link_key(evt + 2, key) == 0) {
+        uint8_t rep[22];
+        memcpy(rep, evt + 2, 6);
+        memcpy(rep + 6, key, 16);
+        (void)bt_send_cmd(fd, 0x040bu, rep, 22);
+      } else {
+        (void)bt_send_cmd(fd, 0x040cu, evt + 2, 6);
+      }
+    } else if (evt[0] == 0x18u && elen >= 25u) { // Link Key Notification
+      if (save_link_key(evt + 2, evt + 8, evt[24]) == 0) {
+        paired = 1;
+        printf("FIREFLY_BT_LINK_KEY_SAVED addr=%s type=%u\n", addr_str, (unsigned)evt[24]);
+      }
+    } else if (evt[0] == 0x06u && elen >= 5u && rd_le16(evt + 3) == handle) { // Auth Complete
+      if (evt[2] == 0) {
+        paired = 1;
+        uint8_t ep[3]; wr_le16(ep, handle); ep[2] = 0x01u;
+        (void)bt_send_cmd(fd, 0x0413u, ep, 3); // Set_Connection_Encryption
+      } else {
+        fprintf(stderr, "firefly-bt: Authentication failed status=0x%02x\n", evt[2]);
+        break;
+      }
+    } else if (evt[0] == 0x08u && elen >= 6u && rd_le16(evt + 3) == handle) { // Encryption Change
+      encrypted = (evt[2] == 0 && evt[5] != 0);
+      printf("FIREFLY_BT_ENCRYPTION status=0x%02x enabled=%u\n", evt[2], (unsigned)evt[5]);
+      break;
+    } else if (evt[0] == 0x05u && elen >= 6u && rd_le16(evt + 3) == handle) {
+      printf("FIREFLY_BT_DISCONNECTED reason=0x%02x\n", evt[5]);
+      return paired ? 0 : 1;
+    }
+  }
+
+  if (handle && do_sdp) {
+    uint8_t l2[32];
+    size_t l2n = build_l2cap_conn_req(0x0001u, 0x0040u, 1, l2, sizeof(l2));
+    if (l2n > 0 && bt_send_acl(fd, wi->bt_acl_out_ep, handle, l2, l2n) == 0) {
+      uint16_t dcid = 0;
+      uint64_t sd = now_us() + 2000000ULL;
+      while (now_us() < sd) {
+        uint8_t ab[256]; uint16_t act = 0; uint32_t acc = 0;
+        if (wl_pipe(fd, wi->bt_acl_in_ep, 64, ab, 64, 150, &act, &acc) == 0 && act >= 16u) {
+          if (rd_le16(ab + 6) == 0x0001u && ab[8] == 0x03u && rd_le16(ab + 16) == 0u) {
+            dcid = rd_le16(ab + 12);
+            break;
+          }
+        }
+      }
+      if (dcid) {
+        const uint16_t uuids[] = { 0x110bu, 0x111eu, 0x1124u, 0x110eu };
+        const char *names[] = { "A2DP_SINK", "HFP", "HID", "AVRCP" };
+        for (int i = 0; i < 4; ++i) {
+          size_t sn = build_sdp_uuid_search_l2cap(dcid, (uint16_t)(i + 1), uuids[i], l2, sizeof(l2));
+          if (sn > 0) (void)bt_send_acl(fd, wi->bt_acl_out_ep, handle, l2, sn);
+          printf("sdp_query profile=%s uuid=0x%04x dcid=0x%04x\n", names[i], uuids[i], dcid);
+        }
+      }
+    }
+  }
+
+  if (handle) {
+    uint8_t dp[3]; wr_le16(dp, handle); dp[2] = 0x13u; // Remote User Terminated
+    (void)bt_cmd_sync(fd, wi->bt_evt_ep, wi->bt_evt_mps, &st, 0x0406u, dp, 3, rp, sizeof(rp), &rlen, 1000);
+  }
+  printf("FIREFLY_BT_PAIR_RESULT addr=%s paired=%d encrypted=%d\n", addr_str, paired, encrypted);
+  return paired ? 0 : 1;
+}
+
+static int run_self_test(void) {
+  uint8_t bd[6];
+  if (parse_bd("02:11:22:33:44:55", bd) != 0) return 1;
+  char s[18];
+  fmt_bd(bd, s);
+  if (strcmp(s, "02:11:22:33:44:55") != 0) return 2;
+  const uint8_t eir[] = { 5, 0x03, 0x0b, 0x11, 0x1e, 0x11, 9, 0x09, 'T','e','s','t','B','T','4','2', 0 };
+  char name[32];
+  if (!parse_eir_name(eir, sizeof(eir), name, sizeof(name)) || strcmp(name, "TestBT42") != 0) return 3;
+  if (!parse_eir_has_uuid16(eir, sizeof(eir), 0x110bu) || !parse_eir_has_uuid16(eir, sizeof(eir), 0x111eu)) return 4;
+  if (parse_eir_has_uuid16(eir, sizeof(eir), 0x1124u)) return 5;
+  uint8_t l2[32];
+  if (build_l2cap_conn_req(0x0001u, 0x0040u, 1, l2, sizeof(l2)) != 12u) return 6;
+  if (build_sdp_uuid_search_l2cap(0x0041u, 1, 0x110bu, l2, sizeof(l2)) != 17u) return 7;
+  if (rd_be16(l2 + 12) != 0x110bu) return 8;
+  printf("FIREFLY_BT_SELFTEST_OK bd=%s eir=%s l2cap=12 sdp=17\n", s, name);
+  return 0;
+}
+
+int main(int argc, char **argv) {
+  if (argc < 2 || strcmp(argv[1], "--help") == 0 || strcmp(argv[1], "-h") == 0) {
+    printf("Usage:\n"
+           "  firefly-bt --self-test\n"
+           "  firefly-bt info [--reset]\n"
+           "  firefly-bt scan [--classic | --ble | --both] [--sec N]\n"
+           "  firefly-bt pair <AA:BB:CC:DD:EE:FF> [--timeout N] [--sdp]\n"
+           "  firefly-bt keys\n");
+    return 0;
+  }
+  if (strcmp(argv[1], "--self-test") == 0) return run_self_test();
+  if (strcmp(argv[1], "keys") == 0) return cmd_keys();
+
+  int fd = open("/dev/rkwireless", O_RDWR);
+  if (fd < 0) {
+    fprintf(stderr, "firefly-bt: open(/dev/rkwireless) failed: %s\n", strerror(errno));
+    return 1;
+  }
+  FireflyWlInfo wi;
+  memset(&wi, 0, sizeof(wi));
+  if (ioctl(fd, FIREFLY_WL_IOC_INFO, &wi) != 0 || wi.magic != FIREFLY_WL_MAGIC || !wi.ready) {
+    fprintf(stderr, "firefly-bt: /dev/rkwireless not ready\n");
+    close(fd);
+    return 1;
+  }
+
+  int rc = 0;
+  if (strcmp(argv[1], "info") == 0) {
+    int do_reset = (argc > 2 && strcmp(argv[2], "--reset") == 0);
+    rc = cmd_info(fd, &wi, do_reset);
+  } else if (strcmp(argv[1], "scan") == 0) {
+    int do_classic = 1, do_ble = 1, sec = 4;
+    for (int i = 2; i < argc; ++i) {
+      if (strcmp(argv[i], "--classic") == 0) { do_classic = 1; do_ble = 0; }
+      else if (strcmp(argv[i], "--ble") == 0) { do_classic = 0; do_ble = 1; }
+      else if (strcmp(argv[i], "--both") == 0) { do_classic = 1; do_ble = 1; }
+      else if (strcmp(argv[i], "--sec") == 0 && i + 1 < argc) { sec = atoi(argv[++i]); }
+    }
+    rc = cmd_scan(fd, &wi, do_classic, do_ble, sec);
+  } else if (strcmp(argv[1], "pair") == 0 && argc >= 3) {
+    int timeout_s = 20, do_sdp = 0;
+    for (int i = 3; i < argc; ++i) {
+      if (strcmp(argv[i], "--timeout") == 0 && i + 1 < argc) timeout_s = atoi(argv[++i]);
+      else if (strcmp(argv[i], "--sdp") == 0) do_sdp = 1;
+    }
+    rc = cmd_pair(fd, &wi, argv[2], timeout_s, do_sdp);
+  } else {
+    fprintf(stderr, "firefly-bt: unknown command '%s'\n", argv[1]);
+    rc = 2;
+  }
+  close(fd);
+  return rc;
+}
