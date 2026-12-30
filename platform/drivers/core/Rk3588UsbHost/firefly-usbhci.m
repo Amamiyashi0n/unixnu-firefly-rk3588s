@@ -459,6 +459,7 @@ static void *btInReaderThread(void *arg) {
     uint8_t pendingBuf[2048];
     size_t pendingLen = 0;
     int dbgSeen = 0, dbgPipe = 0;
+    useconds_t eagainBackoffUs = 0;
 
     while (gRunning) {
         int baddr = gBtDevAddr;
@@ -545,13 +546,15 @@ static void *btInReaderThread(void *arg) {
             preq.len = mps;
             preq.timeout_ms = (ep == 0x81u) ? 40u : 80u;
             int rc = ioctl(gWlFd, FIREFLY_WL_IOC_PIPE, &preq);
+            int savedErrno = (rc < 0) ? errno : 0;
             if (dbgPipe < 3) {
                 dbgPipe++;
                 fprintf(stderr, "firefly-usbhci: BT %s ioctl#%d rc=%d errno=%d cc=0x%x actual=%u\n",
-                        tag, dbgPipe, rc, (rc < 0 ? errno : 0), preq.ohci_cc, preq.actual_len);
+                        tag, dbgPipe, rc, savedErrno, preq.ohci_cc, preq.actual_len);
                 fflush(stderr);
             }
             if (rc == 0 && (preq.ohci_cc == 0u || preq.ohci_cc == 9u) && preq.actual_len > 0) {
+                eagainBackoffUs = 0;
                 int idx = (ep == 0x81u) ? __sync_add_and_fetch(&gBtEvtCount, 1)
                                         : __sync_add_and_fetch(&gBtAclInCount, 1);
                 logBtHex(tag, idx, preq.data, preq.actual_len);
@@ -562,11 +565,18 @@ static void *btInReaderThread(void *arg) {
                     memcpy(pendingBuf, preq.data + got, pendingLen);
                 }
             } else {
-                // No data yet (NAK timeout 0xf); release inflight flag and retry cleanly.
+                // No data yet (NAK timeout 0xf) or EAGAIN contention; release inflight flag with bounded backoff.
                 pthread_mutex_lock(&gBtInflightMu);
                 gBtInflightMsg[ep] = 0;
                 pthread_mutex_unlock(&gBtInflightMu);
-                usleep(ep == 0x81u ? 3000 : 12000);
+                if (rc < 0 && (savedErrno == EAGAIN || savedErrno == EWOULDBLOCK)) {
+                    eagainBackoffUs = (eagainBackoffUs < 25000) ? 25000
+                                    : (eagainBackoffUs < 100000 ? eagainBackoffUs * 2 : 100000);
+                    usleep(eagainBackoffUs);
+                } else {
+                    eagainBackoffUs = 0;
+                    usleep(ep == 0x81u ? 3000 : 12000);
+                }
                 continue;
             }
         }
