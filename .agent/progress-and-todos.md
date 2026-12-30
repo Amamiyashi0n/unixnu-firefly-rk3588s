@@ -674,3 +674,8 @@
   - `build-userland.sh` 禁用冗余的 `com.apple.PerfPowerServices` 与 `com.apple.spindump`，`launchctl list` 非零退出项归零。
   - `hw.physmem` 保持 Apple ABI 兼容 32 位 `SYSCTL_COMPAT_UINT`（`4,261,412,864`），真实 64 位内存由 `hw.memsize=hw.memsize_usable=8,251,883,520`（`7,869.61 MiB` / `99.16%`）完整暴露。
   - `v330` 段尺寸精确一致，PAC 符号对齐同步 `48 + 200 = 248`；镜像 `sequoia-probe-436.img` (`sha256=c7bbb79b15880950c543415d2278ac71c8a300b1e4b09a711b4cbc7302b1ee46`)。
+
+- **Probe 437 (`v330`, `Safari/WebKit GPU` 全量核验 + `BT BD_ADDR` 字节序修复 + `ifnet` 指标命名收口)**:
+  - `FireflyWireless.mm` 修正 `HCI Read BD_ADDR (0x1009)` 字节序约定：保持原始小端存储（对齐 `firefly-wifi-sta.c` 与 `Rk3588Wireless.cpp`）并按 MSB-first 显示，根除双重翻转问题；`firefly-wifi-sta.c` 将 `prof_ms` 遗留字段 `utun` 重命名为 `ifnet`。
+  - 实机验证（冷启动零手动复位）：`Safari.app` + `com.apple.WebKit.GPU` 正常拉起 `NativeMaliMetal` / PanVK GPU（`c15/0 d15 p5 F0`, `vkpipe=7/28ms hit=68/70`, `le 0`, `mali-fence` 超时 `0`）；`FireflyWireless --benchmark`（`peers=35`, `reports=101`, `311.3 FPS`, `usb_err=0`）、`sysctl debug.firefly_wireless` 与 `system_profiler SPBluetoothDataType` 三方 `BD_ADDR` 完全一致（与 Wi-Fi MAC 尾字节相邻）；`SPDisplaysDataType` XML 结构规范（`Arm Mali-G610 MC4`, `0x13b5:0xa867`, `512 MB`, `4` cores, `Color LCD 1920x1080@60Hz`）；`system_profiler` `8/8` 域全绿、`/usr/local/bin` 断链 `0`、`firefly-net-bench --uid501` `6/6 PASS`、`ping 1.1.1.1` `0.0%` 丢包（min `4.456 ms`）、Cloudflare 双向通畅；`v330` 编解码/音频/网卡基准全部重跑通过（4K H.264 `108.3/200.6`, HEVC `105.6/308.4`, AV1 GOP4 `92.0`, AVF `'x420'` `113.1 FPS`, HDR10 HEVC Main10 `487.4` / AV1 10-Bit `103.4` / `'x420'` `99.8 FPS`, CoreAudio 3 设备 `underruns=0 overruns=0`, GMAC1 回环 `64/64 mism=0`）。
+  - 镜像 `sequoia-probe-437.img` (`sha256=d85e5daaf8a4d04c1a989c6d31f11f8e3d07cdfaf652cb59afd602ceffd0a034`)。

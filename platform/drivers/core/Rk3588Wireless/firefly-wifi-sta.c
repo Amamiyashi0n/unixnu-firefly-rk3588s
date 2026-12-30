@@ -2329,7 +2329,7 @@ static void write_sta_status_json(WifiStaCtx *s) {
           "\"tx_frames\":%llu,\"tx_bytes\":%llu,\"tx_errs\":%llu,\"tx_kbps\":%u,\"tx_agg_xfers\":%llu,"
           "\"rx_frames\":%llu,\"rx_bytes\":%llu,\"rx_mic_errs\":%llu,\"rx_crc_errs\":%llu,\"rx_kbps\":%u,\"rx_usb_xfers\":%llu,\"max_rx_agg\":%u,\"rx_ht_vht\":%llu,\"rx_bw40\":%llu,\"rx_bw80\":%llu,\"rx_legacy\":%llu,"
           "\"tx_ip_pkts\":%llu,\"tx_acks_coalesced\":%llu,\"rx_ip_pkts\":%llu,\"arp_replies\":%llu,\"addba_acks\":%llu,\"tx_ba_acks\":%llu,\"rx_amsdu\":%llu,\"rx_amsdu_sub\":%llu,\"ba_reorders\":%llu,"
-          "\"prof_ms\":{\"usb_rx\":%llu,\"crypto\":%llu,\"utun\":%llu,\"usb_tx\":%llu,\"rx_naks\":%llu},"
+          "\"prof_ms\":{\"usb_rx\":%llu,\"crypto\":%llu,\"ifnet\":%llu,\"usb_tx\":%llu,\"rx_naks\":%llu},"
           "\"rekeys\":%llu,\"reconnects\":%llu,"
           "\"bt_ready\":%u,\"bt_fw\":\"0x%04x_%04x\","
           "\"usb_ctrl\":%u,\"usb_pipe\":%u,\"usb_err\":%u}\n",

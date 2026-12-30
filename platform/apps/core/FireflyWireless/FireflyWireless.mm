@@ -302,7 +302,8 @@ static bool runActiveBle42Scan(WirelessDashboardState *st, uint32_t listenMs) {
   }
   uint8_t bdRp[6] = {};
   if (hciCmdSync(fd, evtEp, evtMps, &es, 0x1009u, nullptr, 0u, bdRp, sizeof(bdRp)) == 0) {
-    for (int i = 0; i < 6; ++i) st->hwInfo.bt_bdaddr[i] = bdRp[5 - i];
+    // Keep raw HCI little-endian byte order to match firefly-wifi-sta.c & Rk3588Wireless.cpp.
+    for (int i = 0; i < 6; ++i) st->hwInfo.bt_bdaddr[i] = bdRp[i];
   }
 
   const uint8_t scanOff[2]   = {0x00u, 0x00u};
@@ -976,8 +977,8 @@ static void renderFullWirelessWindowToContext(CGContextRef ctx, CGFloat winW, CG
       @"Wi-Fi MAC %02x:%02x:%02x:%02x:%02x:%02x   |   BT 4.2 BD_ADDR %02x:%02x:%02x:%02x:%02x:%02x (EPATCH 0x%04x/0x%04x)   |   %@",
       st->hwInfo.wl_mac_addr[0], st->hwInfo.wl_mac_addr[1], st->hwInfo.wl_mac_addr[2],
       st->hwInfo.wl_mac_addr[3], st->hwInfo.wl_mac_addr[4], st->hwInfo.wl_mac_addr[5],
-      st->hwInfo.bt_bdaddr[0], st->hwInfo.bt_bdaddr[1], st->hwInfo.bt_bdaddr[2],
-      st->hwInfo.bt_bdaddr[3], st->hwInfo.bt_bdaddr[4], st->hwInfo.bt_bdaddr[5],
+      st->hwInfo.bt_bdaddr[5], st->hwInfo.bt_bdaddr[4], st->hwInfo.bt_bdaddr[3],
+      st->hwInfo.bt_bdaddr[2], st->hwInfo.bt_bdaddr[1], st->hwInfo.bt_bdaddr[0],
       st->hwInfo.bt_hci_rev, st->hwInfo.bt_lmp_subver, staBadge];
   drawTextLine(ctx, hdrSub, 18.0, hdrY + 11.0, 11.0, false, 0.76, 0.83, 0.94);
 
@@ -1538,8 +1539,8 @@ static int runGuiWorker(bool interactiveLoop, const char *optSsid, const char *o
       }
       printf("[2/6] Live Bluetooth 4.2 Active BLE Scan & GAP AD Inspector: BD_ADDR=%02x:%02x:%02x:%02x:%02x:%02x "
              "fw=0x%04x/0x%04x peers=%u reports=%u scan_rsp=%u strongest_rssi=%d dBm\n",
-             st.hwInfo.bt_bdaddr[0], st.hwInfo.bt_bdaddr[1], st.hwInfo.bt_bdaddr[2],
-             st.hwInfo.bt_bdaddr[3], st.hwInfo.bt_bdaddr[4], st.hwInfo.bt_bdaddr[5],
+             st.hwInfo.bt_bdaddr[5], st.hwInfo.bt_bdaddr[4], st.hwInfo.bt_bdaddr[3],
+             st.hwInfo.bt_bdaddr[2], st.hwInfo.bt_bdaddr[1], st.hwInfo.bt_bdaddr[0],
              st.hwInfo.bt_hci_rev, st.hwInfo.bt_lmp_subver,
              st.blePeerCount, st.bleTotalReports, st.bleScanRspCount, st.bleBestRssi);
 
