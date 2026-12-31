@@ -3971,10 +3971,11 @@ int main(int argc, char **argv) {
       if (s.our_ip != 0u) {
         dhcp_retry = 0;
         write_sta_status_json(&s);
-      } else if (s.eth_attached && s.eth_link_up && dhcp_retry < 6 && (now - last_dhcpr) >= 5000000ULL) {
+      } else if (s.eth_attached && s.eth_link_up &&
+                 (now - last_dhcpr) >= ((dhcp_retry < 6) ? 5000000ULL : 30000000ULL)) {
         configure_wifi_en1_dhcp(&s);
         last_dhcpr = now;
-        dhcp_retry++;
+        if (dhcp_retry < 6) dhcp_retry++;
       }
       last_ipck = now;
     }

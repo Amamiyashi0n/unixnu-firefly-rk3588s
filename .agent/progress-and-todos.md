@@ -872,3 +872,9 @@
   - **实机验证（`sequoia-probe-520.img`, `sha256=60b088266c454db0f31f7183c30c0961c7591c0035d5b90ae01a9d47301ea295`, 已晋升 `sequoia-probe.img` 并 `--keep 1`）**：
     - `EXT_DISK_OK op=1` 挂出 `/dev/disk4 (external, physical, *4.2 MB)` → `diskutil eraseDisk "MS-DOS" FFUSB MBRFormat /dev/disk4` 自动分区挂载 → 写入 → 卸载 → 重挂 `/dev/disk4s1` 回读 `FIREFLY_V333_EXT_BLOCK_OK` → 卸载并 `EXT_DISK_OK op=0` → `DISK4_CLEANLY_DETACHED`；内部 `disk0`/`disk1` `GUID_partition_scheme` 不受影响。
     - `FIREFLY_USB5_E2E_PASS`（`64/64` TRB DMA）；`firefly-drivers-e2e` **`9/9`、`23/23` `sysctl`、`136/136` DTS 节点 `fails=0`**；`NO_RETRY_FILE`、原版与叠加层均 `State: On`、`SPUSBDataType` 同时枚举 `0x0bda:0xc820` 与 `0x0a12:0x0001`、并发 BT-ON + Wi-Fi-ON `firefly-net-bench --uid501` **`6/6 PASS`（`3.09 Mbps`、`0%` 丢包）**（注：冷启首拍 `en1` 曾落 `169.254` 链路本地地址，经 `SIGHUP` 重协商 DHCP 后立即恢复）；`device-verify.sh --quick` **`QUICK_HARDWARE_CHECK_PASSED`**（`err=0`, `throttle_steps=0`, `fips20k_pass=1`）。
+
+- **Probe 521 (`v333`, `firefly-wifi-sta` `en1` DHCP `30 s` 低频兜底重试，根治 `dhcp_retry==6` 后永久停滞)**:
+  - **修改文件**：`platform/drivers/core/Rk3588Wireless/firefly-wifi-sta.c`（前 6 次保持 `5 s` 间隔，此后在 `our_ip == 0` 且链路在线期间每 `30 s` 持续触发 `configure_wifi_en1_dhcp()`）。
+  - **实机验证（`sequoia-probe-521.img`, `sha256=de166779f4047acf1643189a8e3fc481aa4791c3718fb6dd65cf2268e7f7afac`, 已晋升 `sequoia-probe.img` 并 `--keep 1`）**：
+    - 冷启 `launchctl list` 非零退出项清零（`0` 项）；`firefly-wifi-sta` 一次上线（`433 Mbps`、`ticks=0` FW IQK），`en1` 自动完成 DHCP（`[6/6] Native macOS DHCP OK on en1`），`firefly-net-bench --uid501` **`6/6 PASS`（`4.43 Mbps`、`0%` 丢包）**，`device-verify.sh --quick` **`QUICK_HARDWARE_CHECK_PASSED`**（`err=0`, `throttle_steps=0`, `fips20k_pass=1`）。
+    - **记录偶发边界**：本轮冷启动中 `firefly-usbhci[264]` 曾报 `Failed to send interrupts to kernel.`（内核中断队列失联，后续可通过 `launchctl kickstart -k system/org.unixnu.firefly.usbhci` 即刻恢复 `State: On`；可在后续轮次针对 `enqueueInterrupt` 连续失败增加自重启）。
