@@ -18,11 +18,22 @@ static int wireless_hs_ready(void) {
           strstr(wbuf, "wifi=[ready:1") != NULL) ? 1 : 0;
 }
 
-int main(void) {
+int main(int argc, char **argv) {
   int fd = open("/dev/rkusb", O_RDWR);
   if (fd < 0) {
     perror("open(/dev/rkusb)");
     return 1;
+  }
+  if (argc == 2 && (strcmp(argv[1], "--ext-disk-attach") == 0 || strcmp(argv[1], "--ext-disk-detach") == 0)) {
+    uint32_t op = (strcmp(argv[1], "--ext-disk-attach") == 0) ? 1u : 0u;
+    if (ioctl(fd, FIREFLY_USB_IOC_TEST_EXT_DISK, &op) != 0) {
+      perror("FIREFLY_USB_IOC_TEST_EXT_DISK");
+      close(fd);
+      return 6;
+    }
+    close(fd);
+    printf("EXT_DISK_OK op=%u\n", op);
+    return 0;
   }
   FireflyUsbInfo info;
   memset(&info, 0, sizeof(info));

@@ -866,3 +866,9 @@
   - **实机验证（`sequoia-probe-519.img`, `sha256=164b43b6f3b591a0c9ac0b1c1f00f53ebc34130d5173d83c5cd2f04be0a3cf36`, 已晋升 `sequoia-probe.img` 并 `--keep 1`）**：
     - `firefly-wifi-sta` 一次上线（`433 Mbps`, `80 MHz VHT80`, `ticks=0` FW IQK），冷启初期 `launchctl list` 非零退出项清零（`0` 项）；`debug.firefly_wireless` **`ctrl=5951 pipe=5454 err=0`**。
     - `NO_RETRY_FILE`、原版与叠加层均 `State: On`、`IOBluetoothHostController` `power=1`、并发 BT-ON + Wi-Fi-ON `firefly-net-bench --uid501` **`6/6 PASS`（`4.42 Mbps`、`0%` 丢包）**。
+
+- **Probe 520 (`v333`, `firefly-usb-bench` 新增 `--ext-disk-attach`/`--ext-disk-detach` 并在 `v333` 复测外置块设备全生命周期)**:
+  - **修改文件**：`platform/drivers/core/Rk3588UsbHost/firefly-usb-bench.c`（新增 `--ext-disk-attach` / `--ext-disk-detach` 调用 `FIREFLY_USB_IOC_TEST_EXT_DISK`）。
+  - **实机验证（`sequoia-probe-520.img`, `sha256=60b088266c454db0f31f7183c30c0961c7591c0035d5b90ae01a9d47301ea295`, 已晋升 `sequoia-probe.img` 并 `--keep 1`）**：
+    - `EXT_DISK_OK op=1` 挂出 `/dev/disk4 (external, physical, *4.2 MB)` → `diskutil eraseDisk "MS-DOS" FFUSB MBRFormat /dev/disk4` 自动分区挂载 → 写入 → 卸载 → 重挂 `/dev/disk4s1` 回读 `FIREFLY_V333_EXT_BLOCK_OK` → 卸载并 `EXT_DISK_OK op=0` → `DISK4_CLEANLY_DETACHED`；内部 `disk0`/`disk1` `GUID_partition_scheme` 不受影响。
+    - `FIREFLY_USB5_E2E_PASS`（`64/64` TRB DMA）；`firefly-drivers-e2e` **`9/9`、`23/23` `sysctl`、`136/136` DTS 节点 `fails=0`**；`NO_RETRY_FILE`、原版与叠加层均 `State: On`、`SPUSBDataType` 同时枚举 `0x0bda:0xc820` 与 `0x0a12:0x0001`、并发 BT-ON + Wi-Fi-ON `firefly-net-bench --uid501` **`6/6 PASS`（`3.09 Mbps`、`0%` 丢包）**（注：冷启首拍 `en1` 曾落 `169.254` 链路本地地址，经 `SIGHUP` 重协商 DHCP 后立即恢复）；`device-verify.sh --quick` **`QUICK_HARDWARE_CHECK_PASSED`**（`err=0`, `throttle_steps=0`, `fips20k_pass=1`）。
