@@ -177,11 +177,11 @@ static void trace(AudioObjectID o, const AudioObjectPropertyAddress *a, UInt32 k
 
 static OSStatus IsPropertySettable(AudioServerPlugInDriverRef d, AudioObjectID o, pid_t pid, const AudioObjectPropertyAddress *a, Boolean *out) {
     (void)d; (void)pid;
-    *out = ((o == kVolume || o == kHdmiVolume || o == kInVolume) && (a->mSelector == kAudioLevelControlPropertyScalarValue || a->mSelector == kAudioLevelControlPropertyDecibelValue)) ||
-           ((o == kAnalogMute || o == kHdmiMute || o == kInMute) && a->mSelector == kAudioBooleanControlPropertyValue) ||
-           ((o == kOutStream || o == kHdmiOutStream || o == kInStream) && (a->mSelector == kAudioStreamPropertyVirtualFormat || a->mSelector == kAudioStreamPropertyPhysicalFormat ||
+    *out = ((o == kVolume || o == kHdmiVolume || o == kBtVolume || o == kInVolume) && (a->mSelector == kAudioLevelControlPropertyScalarValue || a->mSelector == kAudioLevelControlPropertyDecibelValue)) ||
+           ((o == kAnalogMute || o == kHdmiMute || o == kBtMute || o == kInMute) && a->mSelector == kAudioBooleanControlPropertyValue) ||
+           ((o == kOutStream || o == kHdmiOutStream || o == kBtOutStream || o == kInStream) && (a->mSelector == kAudioStreamPropertyVirtualFormat || a->mSelector == kAudioStreamPropertyPhysicalFormat ||
                                                      a->mSelector == kAudioStreamPropertyIsActive)) ||
-           ((o == kOutDevice || o == kHdmiOutDevice || o == kInDevice) && a->mSelector == kAudioDevicePropertyNominalSampleRate);
+           ((o == kOutDevice || o == kHdmiOutDevice || o == kBtOutDevice || o == kInDevice) && a->mSelector == kAudioDevicePropertyNominalSampleRate);
     return HasProperty(d, o, pid, a) ? 0 : kAudioHardwareUnknownPropertyError;
 }
 

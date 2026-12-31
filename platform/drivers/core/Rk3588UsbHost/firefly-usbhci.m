@@ -267,6 +267,10 @@ static volatile int gPendingRealCmds = 0;
 static volatile int gBtAclConns = 0;
 static volatile uint32_t gBtScoAlt = 0;
 static volatile uint32_t gBtResetGen = 0;
+static pthread_mutex_t gScoMu = PTHREAD_MUTEX_INITIALIZER;
+static int gScoInReaderActive = 0;
+static volatile int gBtScoOutCount = 0;
+static volatile int gBtScoInCount = 0;
 
 static uint64_t nowMs(void) {
     static mach_timebase_info_data_t tb = {0, 0};
@@ -380,7 +384,9 @@ static int btForwardHciCmd(const uint8_t *cmd, size_t len) {
         if (gBtScoAlt != 0 && ensureWlOpen()) {
             uint32_t alt0 = 0;
             (void)ioctl(gWlFd, FIREFLY_WL_IOC_SET_SCO_ALT, &alt0);
+            pthread_mutex_lock(&gScoMu);
             gBtScoAlt = 0;
+            pthread_mutex_unlock(&gScoMu);
         }
         pthread_mutex_lock(&gSynEvtMu);
         gSynEvtHead = gSynEvtTail = 0;
@@ -447,6 +453,8 @@ static int btForwardHciCmd(const uint8_t *cmd, size_t len) {
 }
 
 static void startBtReadersIfNeeded(void);
+static void startScoInReaderIfNeeded(void);
+static uint64_t gBtEnumDoneMs = 0;
 
 static void prepareControlResponse(DevCtx *dc) {
     const UsbSetupReq *req = &dc->lastSetup;
@@ -485,7 +493,10 @@ static void prepareControlResponse(DevCtx *dc) {
                 if (ensureWlOpen()) {
                     int rc = ioctl(gWlFd, FIREFLY_WL_IOC_SET_SCO_ALT, &alt);
                     if (rc == 0) {
+                        pthread_mutex_lock(&gScoMu);
                         gBtScoAlt = alt;
+                        pthread_mutex_unlock(&gScoMu);
+                        if (alt > 0) startScoInReaderIfNeeded();
                         fprintf(stderr, "firefly-usbhci: SCO SET_INTERFACE(1, %u) OK\n", alt);
                     } else {
                         fprintf(stderr, "firefly-usbhci: SCO SET_INTERFACE(1, %u) rc=%d errno=%d\n", alt, rc, errno);
@@ -539,6 +550,7 @@ static void prepareControlResponse(DevCtx *dc) {
                 } else {
                     gEnumDone = 1;
                     gBtEnumDone = 1;
+                    gBtEnumDoneMs = nowMs();
                     startBtReadersIfNeeded();
                     fprintf(stderr, "firefly-usbhci: Port 1 BT HCI configured (cfg=%u, dev=%u)\n", dc->activeConfig, gBtDevAddr);
                     fflush(stderr);
@@ -863,6 +875,150 @@ static void *btInReaderThread(void *arg) {
     return NULL;
 }
 
+// Lazy SCO/eSCO Isochronous IN reader thread (EP 0x83): runs only while gBtScoAlt > 0, zero idle overhead.
+static void *btScoInReaderThread(void *arg) {
+    (void)arg;
+    fprintf(stderr, "firefly-usbhci: SCO-IN reader started (alt=%u)\n", gBtScoAlt);
+    fflush(stderr);
+    while (1) {
+        if (!gRunning || gBtScoAlt == 0) {
+            pthread_mutex_lock(&gScoMu);
+            if (!gRunning || gBtScoAlt == 0) {
+                gScoInReaderActive = 0;
+                pthread_mutex_unlock(&gScoMu);
+                pthread_mutex_lock(&gBtInflightMu);
+                gBtInflightMsg[0x83] = 0;
+                pthread_mutex_unlock(&gBtInflightMu);
+                break;
+            }
+            pthread_mutex_unlock(&gScoMu);
+        }
+
+        int baddr = gBtDevAddr;
+        if (!gBtEnumDone || baddr <= 0 || !ensureWlOpen()) {
+            usleep(20000);
+            continue;
+        }
+
+        __block IOUSBHostCIMessage curMsg;
+        __block BOOL haveMsg = NO;
+        dispatch_sync(gCtrlQueue, ^{
+            IOUSBHostCIEndpointStateMachine *esm = gEndpoints[epKey((uint32_t)baddr, 0x83u)];
+            if (esm && esm.endpointState == IOUSBHostCIEndpointStateActive) {
+                const IOUSBHostCIMessage *cm = esm.currentTransferMessage;
+                if (cm && (cm->control & IOUSBHostCIMessageControlValid)) {
+                    uint32_t t = msgType(cm);
+                    if (t == IOUSBHostCIMessageTypeIsochronousTransfer ||
+                        t == IOUSBHostCIMessageTypeNormalTransfer) {
+                        pthread_mutex_lock(&gBtInflightMu);
+                        if (gBtInflightMsg[0x83] == 0) {
+                            gBtInflightMsg[0x83] = (uintptr_t)cm;
+                            curMsg = *cm;
+                            haveMsg = YES;
+                        }
+                        pthread_mutex_unlock(&gBtInflightMu);
+                    }
+                }
+            }
+        });
+
+        if (!haveMsg) {
+            usleep(4000);
+            continue;
+        }
+
+        if (gBtScoAlt == 0 || !gRunning) {
+            pthread_mutex_lock(&gBtInflightMu);
+            gBtInflightMsg[0x83] = 0;
+            pthread_mutex_unlock(&gBtInflightMu);
+            continue;
+        }
+
+        uint32_t bufLen = (curMsg.data0 & IOUSBHostCIIsochronousTransferData0Length) >> IOUSBHostCIIsochronousTransferData0LengthPhase;
+        uint8_t *dstBuf = (uint8_t *)(uintptr_t)curMsg.data1;
+        FireflyWlScoXferReq sreq;
+        memset(&sreq, 0, sizeof(sreq));
+        sreq.ep = 0x83u;
+        sreq.len = (bufLen <= 64u) ? (uint16_t)bufLen : 64u;
+        sreq.timeout_ms = 12u;
+        int rc = ioctl(gWlFd, FIREFLY_WL_IOC_SCO_XFER, &sreq);
+        int savedErrno = (rc < 0) ? errno : 0;
+
+        if (gBtScoAlt == 0 || !gRunning) {
+            pthread_mutex_lock(&gBtInflightMu);
+            gBtInflightMsg[0x83] = 0;
+            pthread_mutex_unlock(&gBtInflightMu);
+            continue;
+        }
+
+        if (rc == 0) {
+            uint32_t copyN = (sreq.actual_len <= bufLen) ? sreq.actual_len : bufLen;
+            if (dstBuf && copyN > 0) {
+                memcpy(dstBuf, sreq.data, copyN);
+                int idx = __sync_add_and_fetch(&gBtScoInCount, 1);
+                if (idx <= 8) logBtHex("SCO-IN", idx, sreq.data, copyN);
+            }
+            dispatch_sync(gCtrlQueue, ^{
+                IOUSBHostCIEndpointStateMachine *curSm = gEndpoints[epKey((uint32_t)baddr, 0x83u)];
+                if (curSm && curSm.endpointState == IOUSBHostCIEndpointStateActive) {
+                    const IOUSBHostCIMessage *cm = curSm.currentTransferMessage;
+                    NSError *err = nil;
+                    if (cm) {
+                        [curSm enqueueTransferCompletionForMessage:cm
+                                                            status:IOUSBHostCIMessageStatusSuccess
+                                                    transferLength:copyN
+                                                             error:&err];
+                    }
+                }
+                pthread_mutex_lock(&gBtInflightMu);
+                gBtInflightMsg[0x83] = 0;
+                pthread_mutex_unlock(&gBtInflightMu);
+            });
+            if (copyN == 0) usleep(1000);
+        } else if (savedErrno == EAGAIN || savedErrno == EWOULDBLOCK) {
+            pthread_mutex_lock(&gBtInflightMu);
+            gBtInflightMsg[0x83] = 0;
+            pthread_mutex_unlock(&gBtInflightMu);
+            usleep(2000);
+        } else {
+            dispatch_sync(gCtrlQueue, ^{
+                IOUSBHostCIEndpointStateMachine *curSm = gEndpoints[epKey((uint32_t)baddr, 0x83u)];
+                if (curSm && curSm.endpointState == IOUSBHostCIEndpointStateActive) {
+                    const IOUSBHostCIMessage *cm = curSm.currentTransferMessage;
+                    NSError *err = nil;
+                    if (cm) {
+                        [curSm enqueueTransferCompletionForMessage:cm
+                                                            status:IOUSBHostCIMessageStatusTransactionError
+                                                    transferLength:0
+                                                             error:&err];
+                    }
+                }
+                pthread_mutex_lock(&gBtInflightMu);
+                gBtInflightMsg[0x83] = 0;
+                pthread_mutex_unlock(&gBtInflightMu);
+            });
+            usleep(4000);
+        }
+    }
+    fprintf(stderr, "firefly-usbhci: SCO-IN reader exited\n");
+    fflush(stderr);
+    return NULL;
+}
+
+static void startScoInReaderIfNeeded(void) {
+    pthread_mutex_lock(&gScoMu);
+    if (gBtScoAlt > 0 && !gScoInReaderActive && gRunning) {
+        gScoInReaderActive = 1;
+        pthread_t tSco;
+        if (pthread_create(&tSco, NULL, btScoInReaderThread, NULL) == 0) {
+            pthread_detach(tSco);
+        } else {
+            gScoInReaderActive = 0;
+        }
+    }
+    pthread_mutex_unlock(&gScoMu);
+}
+
 static void startBtReadersIfNeeded(void) {
     if (__sync_val_compare_and_swap(&gBtReadersStarted, 0, 1) != 0) return;
     pthread_t tEvt, tAcl;
@@ -1021,31 +1177,56 @@ static void handleEndpointTransfers(uint32_t devAddr, uint32_t epAddr, IOUSBHost
                 });
             });
             break;
-        } else if (dc->portNum == 1 && epAddr == 0x03u && t == IOUSBHostCIMessageTypeNormalTransfer) {
-            // SCO/eSCO Isochronous OUT -> real RTL8821CU EP 0x03 via EHCI1 iTD
-            uint32_t bufLen = (cur->data0 & IOUSBHostCINormalTransferData0Length) >> IOUSBHostCINormalTransferData0LengthPhase;
-            uint8_t *buf = (uint8_t *)(uintptr_t)cur->data1;
-            if (gBtScoAlt > 0 && buf && bufLen > 0 && bufLen <= 64u && ensureWlOpen()) {
-                FireflyWlScoXferReq sreq;
-                memset(&sreq, 0, sizeof(sreq));
-                sreq.ep = 0x03u;
-                sreq.len = (uint16_t)bufLen;
-                sreq.timeout_ms = 12u;
-                memcpy(sreq.data, buf, bufLen);
-                int src = ioctl(gWlFd, FIREFLY_WL_IOC_SCO_XFER, &sreq);
-                [epSM enqueueTransferCompletionForMessage:cur
-                                                   status:(src == 0 ? IOUSBHostCIMessageStatusSuccess : IOUSBHostCIMessageStatusTransactionError)
-                                           transferLength:(src == 0 ? sreq.actual_len : 0)
-                                                    error:&err];
-            } else {
-                [epSM enqueueTransferCompletionForMessage:cur
-                                                   status:IOUSBHostCIMessageStatusSuccess
-                                           transferLength:bufLen
-                                                    error:&err];
+        } else if (dc->portNum == 1 && epAddr == 0x03u &&
+                   (t == IOUSBHostCIMessageTypeIsochronousTransfer || t == IOUSBHostCIMessageTypeNormalTransfer)) {
+            // SCO/eSCO Isochronous OUT -> real RTL8821CU EP 0x03 via EHCI1 iTD (async off gCtrlQueue)
+            pthread_mutex_lock(&gBtInflightMu);
+            if (gBtInflightMsg[0x03] == (uintptr_t)cur) {
+                pthread_mutex_unlock(&gBtInflightMu);
+                break;
             }
+            gBtInflightMsg[0x03] = (uintptr_t)cur;
+            pthread_mutex_unlock(&gBtInflightMu);
+            uint32_t bufLen = (cur->data0 & IOUSBHostCIIsochronousTransferData0Length) >> IOUSBHostCIIsochronousTransferData0LengthPhase;
+            uint8_t *buf = (uint8_t *)(uintptr_t)cur->data1;
+            NSData *scoData = (buf && bufLen > 0) ? [NSData dataWithBytes:buf length:bufLen] : [NSData data];
+            const IOUSBHostCIMessage *outPtr = cur;
+            dispatch_async(gBtIoQueue, ^{
+                IOUSBHostCIMessageStatus st = IOUSBHostCIMessageStatusSuccess;
+                uint32_t xferLen = (uint32_t)scoData.length;
+                if (gBtScoAlt > 0 && scoData.length > 0 && scoData.length <= 64u && ensureWlOpen()) {
+                    FireflyWlScoXferReq sreq;
+                    memset(&sreq, 0, sizeof(sreq));
+                    sreq.ep = 0x03u;
+                    sreq.len = (uint16_t)scoData.length;
+                    sreq.timeout_ms = 12u;
+                    memcpy(sreq.data, scoData.bytes, scoData.length);
+                    int src = ioctl(gWlFd, FIREFLY_WL_IOC_SCO_XFER, &sreq);
+                    if (src == 0) {
+                        xferLen = sreq.actual_len;
+                        int idx = __sync_add_and_fetch(&gBtScoOutCount, 1);
+                        if (idx <= 8) logBtHex("SCO-OUT", idx, (const uint8_t *)scoData.bytes, scoData.length);
+                    } else {
+                        st = IOUSBHostCIMessageStatusTransactionError;
+                        xferLen = 0;
+                    }
+                }
+                dispatch_async(gCtrlQueue, ^{
+                    if (epSM.endpointState == IOUSBHostCIEndpointStateActive) {
+                        NSError *serr = nil;
+                        [epSM enqueueTransferCompletionForMessage:outPtr
+                                                           status:st
+                                                   transferLength:xferLen
+                                                            error:&serr];
+                    }
+                    pthread_mutex_lock(&gBtInflightMu);
+                    gBtInflightMsg[0x03] = 0;
+                    pthread_mutex_unlock(&gBtInflightMu);
+                });
+            });
             break;
         } else {
-            // 0x81 / 0x82 IN endpoints are serviced by btInReaderThread; 0x83 idle when gBtScoAlt==0.
+            // 0x81 / 0x82 IN endpoints are serviced by btInReaderThread; 0x83 by lazy btScoInReaderThread.
             break;
         }
     }
@@ -1054,8 +1235,10 @@ static void handleEndpointTransfers(uint32_t devAddr, uint32_t epAddr, IOUSBHost
 static int gPort1ConnectAttempts = 0;
 static int gPort1ConnectedDone = 0;
 static int gPort2ConnectedDone = 0;
+static int gPort2RetryCount = 0;
+static int gPort2ReplugPending = 0;
+static uint64_t gPort2LastConnectMs = 0;
 static int gSawPortStatus = 0;
-static int gSawPort2Status = 0;
 static int gDeviceEnumerated = 0;
 static int gLastLoggedState = -1;
 static dispatch_source_t gPollTimer = nil;
@@ -1157,6 +1340,7 @@ static void startWakeKeeper(void) {
         int lastSig = -1;
         uint64_t tWakeBt = 0;
         uint64_t tPort2Wait = 0;
+        BOOL port2WakeDone = NO;
         while (gRunning && !gRestarting) {
             kern_return_t kr = KERN_SUCCESS;
             setU32Prop(svc, CFSTR("UsbForcePower"), 3, &kr);
@@ -1173,14 +1357,15 @@ static void startWakeKeeper(void) {
             if (!gEnumDone || !gBtEnumDone) {
                 uint64_t ms = (mach_absolute_time() - t0) * tb.numer / tb.denom / 1000000ull;
                 if (ms > 50000 && !gBtReadersStarted) break;
-                // Back-to-back UsbForcePower(3) overlaps AppleUSBUserHCI's sleep transition (matches Probe 382/04e5079)
-                // so PortPowerOn, DeviceCreate, and GET_DESCRIPTOR land while serviceState==1.
+                // Proven silicon cadence (Probes 505/506/511/513/514 vs 504/516): back-to-back
+                // UsbForcePower(3) overlaps AppleUSBUserHCI's immediate sleep drop so PortPowerOn,
+                // DeviceCreate, and GET_DESCRIPTOR land while serviceState==1; retain drops to ~42 post-enum.
                 if (kr != KERN_SUCCESS) usleep(50000);
-            } else if (!gPort2EnumDone) {
+            } else if (!gPort2EnumDone && !port2WakeDone) {
                 if (tPort2Wait == 0) tPort2Wait = mach_absolute_time();
                 uint64_t p2Ms = (mach_absolute_time() - tPort2Wait) * tb.numer / tb.denom / 1000000ull;
-                if (p2Ms > 20000ull) {
-                    gPort2EnumDone = -1;
+                if (p2Ms > 25000ull) {
+                    port2WakeDone = YES;
                 } else if (kr != KERN_SUCCESS) {
                     usleep(50000);
                 } else {
@@ -1193,8 +1378,6 @@ static void startWakeKeeper(void) {
                 uint64_t now = nowMs();
                 BOOL active = (act != 0 && now >= act && (now - act) < 12000ull);
                 BOOL initPhase = (gBtEvtCount < 25 || btMs < 60000ull || gPendingRealCmds > 0);
-                // Tight wake only while bluetoothd is completing initial handshake (0x0c03..State:On),
-                // then relax to 12 ms while commands are active and 500 ms (0% CPU) at steady state.
                 if (kr != KERN_SUCCESS) {
                     usleep(50000);
                 } else if (gBtEvtCount < 25 && btMs < 60000ull) {
@@ -1283,7 +1466,11 @@ static void connectPort1IfReady(IOUSBHostControllerInterface *controller, const 
 }
 
 static void connectPort2BtIfReady(IOUSBHostControllerInterface *controller, const char *reason) {
-    if (gPort2ConnectedDone || !gBtEnumDone) return;
+    if (gPort2ConnectedDone || gPort2EnumDone || gPort2ReplugPending || !gBtEnumDone) return;
+    // Wait until Port 1 bluetoothd finishes its initial HCI handshake (or 15 s fallback) so Port 2
+    // enumeration does not collide with AppleUSBUserHCI power transitions right after Port 1 attach.
+    uint64_t btAge = (gBtEnumDoneMs != 0) ? (nowMs() - gBtEnumDoneMs) : 0;
+    if (gBtEvtCount < 20 && btAge < 15000ull) return;
     readLiveWirelessInfo(&gDevInfo);
     if (!gDevInfo.ready || isAllZeroSerial(gDevInfo.serial)) return;
     NSError *e = nil;
@@ -1296,10 +1483,39 @@ static void connectPort2BtIfReady(IOUSBHostControllerInterface *controller, cons
               inhibitLinkStateChange:YES
                                error:&lsErr];
     gPort2ConnectedDone = 1;
-    fprintf(stderr, "firefly-usbhci: [%s] port 2 connected %04x:%04x lsOk=%d status=0x%x\n",
-            reason, gDevInfo.vid, gDevInfo.pid, lsOk ? 1 : 0, (unsigned)psm.portStatus);
+    gPort2LastConnectMs = nowMs();
+    fprintf(stderr, "firefly-usbhci: [%s] port 2 connected %04x:%04x lsOk=%d status=0x%x (try=%d)\n",
+            reason, gDevInfo.vid, gDevInfo.pid, lsOk ? 1 : 0, (unsigned)psm.portStatus, gPort2RetryCount);
     fflush(stderr);
     sendPortEvent(controller, 2u, "p2-connect");
+}
+
+static void replugPort2(IOUSBHostControllerInterface *controller, const char *reason, int64_t delayMs) {
+    if (gPort2EnumDone || gPort2ReplugPending || gPort2RetryCount >= 5) return;
+    gPort2ReplugPending = 1;
+    gPort2RetryCount++;
+    fprintf(stderr, "firefly-usbhci: [%s] scheduling Port 2 replug #%d in %lld ms\n",
+            reason, gPort2RetryCount, (long long)delayMs);
+    fflush(stderr);
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, delayMs * NSEC_PER_MSEC), gCtrlQueue, ^{
+        if (gPort2EnumDone) { gPort2ReplugPending = 0; return; }
+        NSError *e = nil;
+        IOUSBHostCIPortStateMachine *psm = [controller getPortStateMachineForPort:2 error:&e];
+        if (psm) {
+            psm.connected = NO;
+            NSError *lsErr = nil;
+            [psm updateLinkState:IOUSBHostCILinkStateRxDetect
+                           speed:IOUSBHostCIDeviceSpeedNone
+          inhibitLinkStateChange:YES
+                           error:&lsErr];
+            sendPortEvent(controller, 2u, "p2-detach");
+        }
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 800LL * NSEC_PER_MSEC), gCtrlQueue, ^{
+            gPort2ConnectedDone = 0;
+            gPort2ReplugPending = 0;
+            if (!gPort2EnumDone) connectPort2BtIfReady(controller, "p2-replug");
+        });
+    });
 }
 
 static void handleCommand(IOUSBHostControllerInterface *controller, IOUSBHostCIMessage command) {
@@ -1398,7 +1614,6 @@ static void handleCommand(IOUSBHostControllerInterface *controller, IOUSBHostCIM
         } else {
             if (t == IOUSBHostCIMessageTypePortStatus) {
                 if (psm.portNumber == 1 && gPort1ConnectedDone) gSawPortStatus = 1;
-                if (psm.portNumber == 2 && gPort2ConnectedDone) gSawPort2Status = 1;
             }
             [psm respondToCommand:&command status:IOUSBHostCIMessageStatusSuccess error:&err];
         }
@@ -1439,8 +1654,12 @@ static void handleCommand(IOUSBHostControllerInterface *controller, IOUSBHostCIM
         if (t == IOUSBHostCIMessageTypeDeviceDestroy) {
             [gDevices removeObjectForKey:@(devAddr)];
             if (devAddr < MAX_DEV_ADDR) {
-                if (gDevCtx[devAddr].portNum == 1) gBtDevAddr = 0;
+                uint32_t destroyedPort = gDevCtx[devAddr].portNum;
+                if (destroyedPort == 1) gBtDevAddr = 0;
                 memset(&gDevCtx[devAddr], 0, sizeof(gDevCtx[devAddr]));
+                if (destroyedPort == 2 && !gPort2EnumDone) {
+                    replugPort2(controller, "dev2-destroy", 1000LL);
+                }
             }
         }
         return;
@@ -1625,6 +1844,7 @@ int main(int argc, const char *argv[]) {
         fprintf(stderr, "firefly-usbhci: started AppleUSBUserHCI (Port1=BT-HCI Bridge, Port2=RTL8821CU) uuid=%s\n",
                 gController.uuid.UUIDString.UTF8String);
         fflush(stderr);
+        startWakeKeeper();
 
         gPollTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, gCtrlQueue);
         dispatch_source_set_timer(gPollTimer,
@@ -1634,16 +1854,19 @@ int main(int argc, const char *argv[]) {
         __block int ticks = 0;
         dispatch_source_set_event_handler(gPollTimer, ^{
             ticks++;
-            if (ticks == 2 && !gWakeStarted) startWakeKeeper();
             if (!gPort1ConnectedDone || (!gSawPortStatus && ticks <= 12)) {
                 connectPort1IfReady(gController, "poll");
             }
-            if (!gPort2ConnectedDone && ticks <= 120) {
+            if (!gPort2ConnectedDone && !gPort2ReplugPending && ticks <= 120) {
                 connectPort2BtIfReady(gController, "poll2");
-            } else if (gPort2ConnectedDone && !gPort2EnumDone && ticks <= 120 && (ticks % 3 == 0)) {
-                if (gBtEnumDone) sendPortEvent(gController, 2u, "poll2-ev");
+            } else if (gPort2ConnectedDone && !gPort2EnumDone && !gPort2ReplugPending && ticks <= 120) {
+                if (gPort2LastConnectMs != 0 && (nowMs() - gPort2LastConnectMs) > 10000ull && gPort2RetryCount < 5) {
+                    replugPort2(gController, "poll2-timeout", 100LL);
+                } else if ((ticks % 3 == 0) && gBtEnumDone) {
+                    sendPortEvent(gController, 2u, "poll2-ev");
+                }
             }
-            if (gPort1ConnectedDone && gSawPortStatus && gPort2ConnectedDone && (gSawPort2Status || gPort2EnumDone)) {
+            if (gPort1ConnectedDone && gSawPortStatus && (gPort2EnumDone || (gPort2RetryCount >= 5 && !gPort2ReplugPending))) {
                 dispatch_source_cancel(gPollTimer);
                 gPollTimer = nil;
             } else if (ticks > 120) {
