@@ -7,6 +7,7 @@
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <kern/clock.h>
+#include <kern/thread.h>
 #include <pexpert/pexpert.h>
 #include <stdint.h>
 #include <string.h>
@@ -67,6 +68,7 @@ extern "C" void firefly_ext_block_detach(void *handle);
 namespace {
 
 const char FF_KCONST kDevName[]   = "rkpciesata";
+const char FF_KCONST kSataThrd[]  = "rk3588-sata-hotplug";
 const char FF_KCONST kLogInit[]   =
     "rk3588-pciesata: ComboPhy0 modes=0x%x pcie_ltssm=0x%x SATA0 AHCI vs=0x%08x cap=0x%08x fis_dma=%u\n";
 const char FF_KCONST kSysctlFmt[] =
@@ -332,22 +334,47 @@ int sataBlockIo(void *, uint64_t lba, uint32_t count, void *buf, bool isWrite) {
 void sataProbeMountIfPresent() {
   if (!gLock) return;
   uint64_t blocks = 0ULL;
+  void *toDetach = nullptr;
   IOLockLock(gLock);
-  if (gReady && !gSataBlkHandle && ((rd32(gSata0, 0x0128u) & 0x0fu) == 3u)) {
-    if (ahciIssueCmdLocked(0xecu, 0ULL, 0u, 512u, false)) {
-      const uint16_t *id = reinterpret_cast<const uint16_t *>(gDmaVirt + 0x8000u);
-      blocks = static_cast<uint64_t>(id[100]) | (static_cast<uint64_t>(id[101]) << 16) |
-               (static_cast<uint64_t>(id[102]) << 32) | (static_cast<uint64_t>(id[103]) << 48);
-      if (blocks == 0ULL) blocks = static_cast<uint64_t>(id[60]) | (static_cast<uint64_t>(id[61]) << 16);
-      gSataBlocks = blocks;
+  if (gReady && gSata0) {
+    const uint32_t ssts = rd32(gSata0, 0x0128u);
+    gPort0Ssts = ssts;
+    if (!gSataBlkHandle && (ssts & 0x0fu) == 3u) {
+      if (ahciIssueCmdLocked(0xecu, 0ULL, 0u, 512u, false)) {
+        const uint16_t *id = reinterpret_cast<const uint16_t *>(gDmaVirt + 0x8000u);
+        blocks = static_cast<uint64_t>(id[100]) | (static_cast<uint64_t>(id[101]) << 16) |
+                 (static_cast<uint64_t>(id[102]) << 32) | (static_cast<uint64_t>(id[103]) << 48);
+        if (blocks == 0ULL) blocks = static_cast<uint64_t>(id[60]) | (static_cast<uint64_t>(id[61]) << 16);
+        gSataBlocks = blocks;
+      }
+    } else if (gSataBlkHandle && (ssts & 0x0fu) != 3u) {
+      toDetach = gSataBlkHandle;
+      gSataBlkHandle = nullptr;
+      gSataBlocks = 0ULL;
     }
   }
   IOLockUnlock(gLock);
+  if (toDetach) firefly_ext_block_detach(toDetach);
   if (blocks > 0ULL) {
     void *h = firefly_ext_block_attach("Firefly SATA0", 512u, blocks, false, true, sataBlockIo, nullptr);
     IOLockLock(gLock);
-    gSataBlkHandle = h;
+    if (!gSataBlkHandle && gSata0 && ((rd32(gSata0, 0x0128u) & 0x0fu) == 3u)) gSataBlkHandle = h;
+    else toDetach = h;
     IOLockUnlock(gLock);
+    if (toDetach) firefly_ext_block_detach(toDetach);
+  }
+}
+
+void sataHotplugThread(void *, wait_result_t) {
+  IOSleep(15000);
+  if (gLock) {
+    IOLockLock(gLock);
+    (void)ensureInitLocked();
+    IOLockUnlock(gLock);
+  }
+  for (;;) {
+    sataProbeMountIfPresent();
+    IOSleep(5000);
   }
 }
 
@@ -487,7 +514,15 @@ extern "C" void firefly_pciesata_register_dev(void) {
 }
 
 extern "C" void firefly_pciesata_start(void) {
- if (!gLock) gLock = IOLockAlloc();
+  static bool started = false;
+  if (started) return;
+  started = true;
+  if (!gLock) gLock = IOLockAlloc();
+  thread_t th = nullptr;
+  if (kernel_thread_start(sataHotplugThread, nullptr, &th) == KERN_SUCCESS && th) {
+    thread_set_thread_name(th, kSataThrd);
+    thread_deallocate(th);
+  }
 }
 
 extern "C" size_t firefly_pciesata_format(char *buf, size_t cap) {

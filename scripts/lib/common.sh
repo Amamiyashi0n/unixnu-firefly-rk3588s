@@ -17,10 +17,10 @@ FIREFLY_LLVM_CLANG="${FIREFLY_LLVM_CLANG:-/opt/unixnu-linux/llvm/bin/clang-24}"
 FIREFLY_CLT_BIN="${FIREFLY_CLT_BIN:-/opt/unixnu-linux/CommandLineTools/usr/bin}"
 FIREFLY_SDK_STUBS="$REPO_ROOT/build/sequoia-metal/sdk-stubs"
 
-# Frozen Prelinked Kernel Invariants (Probe 305 + v306 perflevels + v307 Mali bundle mmap + v308 FJCVTZS + v309 FRINTTS/FlagM2 + v313 CS_TILER_OOM + v315-v317 7.65 GiB 5-bank lowram & dynamic 40-bit Venc/Vdec/Av1d IOMMUs + v318 DWC3 ADB recovery + v319 dynamic 512MB VRAM + v320 957MHz@850mV GPU + v324 13 dynamic low4g WC DMA drivers + v325 7.67 GiB 5-bank merged LOWRAM2 & 0 static DMA below 0x31400000 + v326 7.69 GiB / 99.16% 7-bank UEFI BootServices reclaim + v327 SavePanicInfo null-guard & NativeMaliMetal deferral.rs deadlock fix + v328 Rk3588GicPinPhy 8-core awake mask fix + v329 native macOS L2 en1 Wi-Fi ifnet retiring utun0/utun1/utun5 + v330 NativeEmmc internal eMMC/SSD metadata, AGX vendor/device IDs & firefly-sp-hook + v331 NativeEmmc whole-disk GUID_partition_scheme tag & bindfs /usr/sbin/system_profiler overlay)
-FROZEN_KERNEL_REL="build/sequoia-xnu/arm64-fileset/24H241-soft-pauth-apfs-v331.macho"
-FROZEN_KERNEL_ORIG_SHA256="503a13456568f7b5b3dea561bb40ff5b7b451edf55008e98fc14fc5acf7fe1ab"
-FROZEN_KERNEL_TRANSLATED_SHA256="a4f1b1bc7c31e30dedf10b078cefe9bbe25099fe270eb7f1bd4a9c393af15d08"
+# Frozen Prelinked Kernel Invariants (Probe 305 + v306 perflevels + v307 Mali bundle mmap + v308 FJCVTZS + v309 FRINTTS/FlagM2 + v313 CS_TILER_OOM + v315-v317 7.65 GiB 5-bank lowram & dynamic 40-bit Venc/Vdec/Av1d IOMMUs + v318 DWC3 ADB recovery + v319 dynamic 512MB VRAM + v320 957MHz@850mV GPU + v324 13 dynamic low4g WC DMA drivers + v325 7.67 GiB 5-bank merged LOWRAM2 & 0 static DMA below 0x31400000 + v326 7.69 GiB / 99.16% 7-bank UEFI BootServices reclaim + v327 SavePanicInfo null-guard & NativeMaliMetal deferral.rs deadlock fix + v328 Rk3588GicPinPhy 8-core awake mask fix + v329 native macOS L2 en1 Wi-Fi ifnet retiring utun0/utun1/utun5 + v330 NativeEmmc internal eMMC/SSD metadata, AGX vendor/device IDs & firefly-sp-hook + v331 NativeEmmc whole-disk GUID_partition_scheme tag & bindfs /usr/sbin/system_profiler overlay + v332 Rk3588Gmac1 KEV_DL_LINK_ON/OFF events & Rk3588PcieSata auto hotplug thread)
+FROZEN_KERNEL_REL="build/sequoia-xnu/arm64-fileset/24H241-soft-pauth-apfs-v332.macho"
+FROZEN_KERNEL_ORIG_SHA256="a0012f655bfea0090db62e092d42b9d770a6fc3f53e169673211e9fc8bfdc331"
+FROZEN_KERNEL_TRANSLATED_SHA256="bcce57f4544bd4c3c7eb9d0db4e9e325b3383a8fb70d574a76809f5b5e45b637"
 FROZEN_ADT_BYTES=15304
 
 AGENT_FILES=(

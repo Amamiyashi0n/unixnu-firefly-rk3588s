@@ -216,6 +216,7 @@ static DevCtx gDevCtx[MAX_DEV_ADDR];
 static volatile int gWlFd = -1;
 static volatile int gEnumDone = 0;
 static volatile int gBtEnumDone = 0;
+static volatile int gPort2EnumDone = 0;
 static volatile int gBtDevAddr = 0;
 static volatile int gBtReadersStarted = 0;
 static volatile int gBtCmdCount = 0;
@@ -372,6 +373,15 @@ static int btForwardHciCmd(const uint8_t *cmd, size_t len) {
         return 0;
     }
 
+    // Broadcom LE Meta VSC (0xfce9: RESET_ADV_MATCHING_RULES, ENA_FEATURES, ADD_ADV_MATCHING_RULE,
+    // ADV_PCF_FEATURE_SEL, ADV_PCF_SERVICE_UUID): replying 0x01 makes bluetoothd loop 0x200c -> 0xfce9
+    // every ~20 s (100+ errors / 3 min). Return success with echoed subopcode and zeroed action/slots.
+    if (opcode == 0xfce9u && len >= 4) {
+        const uint8_t evt[9] = { 0x0e, 0x07, 0x01, 0xe9, 0xfc, 0x00, cmd[3], 0x00, 0x00 };
+        pushSynEvt(evt, sizeof(evt));
+        return 0;
+    }
+
     // All other Broadcom/Apple vendor-specific commands (OGF=0x3f, opcode >= 0xfc00, e.g. 0xfd47):
     // do not forward alien opcodes into Realtek RTL8821CU firmware (some are silently dropped causing
     // a 5 s OI_DHCI_VENDOR_OPCODE timeout restart). Reply Unknown HCI Command (0x01 -> OI_STATUS 701)
@@ -485,6 +495,9 @@ static void prepareControlResponse(DevCtx *dc) {
             if (dc->activeConfig) {
                 if (dc->portNum == 2) {
                     gEnumDone = 1;
+                    gPort2EnumDone = 1;
+                    fprintf(stderr, "firefly-usbhci: Port 2 RTL8821CU metadata configured (cfg=%u)\n", dc->activeConfig);
+                    fflush(stderr);
                 } else {
                     gEnumDone = 1;
                     gBtEnumDone = 1;
@@ -1061,6 +1074,7 @@ static void startWakeKeeper(void) {
         int n = 0;
         int lastSig = -1;
         uint64_t tWakeBt = 0;
+        uint64_t tPort2Wait = 0;
         while (gRunning && !gRestarting) {
             kern_return_t kr = KERN_SUCCESS;
             setU32Prop(svc, CFSTR("UsbForcePower"), 3, &kr);
@@ -1080,6 +1094,16 @@ static void startWakeKeeper(void) {
                 // Back-to-back UsbForcePower(3) overlaps AppleUSBUserHCI's sleep transition (matches Probe 382/04e5079)
                 // so PortPowerOn, DeviceCreate, and GET_DESCRIPTOR land while serviceState==1.
                 if (kr != KERN_SUCCESS) usleep(50000);
+            } else if (!gPort2EnumDone) {
+                if (tPort2Wait == 0) tPort2Wait = mach_absolute_time();
+                uint64_t p2Ms = (mach_absolute_time() - tPort2Wait) * tb.numer / tb.denom / 1000000ull;
+                if (p2Ms > 20000ull) {
+                    gPort2EnumDone = -1;
+                } else if (kr != KERN_SUCCESS) {
+                    usleep(50000);
+                } else {
+                    usleep(1000);
+                }
             } else {
                 if (tWakeBt == 0) tWakeBt = mach_absolute_time();
                 uint64_t btMs = (mach_absolute_time() - tWakeBt) * tb.numer / tb.denom / 1000000ull;
@@ -1166,7 +1190,7 @@ static void connectPort1IfReady(IOUSBHostControllerInterface *controller, const 
 }
 
 static void connectPort2BtIfReady(IOUSBHostControllerInterface *controller, const char *reason) {
-    if (gPort2ConnectedDone || !gEnumDone) return;
+    if (gPort2ConnectedDone || !gBtEnumDone) return;
     readLiveWirelessInfo(&gDevInfo);
     if (!gDevInfo.ready || isAllZeroSerial(gDevInfo.serial)) return;
     NSError *e = nil;
@@ -1216,7 +1240,7 @@ static void handleCommand(IOUSBHostControllerInterface *controller, IOUSBHostCIM
             if (gPort1ConnectedDone && !gDeviceEnumerated) {
                 sendPortEvent(controller, 1u, "pre-StartResp");
             }
-            if (gPort2ConnectedDone && !gBtEnumDone) {
+            if (gPort2ConnectedDone && !gPort2EnumDone) {
                 sendPortEvent(controller, 2u, "pre-StartResp2");
             }
         }
@@ -1523,10 +1547,10 @@ int main(int argc, const char *argv[]) {
             }
             if (!gPort2ConnectedDone && ticks <= 90) {
                 connectPort2BtIfReady(gController, "poll2");
-            } else if (gPort2ConnectedDone && !gSawPort2Status && ticks <= 90 && (ticks % 3 == 0)) {
-                if (gEnumDone) sendPortEvent(gController, 2u, "poll2-ev");
+            } else if (gPort2ConnectedDone && !gPort2EnumDone && ticks <= 90 && (ticks % 3 == 0)) {
+                if (gBtEnumDone) sendPortEvent(gController, 2u, "poll2-ev");
             }
-            if (gPort1ConnectedDone && gSawPortStatus && gPort2ConnectedDone && gSawPort2Status) {
+            if (gPort1ConnectedDone && gSawPortStatus && gPort2ConnectedDone && (gSawPort2Status || gPort2EnumDone)) {
                 dispatch_source_cancel(gPollTimer);
                 gPollTimer = nil;
             } else if (ticks > 90) {

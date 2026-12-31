@@ -12,6 +12,7 @@
 #include <libkern/c++/OSData.h>
 #include <kern/thread.h>
 #include <pexpert/pexpert.h>
+#include <sys/systm.h>
 #undef BSD_KERNEL_PRIVATE
 #undef XNU_KERNEL_PRIVATE
 #include <net/ethernet.h>
@@ -22,6 +23,7 @@
 #include <net/if_types.h>
 #include <sys/mbuf.h>
 #include <sys/sockio.h>
+#include <sys/kern_event.h>
 #include <stdint.h>
 #include <string.h>
 
@@ -33,6 +35,7 @@ extern "C" {
 #endif
 errno_t bpf_attach(ifnet_t interface, u_int32_t data_link_type, u_int32_t header_length,
                    void *send_func, void *tap_func);
+int dlil_post_complete_msg(ifnet_t ifp, struct kev_msg *event);
 vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 vm_offset_t ml_io_map_wcomb(vm_offset_t phys_addr, vm_size_t size);
 
@@ -535,6 +538,7 @@ void pollPhyLink() {
   }
 
   if (up != gNet.linkUp || (up && (spd != gNet.speed || fd != gNet.fullDuplex))) {
+    const bool prevUp = gNet.linkUp;
     gNet.linkUp = up;
     gNet.speed = spd;
     gNet.fullDuplex = fd;
@@ -544,12 +548,44 @@ void pollPhyLink() {
         ifnet_set_baudrate(gNet.ifp, static_cast<uint64_t>(spd) * 1000000ULL);
         ifnet_set_flags(gNet.ifp, IFF_RUNNING, IFF_RUNNING);
         ifnet_touch_lastchange(gNet.ifp);
+        if (!prevUp) {
+          struct kev_msg ev;
+          struct net_event_data nd;
+          bzero(&ev, sizeof(ev));
+          bzero(&nd, sizeof(nd));
+          nd.if_family = ifnet_family(gNet.ifp);
+          nd.if_unit   = ifnet_unit(gNet.ifp);
+          snprintf(nd.if_name, sizeof(nd.if_name), "%s", ifnet_name(gNet.ifp));
+          ev.vendor_code       = KEV_VENDOR_APPLE;
+          ev.kev_class         = KEV_NETWORK_CLASS;
+          ev.kev_subclass      = KEV_DL_SUBCLASS;
+          ev.event_code        = KEV_DL_LINK_ON;
+          ev.dv[0].data_ptr    = &nd;
+          ev.dv[0].data_length = sizeof(nd);
+          (void)dlil_post_complete_msg(gNet.ifp, &ev);
+        }
       }
       IOLog(kStrLinkUp, spd, fd ? kStrFull : kStrHalf);
     } else {
       if (gNet.ifp) {
         ifnet_set_flags(gNet.ifp, 0, IFF_RUNNING);
         ifnet_touch_lastchange(gNet.ifp);
+        if (prevUp) {
+          struct kev_msg ev;
+          struct net_event_data nd;
+          bzero(&ev, sizeof(ev));
+          bzero(&nd, sizeof(nd));
+          nd.if_family = ifnet_family(gNet.ifp);
+          nd.if_unit   = ifnet_unit(gNet.ifp);
+          snprintf(nd.if_name, sizeof(nd.if_name), "%s", ifnet_name(gNet.ifp));
+          ev.vendor_code       = KEV_VENDOR_APPLE;
+          ev.kev_class         = KEV_NETWORK_CLASS;
+          ev.kev_subclass      = KEV_DL_SUBCLASS;
+          ev.event_code        = KEV_DL_LINK_OFF;
+          ev.dv[0].data_ptr    = &nd;
+          ev.dv[0].data_length = sizeof(nd);
+          (void)dlil_post_complete_msg(gNet.ifp, &ev);
+        }
       }
       IOLog(kStrLinkDown);
     }
