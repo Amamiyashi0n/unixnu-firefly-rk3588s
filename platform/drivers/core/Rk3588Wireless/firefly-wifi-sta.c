@@ -3363,7 +3363,15 @@ static int sta_bringup_and_connect(WifiStaCtx *s, bool full_radio_reset) {
     s->rfe_opt  = (uint8_t)(log_ef[0x0cau] & 0x1fu);
     (void)eth_attach_if_needed(s);
 
-    if (rtw8821cu_download_and_boot_fw(s->wl_fd, s->ep_mgmt, s->usb_mps, &s->fw_ver, &s->fw_sub, &s->mcufw_ctrl) != 0) {
+    int fw_rc = -1;
+    for (int fw_try = 0; fw_try < 3; ++fw_try) {
+      fw_rc = rtw8821cu_download_and_boot_fw(s->wl_fd, s->ep_mgmt, s->usb_mps, &s->fw_ver, &s->fw_sub, &s->mcufw_ctrl);
+      if (fw_rc == 0) break;
+      fprintf(stderr, "WARN: firmware boot attempt %d/3 failed (rc=%d mcufw=0x%04x); retrying\n",
+              fw_try + 1, fw_rc, s->mcufw_ctrl);
+      usleep(150000);
+    }
+    if (fw_rc != 0) {
       fprintf(stderr, "FAIL: firmware boot\n"); return 5;
     }
     if (rtw8821cu_mac_init_full(s->wl_fd, s->info.wl_bulk_out_cnt, s->sta_mac, s->high_speed) != 0) {

@@ -859,3 +859,10 @@
   - **实机验证（`sequoia-probe-518.img`, `sha256=4f754ebf64caaef151bcea06bd7b9bd97458aa116871a7e738e1215bdc0e7406`, 已晋升 `sequoia-probe.img` 并 `--keep 1`）**：
     - 仅 `retry 1/12` 收敛至 `NO_RETRY_FILE`、`retain=36`；`SPUSBDataType` 同时枚举 `0x0bda:0xc820` 与 `0x0a12:0x0001`；原版与叠加层均诚实显示 `Off` → `State: On`；`IOBluetoothHostController` `power=1`；近 `2 min` 真实 `BLE Scanner Device Found` `84` 条、`BD_VSC_LE_META` 错误 `0` 条。
     - 全量回归：`firefly-bt --self-test`、`firefly-usbhci --self-test`、`8/8` 直调 `/usr/sbin/system_profiler` `SP_OK`、并发 BT-ON + Wi-Fi-ON `firefly-net-bench --uid501` **`6/6 PASS`（`4.34 Mbps`）**、`firefly-drivers-e2e` **`9/9`、`23/23` `sysctl`、`136/136` DTS 节点 `fails=0`**、`firefly-audio-bench` **`4` 设备 `PASS`（`underruns=0 overruns=0`）**、`mali-vk-bench` **`ALL_MALI_VULKAN_ACCELERATION_CHECKS_PASSED`**（`1,118.3 FPS`, YCbCr `132.9 / 131.5 FPS`）、`dmesg` `0` panic / `0` `mali-fence` 超时。
+
+- **Probe 519 (`v333`, `firefly-wifi-sta` 固件启动 3 次幂等重试，消除冷启 `exit 5` 与重复刷写 BT 固件)**:
+  - **根因**：`Probe 518` `launchctl list` 捕获 `org.unixnu.firefly.wifista` 前次退出码 `5`（`/private/var/tmp/firefly-wifi-sta.log` 显示单次 `FAIL: firmware boot`），触发 `launchd` 整进程重启并重复上传 `34926 B` BT EPATCH 固件。
+  - **修改文件**：`platform/drivers/core/Rk3588Wireless/firefly-wifi-sta.c`（在 `rtw8821cu_download_and_boot_fw()` 外新增最多 3 次幂等重试 + `usleep(150000)` 退避）。
+  - **实机验证（`sequoia-probe-519.img`, `sha256=164b43b6f3b591a0c9ac0b1c1f00f53ebc34130d5173d83c5cd2f04be0a3cf36`, 已晋升 `sequoia-probe.img` 并 `--keep 1`）**：
+    - `firefly-wifi-sta` 一次上线（`433 Mbps`, `80 MHz VHT80`, `ticks=0` FW IQK），冷启初期 `launchctl list` 非零退出项清零（`0` 项）；`debug.firefly_wireless` **`ctrl=5951 pipe=5454 err=0`**。
+    - `NO_RETRY_FILE`、原版与叠加层均 `State: On`、`IOBluetoothHostController` `power=1`、并发 BT-ON + Wi-Fi-ON `firefly-net-bench --uid501` **`6/6 PASS`（`4.42 Mbps`、`0%` 丢包）**。
