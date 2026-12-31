@@ -794,7 +794,7 @@ static int l2cap_open_psm(int fd, const FireflyWlInfo *wi, uint16_t handle,
   int cfg_sent = 0, cfg_done = 0, peer_cfg_done = 0;
   uint64_t sd = now_us() + 3000000ULL;
   while (now_us() < sd && !(dcid && cfg_done && peer_cfg_done)) {
-    uint8_t ab[256]; uint16_t act = 0; uint32_t acc = 0;
+    uint8_t ab[512]; uint16_t act = 0; uint32_t acc = 0;
     if (wl_pipe(fd, wi->bt_acl_in_ep, 64, ab, sizeof(ab), 150, &act, &acc) == 0 && act >= 12u) {
       if (rd_le16(ab + 6) == 0x0001u) {
         uint8_t code = ab[8], ident = ab[9];
@@ -938,7 +938,7 @@ static int cmd_pair(int fd, const FireflyWlInfo *wi, const char *addr_str, int t
       int cnt = -1;
       uint64_t rd = now_us() + 800000ULL;
       while (now_us() < rd) {
-        uint8_t ab[256]; uint16_t act = 0; uint32_t acc = 0;
+        uint8_t ab[512]; uint16_t act = 0; uint32_t acc = 0;
         if (wl_pipe(fd, wi->bt_acl_in_ep, 64, ab, sizeof(ab), 150, &act, &acc) == 0 &&
             act >= 17u && rd_le16(ab + 6) == 0x0040u) {
           uint16_t tid = 0;
@@ -970,7 +970,7 @@ static int cmd_a2dp_probe(int fd, const FireflyWlInfo *wi, const char *addr_str,
     if (dn > 0 && bt_send_acl(fd, wi->bt_acl_out_ep, handle, l2, dn) == 0) {
       uint64_t rd = now_us() + 2500000ULL;
       while (now_us() < rd) {
-        uint8_t ab[256]; uint16_t act = 0; uint32_t acc = 0;
+        uint8_t ab[512]; uint16_t act = 0; uint32_t acc = 0;
         if (wl_pipe(fd, wi->bt_acl_in_ep, 64, ab, sizeof(ab), 150, &act, &acc) == 0 &&
             act >= 10u && rd_le16(ab + 6) == 0x0042u) {
           if ((ab[8] & 0x03u) == 0x03u && ab[9] == 0x01u) {
@@ -999,7 +999,7 @@ static int cmd_a2dp_probe(int fd, const FireflyWlInfo *wi, const char *addr_str,
       if (gn > 0 && bt_send_acl(fd, wi->bt_acl_out_ep, handle, l2, gn) == 0) {
         uint64_t rd = now_us() + 2000000ULL;
         while (now_us() < rd) {
-          uint8_t ab[256]; uint16_t act = 0; uint32_t acc = 0;
+          uint8_t ab[512]; uint16_t act = 0; uint32_t acc = 0;
           if (wl_pipe(fd, wi->bt_acl_in_ep, 64, ab, sizeof(ab), 150, &act, &acc) == 0 &&
               act >= 12u && rd_le16(ab + 6) == 0x0042u) {
             if ((ab[8] & 0x03u) == 0x03u && ab[9] == 0x02u) {
@@ -1153,7 +1153,7 @@ static int avdtp_wait_resp(int fd, const FireflyWlInfo *wi, uint8_t sig_id,
                            uint32_t timeout_ms, uint8_t *out, uint16_t *out_len) {
   uint64_t rd = now_us() + (uint64_t)timeout_ms * 1000ULL;
   while (now_us() < rd) {
-    uint8_t ab[256]; uint16_t act = 0; uint32_t acc = 0;
+    uint8_t ab[512]; uint16_t act = 0; uint32_t acc = 0;
     if (wl_pipe(fd, wi->bt_acl_in_ep, 64, ab, sizeof(ab), 150, &act, &acc) == 0 &&
         act >= 10u && rd_le16(ab + 6) == 0x0042u) {
       if (ab[9] == sig_id) {
@@ -1335,7 +1335,7 @@ static int cmd_hfp_probe(int fd, const FireflyWlInfo *wi, const char *addr_str, 
     if (n > 0 && bt_send_acl(fd, wi->bt_acl_out_ep, handle, tx, n) == 0) {
       uint64_t end_us = now_us() + (uint64_t)sec * 1000000ULL;
       while (now_us() < end_us) {
-        uint8_t ab[256]; uint16_t act = 0; uint32_t acc = 0;
+        uint8_t ab[512]; uint16_t act = 0; uint32_t acc = 0;
         if (wl_pipe(fd, wi->bt_acl_in_ep, 64, ab, sizeof(ab), 150, &act, &acc) != 0 || act < 8u) continue;
         if (rd_le16(ab + 6) != 0x0046u) continue;
         FireflyRfcommFrame rf;
@@ -1402,7 +1402,7 @@ static int cmd_hid_listen(int fd, const FireflyWlInfo *wi, const char *addr_str,
       l2cap_open_psm(fd, wi, handle, 0x0013u, 0x0045u, 672u, &intr_cid) == 0) {
     uint64_t rd = now_us() + (uint64_t)sec * 1000000ULL;
     while (now_us() < rd) {
-      uint8_t ab[256]; uint16_t act = 0; uint32_t acc = 0;
+      uint8_t ab[512]; uint16_t act = 0; uint32_t acc = 0;
       if (wl_pipe(fd, wi->bt_acl_in_ep, 64, ab, sizeof(ab), 150, &act, &acc) == 0 && act >= 12u) {
         uint16_t cid = rd_le16(ab + 6);
         if (cid == 0x0001u && ab[8] == 0x08u) {

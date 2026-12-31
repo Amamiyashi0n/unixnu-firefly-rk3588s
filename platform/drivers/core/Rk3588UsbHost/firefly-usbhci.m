@@ -265,6 +265,52 @@ static volatile uint64_t gLastRealEvtMs = 0;
 static volatile uint64_t gLastAclOutMs = 0;
 static volatile int gPendingRealCmds = 0;
 static volatile int gBtAclConns = 0;
+#define BT_ACL_HANDLE_CAP 16
+static uint16_t gBtAclHandles[BT_ACL_HANDLE_CAP];
+static uint8_t  gBtAclHandleUsed[BT_ACL_HANDLE_CAP];
+static pthread_mutex_t gAclMu = PTHREAD_MUTEX_INITIALIZER;
+
+static void aclHandleClear(void) {
+    pthread_mutex_lock(&gAclMu);
+    memset(gBtAclHandleUsed, 0, sizeof(gBtAclHandleUsed));
+    gBtAclConns = 0;
+    pthread_mutex_unlock(&gAclMu);
+}
+
+static void aclHandleAdd(uint16_t handle) {
+    uint16_t h = handle & 0x0fffu;
+    pthread_mutex_lock(&gAclMu);
+    int freeIdx = -1, cnt = 0, found = 0;
+    for (int i = 0; i < BT_ACL_HANDLE_CAP; i++) {
+        if (gBtAclHandleUsed[i]) {
+            if (gBtAclHandles[i] == h) found = 1;
+            cnt++;
+        } else if (freeIdx < 0) {
+            freeIdx = i;
+        }
+    }
+    if (!found && freeIdx >= 0) {
+        gBtAclHandleUsed[freeIdx] = 1;
+        gBtAclHandles[freeIdx] = h;
+        cnt++;
+    }
+    gBtAclConns = cnt;
+    pthread_mutex_unlock(&gAclMu);
+}
+
+static void aclHandleRemove(uint16_t handle) {
+    uint16_t h = handle & 0x0fffu;
+    pthread_mutex_lock(&gAclMu);
+    int cnt = 0;
+    for (int i = 0; i < BT_ACL_HANDLE_CAP; i++) {
+        if (gBtAclHandleUsed[i]) {
+            if (gBtAclHandles[i] == h) gBtAclHandleUsed[i] = 0;
+            else cnt++;
+        }
+    }
+    gBtAclConns = cnt;
+    pthread_mutex_unlock(&gAclMu);
+}
 static volatile uint32_t gBtScoAlt = 0;
 static volatile uint32_t gBtResetGen = 0;
 static pthread_mutex_t gScoMu = PTHREAD_MUTEX_INITIALIZER;
@@ -380,7 +426,7 @@ static int btForwardHciCmd(const uint8_t *cmd, size_t len) {
     if (opcode == 0x0c03u) {
         __sync_add_and_fetch(&gBtResetGen, 1);
         gPendingRealCmds = 0;
-        gBtAclConns = 0;
+        aclHandleClear();
         if (gBtScoAlt != 0 && ensureWlOpen()) {
             uint32_t alt0 = 0;
             (void)ioctl(gWlFd, FIREFLY_WL_IOC_SET_SCO_ALT, &alt0);
@@ -700,16 +746,19 @@ static void *btInReaderThread(void *arg) {
                         if (evtAsm[0] == 0x0eu || evtAsm[0] == 0x0fu) {
                             int prev = gPendingRealCmds;
                             if (prev > 0) __sync_sub_and_fetch(&gPendingRealCmds, 1);
-                        } else if (evtAsm[0] == 0x03u && expected >= 3 && evtAsm[2] == 0x00u) {
-                            __sync_add_and_fetch(&gBtAclConns, 1);
+                        } else if (evtAsm[0] == 0x03u && expected >= 5 && evtAsm[2] == 0x00u) {
+                            uint16_t ch = (uint16_t)evtAsm[3] | ((uint16_t)evtAsm[4] << 8);
+                            aclHandleAdd(ch);
                             signalEvtWake();
-                        } else if (evtAsm[0] == 0x3eu && expected >= 4 &&
+                        } else if (evtAsm[0] == 0x3eu && expected >= 6 &&
                                    (evtAsm[2] == 0x01u || evtAsm[2] == 0x0au) && evtAsm[3] == 0x00u) {
-                            __sync_add_and_fetch(&gBtAclConns, 1);
+                            uint16_t ch = (uint16_t)evtAsm[4] | ((uint16_t)evtAsm[5] << 8);
+                            aclHandleAdd(ch);
                             signalEvtWake();
-                        } else if (evtAsm[0] == 0x05u && expected >= 3 && evtAsm[2] == 0x00u) {
-                            int prev = gBtAclConns;
-                            if (prev > 0) __sync_sub_and_fetch(&gBtAclConns, 1);
+                        } else if (evtAsm[0] == 0x05u && expected >= 5 && evtAsm[2] == 0x00u) {
+                            // Ignore SCO/eSCO disconnects (0x2c handles are not added to gBtAclHandles).
+                            uint16_t ch = (uint16_t)evtAsm[3] | ((uint16_t)evtAsm[4] << 8);
+                            aclHandleRemove(ch);
                         }
                         gLastRealEvtMs = nowMs();
                         idleBackoffUs = 0;
@@ -817,8 +866,10 @@ static void *btInReaderThread(void *arg) {
             preq.addr = 0;
             preq.ep = ep;
             preq.mps = mps;
-            // RTL8821CU / OHCI requires asking at exact endpoint MPS (64 B on 0x82), matching FireflyWireless.
-            preq.len = mps;
+            // ehciPipeXferLocked upgrades mps=64 -> 512 on HS while keeping 64 on OHCI FS fallback.
+            // Request 1024 B (<= pendingBuf[2048] and FIREFLY_WL_MAX_PIPE_BYTES) so Classic BT
+            // SDP/AVDTP/A2DP/HFP/3-DH5 ACL frames >64 B never trigger EHCI Babble errors.
+            preq.len = 1024u;
             preq.timeout_ms = 8u;
             int rc = ioctl(gWlFd, FIREFLY_WL_IOC_PIPE, &preq);
             int savedErrno = (rc < 0) ? errno : 0;
