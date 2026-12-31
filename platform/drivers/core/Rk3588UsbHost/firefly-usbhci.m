@@ -229,25 +229,65 @@ static uintptr_t gBtInflightMsg[256];
 static pthread_mutex_t gBtInflightMu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t gBtWlMu = PTHREAD_MUTEX_INITIALIZER;
 
-// Small synthetic HCI event queue for Broadcom-only VSCs (e.g. 0xfc79) unsupported by Realtek RTL8821CU.
+// Small synthetic HCI event queue for Broadcom-only VSCs (e.g. 0xfc79, 0xfd47) unsupported by Realtek RTL8821CU.
 typedef struct {
     uint8_t data[32];
     uint8_t len;
 } SynHciEvt;
-static SynHciEvt gSynEvtQ[16];
+#define SYN_EVT_Q_CAP 32
+static SynHciEvt gSynEvtQ[SYN_EVT_Q_CAP];
 static int gSynEvtHead = 0, gSynEvtTail = 0;
 static pthread_mutex_t gSynEvtMu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t gEvtWakeMu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t  gEvtWakeCond = PTHREAD_COND_INITIALIZER;
+static volatile uint64_t gEvtWakeSeq = 0;
+static volatile uint64_t gLastBtActivityMs = 0;
+static volatile uint64_t gLastRealCmdMs = 0;
+static volatile uint64_t gLastRealEvtMs = 0;
+static volatile uint64_t gLastAclOutMs = 0;
+static volatile int gPendingRealCmds = 0;
+static volatile int gBtAclConns = 0;
+static volatile uint32_t gBtResetGen = 0;
+
+static uint64_t nowMs(void) {
+    static mach_timebase_info_data_t tb = {0, 0};
+    if (tb.denom == 0) mach_timebase_info(&tb);
+    return (mach_absolute_time() * tb.numer) / tb.denom / 1000000ULL;
+}
+
+static void markBtActivity(void) {
+    gLastBtActivityMs = nowMs();
+}
+
+static void signalEvtWake(void) {
+    pthread_mutex_lock(&gEvtWakeMu);
+    gEvtWakeSeq++;
+    pthread_cond_broadcast(&gEvtWakeCond);
+    pthread_mutex_unlock(&gEvtWakeMu);
+}
+
+static void waitEvtWakeUs(useconds_t usec, uint64_t seenSeq) {
+    struct timespec rel;
+    rel.tv_sec = usec / 1000000u;
+    rel.tv_nsec = (long)(usec % 1000000u) * 1000L;
+    pthread_mutex_lock(&gEvtWakeMu);
+    if (gEvtWakeSeq == seenSeq && gRunning) {
+        pthread_cond_timedwait_relative_np(&gEvtWakeCond, &gEvtWakeMu, &rel);
+    }
+    pthread_mutex_unlock(&gEvtWakeMu);
+}
 
 static void pushSynEvt(const uint8_t *evt, uint8_t len) {
     if (!evt || len == 0 || len > sizeof(gSynEvtQ[0].data)) return;
     pthread_mutex_lock(&gSynEvtMu);
-    int next = (gSynEvtTail + 1) % 16;
+    int next = (gSynEvtTail + 1) % SYN_EVT_Q_CAP;
     if (next != gSynEvtHead) {
         memcpy(gSynEvtQ[gSynEvtTail].data, evt, len);
         gSynEvtQ[gSynEvtTail].len = len;
         gSynEvtTail = next;
     }
     pthread_mutex_unlock(&gSynEvtMu);
+    signalEvtWake();
 }
 
 static size_t popSynEvt(uint8_t *dst, size_t maxLen) {
@@ -257,7 +297,7 @@ static size_t popSynEvt(uint8_t *dst, size_t maxLen) {
         n = gSynEvtQ[gSynEvtHead].len;
         if (n > maxLen) n = maxLen;
         memcpy(dst, gSynEvtQ[gSynEvtHead].data, n);
-        gSynEvtHead = (gSynEvtHead + 1) % 16;
+        gSynEvtHead = (gSynEvtHead + 1) % SYN_EVT_Q_CAP;
     }
     pthread_mutex_unlock(&gSynEvtMu);
     return n;
@@ -282,7 +322,7 @@ static uint32_t msgType(const IOUSBHostCIMessage *m) {
 static BOOL ensureWlOpen(void) {
     pthread_mutex_lock(&gBtWlMu);
     if (gWlFd < 0) {
-        int fd = open("/dev/rkwireless", O_RDWR);
+        int fd = open("/dev/rkwireless", O_RDWR | O_CLOEXEC);
         if (fd >= 0) {
             gWlFd = fd;
             fprintf(stderr, "firefly-usbhci: opened /dev/rkwireless fd=%d for live BT HCI bridge\n", fd);
@@ -295,7 +335,7 @@ static BOOL ensureWlOpen(void) {
 }
 
 static void logBtHex(const char *tag, int idx, const uint8_t *buf, size_t len) {
-    if (idx > 80) return;
+    if (idx > 140) return;
     char hex[128];
     size_t pos = 0, show = (len < 16 ? len : 16);
     for (size_t i = 0; i < show && pos + 4 < sizeof(hex); ++i) {
@@ -308,19 +348,44 @@ static void logBtHex(const char *tag, int idx, const uint8_t *buf, size_t len) {
 
 static int btForwardHciCmd(const uint8_t *cmd, size_t len) {
     if (!cmd || len < 3 || len > 258) return -1;
+    markBtActivity();
     uint16_t opcode = (uint16_t)cmd[0] | ((uint16_t)cmd[1] << 8);
     int cidx = __sync_add_and_fetch(&gBtCmdCount, 1);
     logBtHex("HCI-CMD", cidx, cmd, len);
 
+    // HCI_Reset (0x0c03): drop stale synthetic events and reset HCI-EVT reassembler from any prior attempt.
+    if (opcode == 0x0c03u) {
+        __sync_add_and_fetch(&gBtResetGen, 1);
+        gPendingRealCmds = 0;
+        gBtAclConns = 0;
+        pthread_mutex_lock(&gSynEvtMu);
+        gSynEvtHead = gSynEvtTail = 0;
+        pthread_mutex_unlock(&gSynEvtMu);
+    }
+
     // Broadcom Read_Verbose_Config_Version_Info (0xfc79): RTL8821CU rejects it with 0x12.
-    // Reply with standard 7-byte success payload (status=0, chip_id=0, build=1) per btbcm.c.
+    // Reply with chip_id=0x7e (BCM_20703A2, USB BT 4.2 -> chipsetID=8) per _BCM_ReadVerboseConfigVersionInfoParser
+    // so unmodified Apple bluetoothd passes the macOS chipset ID check (0x1002f4e18..0x1002f4e38).
     if (opcode == 0xfc79u) {
-        const uint8_t evt[12] = { 0x0e, 0x0a, 0x01, 0x79, 0xfc, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00 };
+        const uint8_t evt[12] = { 0x0e, 0x0a, 0x01, 0x79, 0xfc, 0x00, 0x7e, 0x00, 0x00, 0x00, 0x01, 0x00 };
+        pushSynEvt(evt, sizeof(evt));
+        return 0;
+    }
+
+    // All other Broadcom/Apple vendor-specific commands (OGF=0x3f, opcode >= 0xfc00, e.g. 0xfd47):
+    // do not forward alien opcodes into Realtek RTL8821CU firmware (some are silently dropped causing
+    // a 5 s OI_DHCI_VENDOR_OPCODE timeout restart). Reply Unknown HCI Command (0x01 -> OI_STATUS 701)
+    // so bluetoothd cleanly disables the optional VSC feature and stays in STACK_READY/StackStarted.
+    if (opcode >= 0xfc00u) {
+        const uint8_t evt[6] = { 0x0e, 0x04, 0x01, cmd[0], cmd[1], 0x01 };
         pushSynEvt(evt, sizeof(evt));
         return 0;
     }
 
     if (!ensureWlOpen()) return -1;
+    gLastRealCmdMs = nowMs();
+    __sync_add_and_fetch(&gPendingRealCmds, 1);
+    signalEvtWake();
 
     FireflyWlCtrlReq req;
     memset(&req, 0, sizeof(req));
@@ -395,7 +460,6 @@ static void prepareControlResponse(DevCtx *dc) {
                     dc->ctrlRespLen = sizeof(kConfigDesc);
                 } else {
                     gEnumDone = 1;
-                    unlink(kRetryCountPath);
                     memcpy(dc->ctrlResp, kBtConfigDesc, sizeof(kBtConfigDesc));
                     dc->ctrlRespLen = sizeof(kBtConfigDesc);
                 }
@@ -458,8 +522,13 @@ static void *btInReaderThread(void *arg) {
     const char *tag = (ep == 0x81u) ? "HCI-EVT" : "ACL-IN";
     uint8_t pendingBuf[2048];
     size_t pendingLen = 0;
-    int dbgSeen = 0, dbgPipe = 0;
+    uint8_t evtAsm[512];
+    size_t evtAsmLen = 0;
+    uint32_t seenResetGen = gBtResetGen;
+    uint32_t dbgLastSig = 0xffffffffu;
+    int dbgStateLogs = 0, dbgArmedLogs = 0, dbgPipe = 0;
     useconds_t eagainBackoffUs = 0;
+    useconds_t idleBackoffUs = 0;
 
     while (gRunning) {
         int baddr = gBtDevAddr;
@@ -500,8 +569,9 @@ static void *btInReaderThread(void *arg) {
 
         if (!haveMsg) {
             uint32_t sig = (dbgState << 16) | (dbgType << 8) | ((dbgCtrl & IOUSBHostCIMessageControlValid) ? 1u : 0u);
-            if (esm && sig != (uint32_t)dbgSeen) {
-                dbgSeen = (int)sig;
+            if (esm && sig != dbgLastSig && dbgStateLogs < 12) {
+                dbgLastSig = sig;
+                dbgStateLogs++;
                 fprintf(stderr, "firefly-usbhci: BT %s state ep=0x%02x st=%u t=0x%x ctrl=0x%08x d0=0x%08x d1=0x%016llx\n",
                         tag, ep, dbgState, dbgType, dbgCtrl, dbgD0, (unsigned long long)dbgD1);
                 fflush(stderr);
@@ -512,14 +582,27 @@ static void *btInReaderThread(void *arg) {
 
         uint32_t bufLen = (curMsg.data0 & IOUSBHostCINormalTransferData0Length) >> IOUSBHostCINormalTransferData0LengthPhase;
         uint8_t *dstBuf = (uint8_t *)(uintptr_t)curMsg.data1;
-        if (dbgSeen != 0x7fffffff) {
-            dbgSeen = 0x7fffffff;
+        if (dbgArmedLogs < 3) {
+            dbgArmedLogs++;
             fprintf(stderr, "firefly-usbhci: BT %s armed ep=0x%02x bufLen=%u dst=%p\n", tag, ep, bufLen, dstBuf);
             fflush(stderr);
         }
 
         size_t got = 0;
-        if (ep == 0x81u && pendingLen == 0) {
+        uint64_t wakeSeq;
+        pthread_mutex_lock(&gEvtWakeMu);
+        wakeSeq = gEvtWakeSeq;
+        pthread_mutex_unlock(&gEvtWakeMu);
+        uint32_t curGen = gBtResetGen;
+        if (ep == 0x81u && curGen != seenResetGen) {
+            seenResetGen = curGen;
+            evtAsmLen = 0;
+            pendingLen = 0;
+        }
+        if (ep == 0x81u && gPendingRealCmds > 0 && (nowMs() - gLastRealCmdMs) > 600ull) {
+            gPendingRealCmds = 0;
+        }
+        if (ep == 0x81u && pendingLen == 0 && evtAsmLen == 0 && gPendingRealCmds == 0) {
             uint8_t synBuf[32];
             size_t sn = popSynEvt(synBuf, sizeof(synBuf));
             if (sn > 0) {
@@ -530,21 +613,150 @@ static void *btInReaderThread(void *arg) {
             }
         }
         if (got > 0) {
-            // Delivered synthetic Broadcom VSC Command Complete on EP 0x81.
+            // Delivered synthetic Broadcom VSC Command Complete on EP 0x81 at a clean event boundary.
         } else if (pendingLen > 0) {
             got = (pendingLen < bufLen) ? pendingLen : bufLen;
             if (dstBuf && got > 0) memcpy(dstBuf, pendingBuf, got);
             if (got < pendingLen) memmove(pendingBuf, pendingBuf + got, pendingLen - got);
             pendingLen -= got;
+        } else if (ep == 0x81u) {
+            // Atomically reassemble full HCI event (2 + evt[1] bytes) across 16 B USB interrupt packets
+            // so synthetic VSC replies can never splice into the middle of a multi-packet BLE/Inquiry event.
+            uint64_t asmStartMs = 0;
+            int asmOk = 0;
+            while (gRunning) {
+                uint32_t genNow = gBtResetGen;
+                if (genNow != seenResetGen) {
+                    seenResetGen = genNow;
+                    evtAsmLen = 0;
+                    break;
+                }
+                if (evtAsmLen >= 2) {
+                    size_t expected = 2u + (size_t)evtAsm[1];
+                    if (evtAsmLen >= expected) {
+                        if (evtAsm[0] == 0x0eu || evtAsm[0] == 0x0fu) {
+                            int prev = gPendingRealCmds;
+                            if (prev > 0) __sync_sub_and_fetch(&gPendingRealCmds, 1);
+                        } else if (evtAsm[0] == 0x03u && expected >= 3 && evtAsm[2] == 0x00u) {
+                            __sync_add_and_fetch(&gBtAclConns, 1);
+                            signalEvtWake();
+                        } else if (evtAsm[0] == 0x3eu && expected >= 4 &&
+                                   (evtAsm[2] == 0x01u || evtAsm[2] == 0x0au) && evtAsm[3] == 0x00u) {
+                            __sync_add_and_fetch(&gBtAclConns, 1);
+                            signalEvtWake();
+                        } else if (evtAsm[0] == 0x05u && expected >= 3 && evtAsm[2] == 0x00u) {
+                            int prev = gBtAclConns;
+                            if (prev > 0) __sync_sub_and_fetch(&gBtAclConns, 1);
+                        }
+                        gLastRealEvtMs = nowMs();
+                        idleBackoffUs = 0;
+                        int idx = __sync_add_and_fetch(&gBtEvtCount, 1);
+                        logBtHex(tag, idx, evtAsm, expected);
+                        got = (expected <= bufLen) ? expected : bufLen;
+                        if (dstBuf && got > 0) memcpy(dstBuf, evtAsm, got);
+                        if (got < expected && (expected - got) <= sizeof(pendingBuf)) {
+                            pendingLen = expected - got;
+                            memcpy(pendingBuf, evtAsm + got, pendingLen);
+                        }
+                        if (evtAsmLen > expected) {
+                            memmove(evtAsm, evtAsm + expected, evtAsmLen - expected);
+                        }
+                        evtAsmLen -= expected;
+                        asmOk = 1;
+                        break;
+                    }
+                }
+                if (evtAsmLen + mps > sizeof(evtAsm)) {
+                    evtAsmLen = 0;
+                    break;
+                }
+                FireflyWlPipeReq preq;
+                memset(&preq, 0, sizeof(preq));
+                preq.addr = 0;
+                preq.ep = ep;
+                preq.mps = mps;
+                preq.len = mps;
+                // Minimize EHCI1 gMutex hold + IAAD async stalls when idle so Wi-Fi en1 runs near full speed.
+                uint64_t tNow = nowMs();
+                BOOL busyCmd = (gPendingRealCmds > 0 || gBtEvtCount < 25);
+                BOOL recentEvt = (gLastRealEvtMs != 0 && tNow >= gLastRealEvtMs && (tNow - gLastRealEvtMs) < 250ull);
+                preq.timeout_ms = (busyCmd || evtAsmLen > 0) ? 12u : (recentEvt ? 2u : 1u);
+                int rc = ioctl(gWlFd, FIREFLY_WL_IOC_PIPE, &preq);
+                int savedErrno = (rc < 0) ? errno : 0;
+                if (dbgPipe < 3) {
+                    dbgPipe++;
+                    fprintf(stderr, "firefly-usbhci: BT %s ioctl#%d rc=%d errno=%d cc=0x%x actual=%u\n",
+                            tag, dbgPipe, rc, savedErrno, preq.ohci_cc, preq.actual_len);
+                    fflush(stderr);
+                }
+                if (rc == 0 && (preq.ohci_cc == 0u || preq.ohci_cc == 9u) && preq.actual_len > 0) {
+                    eagainBackoffUs = 0;
+                    idleBackoffUs = 0;
+                    if (asmStartMs == 0) asmStartMs = nowMs();
+                    memcpy(evtAsm + evtAsmLen, preq.data, preq.actual_len);
+                    evtAsmLen += preq.actual_len;
+                    continue;
+                }
+                if (evtAsmLen > 0) {
+                    if (asmStartMs != 0 && (nowMs() - asmStartMs) < 250ull) {
+                        waitEvtWakeUs((rc < 0 && (savedErrno == EAGAIN || savedErrno == EWOULDBLOCK)) ? 2000 : 1000, wakeSeq);
+                        continue;
+                    }
+                    // Stalled mid-event; flush partial frame so the reader never wedges.
+                    evtAsmLen = 0;
+                }
+                pthread_mutex_lock(&gBtInflightMu);
+                gBtInflightMsg[ep] = 0;
+                pthread_mutex_unlock(&gBtInflightMu);
+                if (rc < 0 && (savedErrno == EAGAIN || savedErrno == EWOULDBLOCK)) {
+                    eagainBackoffUs = (eagainBackoffUs < 25000) ? 25000
+                                    : (eagainBackoffUs < 100000 ? eagainBackoffUs * 2 : 100000);
+                    waitEvtWakeUs(eagainBackoffUs, wakeSeq);
+                } else {
+                    eagainBackoffUs = 0;
+                    if (busyCmd) {
+                        idleBackoffUs = 0;
+                        waitEvtWakeUs(1000, wakeSeq);
+                    } else if (recentEvt) {
+                        idleBackoffUs = 0;
+                        waitEvtWakeUs(5000, wakeSeq);
+                    } else {
+                        idleBackoffUs = (idleBackoffUs < 25000) ? 25000
+                                      : (idleBackoffUs < 50000 ? 50000
+                                      : (idleBackoffUs < 100000 ? 100000 : 150000));
+                        waitEvtWakeUs(idleBackoffUs, wakeSeq);
+                    }
+                }
+                break;
+            }
+            if (!asmOk) {
+                if (got == 0) {
+                    pthread_mutex_lock(&gBtInflightMu);
+                    gBtInflightMsg[ep] = 0;
+                    pthread_mutex_unlock(&gBtInflightMu);
+                    continue;
+                }
+            }
         } else {
+            // Do not poll EP 0x82 (no EHCI1 IAAD / gMutex hold) when zero ACL links are open and no ACL TX occurred recently.
+            uint64_t nowAcl = nowMs();
+            int aclActive = (gBtAclConns > 0) ||
+                            (gLastAclOutMs != 0 && nowAcl >= gLastAclOutMs && (nowAcl - gLastAclOutMs) < 30000ull);
+            if (!aclActive) {
+                pthread_mutex_lock(&gBtInflightMu);
+                gBtInflightMsg[ep] = 0;
+                pthread_mutex_unlock(&gBtInflightMu);
+                waitEvtWakeUs(250000, wakeSeq);
+                continue;
+            }
             FireflyWlPipeReq preq;
             memset(&preq, 0, sizeof(preq));
             preq.addr = 0;
             preq.ep = ep;
             preq.mps = mps;
-            // RTL8821CU / OHCI requires asking at exact endpoint MPS (16 B on 0x81, 64 B on 0x82), matching FireflyWireless.
+            // RTL8821CU / OHCI requires asking at exact endpoint MPS (64 B on 0x82), matching FireflyWireless.
             preq.len = mps;
-            preq.timeout_ms = (ep == 0x81u) ? 40u : 80u;
+            preq.timeout_ms = 8u;
             int rc = ioctl(gWlFd, FIREFLY_WL_IOC_PIPE, &preq);
             int savedErrno = (rc < 0) ? errno : 0;
             if (dbgPipe < 3) {
@@ -555,8 +767,7 @@ static void *btInReaderThread(void *arg) {
             }
             if (rc == 0 && (preq.ohci_cc == 0u || preq.ohci_cc == 9u) && preq.actual_len > 0) {
                 eagainBackoffUs = 0;
-                int idx = (ep == 0x81u) ? __sync_add_and_fetch(&gBtEvtCount, 1)
-                                        : __sync_add_and_fetch(&gBtAclInCount, 1);
+                int idx = __sync_add_and_fetch(&gBtAclInCount, 1);
                 logBtHex(tag, idx, preq.data, preq.actual_len);
                 got = (preq.actual_len <= bufLen) ? preq.actual_len : bufLen;
                 if (dstBuf && got > 0) memcpy(dstBuf, preq.data, got);
@@ -572,10 +783,10 @@ static void *btInReaderThread(void *arg) {
                 if (rc < 0 && (savedErrno == EAGAIN || savedErrno == EWOULDBLOCK)) {
                     eagainBackoffUs = (eagainBackoffUs < 25000) ? 25000
                                     : (eagainBackoffUs < 100000 ? eagainBackoffUs * 2 : 100000);
-                    usleep(eagainBackoffUs);
+                    waitEvtWakeUs(eagainBackoffUs, wakeSeq);
                 } else {
                     eagainBackoffUs = 0;
-                    usleep(ep == 0x81u ? 3000 : 12000);
+                    waitEvtWakeUs(2000, wakeSeq);
                 }
                 continue;
             }
@@ -729,6 +940,8 @@ static void handleEndpointTransfers(uint32_t devAddr, uint32_t epAddr, IOUSBHost
             uint32_t bufLen = (cur->data0 & IOUSBHostCINormalTransferData0Length) >> IOUSBHostCINormalTransferData0LengthPhase;
             uint8_t *buf = (uint8_t *)(uintptr_t)cur->data1;
             NSData *aclData = (buf && bufLen > 0) ? [NSData dataWithBytes:buf length:bufLen] : [NSData data];
+            gLastAclOutMs = nowMs();
+            signalEvtWake();
             const IOUSBHostCIMessage *outPtr = cur;
             dispatch_async(gBtIoQueue, ^{
                 int ok = 0;
@@ -864,12 +1077,25 @@ static void startWakeKeeper(void) {
             if (!gEnumDone || !gBtEnumDone) {
                 uint64_t ms = (mach_absolute_time() - t0) * tb.numer / tb.denom / 1000000ull;
                 if (ms > 45000 && !gBtReadersStarted) break;
-                usleep(kr != KERN_SUCCESS ? 50000 : 8000);
+                // Back-to-back UsbForcePower(3) overlaps AppleUSBUserHCI's sleep transition (matches Probe 382/04e5079)
+                // so PortPowerOn, DeviceCreate, and GET_DESCRIPTOR land while serviceState==1.
+                if (kr != KERN_SUCCESS) usleep(50000);
             } else {
                 if (tWakeBt == 0) tWakeBt = mach_absolute_time();
                 uint64_t btMs = (mach_absolute_time() - tWakeBt) * tb.numer / tb.denom / 1000000ull;
-                // Keep AppleUSBUserHCI awake (8 ms cadence) only until first 2 HCI events land (max 45 s), then idle at 2 Hz (0.0% CPU).
-                usleep((gBtEvtCount < 2 && btMs < 45000) ? 8000 : 500000);
+                uint64_t act = gLastBtActivityMs;
+                uint64_t now = nowMs();
+                BOOL active = (act != 0 && now >= act && (now - act) < 12000ull);
+                BOOL initPhase = (gBtEvtCount < 25 || btMs < 60000ull || gPendingRealCmds > 0);
+                // Tight wake only while bluetoothd is completing initial handshake (0x0c03..State:On),
+                // then relax to 12 ms while commands are active and 500 ms (0% CPU) at steady state.
+                if (kr != KERN_SUCCESS) {
+                    usleep(50000);
+                } else if (gBtEvtCount < 25 && btMs < 60000ull) {
+                    usleep(1000);
+                } else {
+                    usleep(initPhase ? 4000 : (active ? 12000 : 500000));
+                }
             }
         }
         IOObjectRelease(svc);
@@ -1162,10 +1388,14 @@ static void handleDoorbell(IOUSBHostControllerInterface *controller, IOUSBHostCI
         NSError *err = nil;
         BOOL ok = esm ? [esm processDoorbell:db error:&err] : NO;
         if (epAddr != 0) {
-            fprintf(stderr, "firefly-usbhci: doorbell dev=%u ep=0x%02x esm=%d ok=%d st=%u err=%s\n",
-                    devAddr, epAddr, esm ? 1 : 0, ok ? 1 : 0, esm ? (unsigned)esm.endpointState : 0u,
-                    err ? err.localizedDescription.UTF8String : "none");
-            fflush(stderr);
+            static int gDbLogs = 0;
+            if (gDbLogs < 24) {
+                gDbLogs++;
+                fprintf(stderr, "firefly-usbhci: doorbell dev=%u ep=0x%02x esm=%d ok=%d st=%u err=%s\n",
+                        devAddr, epAddr, esm ? 1 : 0, ok ? 1 : 0, esm ? (unsigned)esm.endpointState : 0u,
+                        err ? err.localizedDescription.UTF8String : "none");
+                fflush(stderr);
+            }
         }
         if (ok) {
             handleEndpointTransfers(devAddr, epAddr, esm);
@@ -1307,7 +1537,10 @@ int main(int argc, const char *argv[]) {
         dispatch_resume(gPollTimer);
 
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 35LL * NSEC_PER_SEC), gCtrlQueue, ^{
-            if (gEnumDone) { unlink(kRetryCountPath); return; }
+            if (gEnumDone) {
+                if (gBtCmdCount >= 2 && gBtEvtCount >= 2) unlink(kRetryCountPath);
+                return;
+            }
             restartForRetry("enumeration incomplete after 35s", 12, YES);
         });
 
