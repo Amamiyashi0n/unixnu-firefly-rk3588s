@@ -114,6 +114,9 @@ constexpr uint32_t kOffEhciRxQtd0   = 0x01300u; // 8 x 64B chained hardware Bulk
 constexpr uint32_t kEhciRxSlots     = 8u;
 constexpr uint32_t kOffDataBuf      = 0x04000u; // 16 KiB-aligned TX/CTRL buffer
 constexpr uint32_t kOffEhciRxBuf0   = 0x10000u; // 8 x 16 KiB = 128 KiB continuous hardware RX ring!
+constexpr uint32_t kOffEhciPeriodic = 0x30000u; // 4 KiB 1024-entry EHCI Periodic Frame List (align 4096)
+constexpr uint32_t kOffEhciItd      = 0x31000u; // 64 B synchronous HS Isochronous Transfer Descriptor (align 32)
+constexpr uint32_t kOffEhciScoBuf   = 0x32000u; // 4 KiB single-page SCO TX/RX bounce buffer
 
 // OHCI 1.0a registers (FireflyHid uses ONLY 0x20/0x24 + CLF bit 1; Rk3588Wireless uses ONLY 0x28/0x2c + BLF bit 2)
 constexpr uint32_t kHcRevision        = 0x00u;
@@ -159,6 +162,17 @@ struct alignas(32) EhciQtd {
   uint32_t token;
   uint32_t buf[5];
 };
+
+// EHCI 1.0 §3.3 High-Speed Isochronous Transfer Descriptor (64 B, 32 B aligned)
+struct alignas(32) EhciItd {
+  uint32_t nextLink;
+  uint32_t tx[8];
+  uint32_t bufPage[7];
+};
+
+uint32_t           gScoAlt          = 0u;
+bool               gScoPeriodicInit = false;
+constexpr uint16_t kScoAltMps[6]    = { 0u, 9u, 17u, 25u, 33u, 49u };
 
 IOLock            *gMutex      = nullptr;
 IOLock            *gRxMutex    = nullptr;
@@ -1010,6 +1024,8 @@ __attribute__((noinline)) int ehciSwitchHighSpeedLocked(bool enable) {
       wr32(gEhci1, gEhciOp + 0x40u, 0u);
       gHighSpeed = false;
       gEhciFastQhs = false;
+      gScoAlt = 0u;
+      gScoPeriodicInit = false;
       gEnumerated = false;
       gInfo.ohci_rev = 0x10u;
       resetAllTogglesLocked();
@@ -1018,6 +1034,8 @@ __attribute__((noinline)) int ehciSwitchHighSpeedLocked(bool enable) {
   }
   if (gHighSpeed) return 0;
   gEhciFastQhs = false;
+  gScoAlt = 0u;
+  gScoPeriodicInit = false;
 
   wr32(gEhci1, gEhciOp + 0x00u, 0u);
   for (int i = 0; i < 50 && (rd32(gEhci1, gEhciOp + 0x04u) & (1u << 12)) == 0u; ++i) IOSleep(1);
@@ -1718,7 +1736,129 @@ int rkwlIoctl(dev_t, unsigned long cmd, char *data, int, struct proc *) {
   if (cmd == FIREFLY_WL_IOC_ETH_RX_ENQ) {
     return wlEthRxEnq(reinterpret_cast<FireflyWlEthBatchReq *>(data));
   }
+  if (cmd == FIREFLY_WL_IOC_SET_SCO_ALT) {
+    auto *alt = reinterpret_cast<uint32_t *>(data);
+    if (!alt) return 22;
+    int ehciScoSetAltLocked(uint32_t alt);
+    IOLockLock(gMutex);
+    int rc = ehciScoSetAltLocked(*alt);
+    *alt = gScoAlt;
+    IOLockUnlock(gMutex);
+    return rc;
+  }
+  if (cmd == FIREFLY_WL_IOC_SCO_XFER) {
+    auto *req = reinterpret_cast<FireflyWlScoXferReq *>(data);
+    if (!req) return 22;
+    int ehciScoXferLocked(FireflyWlScoXferReq *req);
+    IOLockLock(gMutex);
+    int rc = ehciScoXferLocked(req);
+    IOLockUnlock(gMutex);
+    return rc;
+  }
   return 25; // ENOTTY
+}
+
+__attribute__((noinline)) int ehciScoSetAltLocked(uint32_t alt) {
+  if (alt > 5u) return 22;
+  if (!ensureMappedLocked()) return 6;
+  if (!gEnumerated) (void)probeDeviceDescriptorsLocked();
+  const uint8_t setup[8] = { 0x01u, 0x0bu, static_cast<uint8_t>(alt), 0x00u, 0x01u, 0x00u, 0x00u, 0x00u };
+  uint16_t act = 0u;
+  uint32_t cc = 0u;
+  int rc = doControlXferLocked(gInfo.usb_addr, gInfo.ep0_mps, setup, nullptr, 0u, 400u, &act, &cc);
+  if (rc != 0 || cc != 0u) return rc ? rc : 5;
+  gScoAlt = alt;
+  if (gHighSpeed && gEhci1) {
+    if (!gScoPeriodicInit) {
+      auto *fl = reinterpret_cast<volatile uint32_t *>(gDmaVirt + kOffEhciPeriodic);
+      for (uint32_t i = 0; i < 1024u; ++i) fl[i] = 1u;
+      dmaCleanInv(gDmaVirt + kOffEhciPeriodic, 4096u);
+      wr32(gEhci1, gEhciOp + 0x14u, gDmaPhysBase + kOffEhciPeriodic); // PERIODICLISTBASE
+      gScoPeriodicInit = true;
+    }
+    uint32_t cmd = rd32(gEhci1, gEhciOp + 0x00u);
+    if (alt > 0u) {
+      wr32(gEhci1, gEhciOp + 0x00u, cmd | (1u << 4)); // USBCMD.PSE = 1
+    } else {
+      wr32(gEhci1, gEhciOp + 0x00u, cmd & ~(1u << 4)); // USBCMD.PSE = 0 (zero periodic overhead)
+      auto *fl = reinterpret_cast<volatile uint32_t *>(gDmaVirt + kOffEhciPeriodic);
+      for (uint32_t i = 0; i < 1024u; ++i) fl[i] = 1u;
+      dmaCleanInv(gDmaVirt + kOffEhciPeriodic, 4096u);
+    }
+  }
+  return 0;
+}
+
+__attribute__((noinline)) int ehciScoXferLocked(FireflyWlScoXferReq *req) {
+  if (!req || req->len > 64u || (req->ep != 0x03u && req->ep != 0x83u)) return 22;
+  if (!gHighSpeed || !gEhci1 || !gScoPeriodicInit || gScoAlt == 0u) return 6;
+  const uint8_t addr = req->addr ? req->addr : (gInfo.usb_addr ? gInfo.usb_addr : kDefaultDevAddr);
+  const bool dirIn = (req->ep & 0x80u) != 0u;
+  const uint16_t altMps = kScoAltMps[gScoAlt];
+  const uint16_t mps = req->mps ? req->mps : altMps;
+  const uint16_t len = (req->len <= mps) ? req->len : mps;
+  const uint32_t timeoutMs = (req->timeout_ms > 0u && req->timeout_ms <= 50u) ? req->timeout_ms : 12u;
+
+  uint8_t *buf = gDmaVirt + kOffEhciScoBuf;
+  if (!dirIn && len > 0u) memcpy(buf, req->data, len);
+  else if (len > 0u) memset(buf, 0, len);
+  dmaCleanInv(buf, 64u);
+
+  const uint32_t bufPhys = gDmaPhysBase + kOffEhciScoBuf;
+  auto *itd = reinterpret_cast<EhciItd *>(gDmaVirt + kOffEhciItd);
+  memset(itd, 0, sizeof(EhciItd));
+  itd->nextLink   = 1u;
+  itd->tx[0]      = (1u << 31) | (static_cast<uint32_t>(len) << 16); // Active, PG=0, Offset=0
+  itd->bufPage[0] = (bufPhys & ~0xfffu) | (3u << 8) | (static_cast<uint32_t>(addr) & 0x7fu);
+  itd->bufPage[1] = ((bufPhys + 0x1000u) & ~0xfffu) | (dirIn ? (1u << 11) : 0u) | (static_cast<uint32_t>(mps) & 0x7ffu);
+  itd->bufPage[2] = ((bufPhys + 0x2000u) & ~0xfffu) | 1u; // Mult=1
+  dmaCleanInv(itd, sizeof(EhciItd));
+
+  // Ensure Periodic Schedule is enabled and insert single 1 ms iTD two frames ahead.
+  uint32_t cmd = rd32(gEhci1, gEhciOp + 0x00u);
+  if ((cmd & (1u << 4)) == 0u) wr32(gEhci1, gEhciOp + 0x00u, cmd | (1u << 4));
+  const uint32_t fr = (rd32(gEhci1, gEhciOp + 0x0cu) >> 3) & 1023u;
+  const uint32_t slot = (fr + 2u) & 1023u;
+  auto *fl = reinterpret_cast<volatile uint32_t *>(gDmaVirt + kOffEhciPeriodic);
+  fl[slot] = gDmaPhysBase + kOffEhciItd; // typ=00 -> iTD
+  dmaCleanInv(const_cast<uint32_t *>(&fl[slot]), 4u);
+
+  bool done = false;
+  const uint32_t polls = timeoutMs * 20u;
+  for (uint32_t i = 0; i < polls; ++i) {
+    IODelay(50);
+    dmaCleanInv(itd, sizeof(EhciItd));
+    if ((itd->tx[0] & (1u << 31)) == 0u) {
+      done = true;
+      break;
+    }
+  }
+  fl[slot] = 1u;
+  dmaCleanInv(const_cast<uint32_t *>(&fl[slot]), 4u);
+  // Wait one full microframe window if still active so HC never touches freed slot.
+  if (!done) IODelay(250);
+  dmaCleanInv(itd, sizeof(EhciItd));
+
+  if (!done) {
+    req->actual_len = 0u;
+    req->status = 0xfu;
+    return 35; // EAGAIN
+  }
+  const uint32_t errBits = (itd->tx[0] >> 28) & 0x7u;
+  const uint16_t act = static_cast<uint16_t>((itd->tx[0] >> 16) & 0xfffu);
+  req->status = errBits;
+  if (dirIn) {
+    const uint16_t copyN = (act <= len) ? act : len;
+    if (copyN > 0u) {
+      dmaCleanInv(buf, copyN);
+      memcpy(req->data, buf, copyN);
+    }
+    req->actual_len = copyN;
+  } else {
+    req->actual_len = (errBits == 0u) ? len : 0u;
+  }
+  __atomic_fetch_add(&gInfo.pipe_xfers, 1u, __ATOMIC_RELAXED);
+  return (errBits == 0u) ? 0 : 5;
 }
 
 const struct cdevsw __attribute__((section("__DATA_CONST,__const"))) gRkwlCdevsw = {

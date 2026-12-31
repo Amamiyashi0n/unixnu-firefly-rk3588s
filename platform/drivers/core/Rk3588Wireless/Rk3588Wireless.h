@@ -137,6 +137,17 @@ typedef struct FireflyWlEthBatchReq {
   uint32_t out_bytes;        /* out: bytes copied */
 } FireflyWlEthBatchReq;
 
+typedef struct FireflyWlScoXferReq {
+  uint8_t  addr;             /* in: 0 -> default 4 */
+  uint8_t  ep;               /* in: 0x03 (OUT) or 0x83 (IN) */
+  uint16_t mps;              /* in: 0 -> derived from active alt (9/17/25/33/49) */
+  uint16_t len;              /* in: payload length (0..64) */
+  uint16_t actual_len;       /* out: bytes transferred */
+  uint32_t timeout_ms;       /* in: 0 -> default 12 ms */
+  uint32_t status;           /* out: EHCI iTD status (0=OK, 1=DataBufErr, 2=Babble, 4=XactErr, 0xf=timeout) */
+  uint8_t  data[64];         /* in (OUT) / out (IN) */
+} FireflyWlScoXferReq;
+
 #define FIREFLY_WL_IOC_INFO       (0x40000000UL | ((sizeof(FireflyWlInfo) & 0x1fffUL) << 16) | ('W' << 8) | 1UL)
 #define FIREFLY_WL_IOC_CTRL       (0xc0000000UL | ((sizeof(FireflyWlCtrlReq) & 0x1fffUL) << 16) | ('W' << 8) | 2UL)
 #define FIREFLY_WL_IOC_PIPE       (0xc0000000UL | ((sizeof(FireflyWlPipeReq) & 0x1fffUL) << 16) | ('W' << 8) | 3UL)
@@ -150,6 +161,8 @@ typedef struct FireflyWlEthBatchReq {
 #define FIREFLY_WL_IOC_ETH_LINK   (0x80000000UL | ((sizeof(FireflyWlEthLinkReq) & 0x1fffUL) << 16) | ('W' << 8) | 11UL)
 #define FIREFLY_WL_IOC_ETH_TX_DEQ (0xc0000000UL | ((sizeof(FireflyWlEthBatchReq) & 0x1fffUL) << 16) | ('W' << 8) | 12UL)
 #define FIREFLY_WL_IOC_ETH_RX_ENQ (0xc0000000UL | ((sizeof(FireflyWlEthBatchReq) & 0x1fffUL) << 16) | ('W' << 8) | 13UL)
+#define FIREFLY_WL_IOC_SCO_XFER   (0xc0000000UL | ((sizeof(FireflyWlScoXferReq) & 0x1fffUL) << 16) | ('W' << 8) | 14UL)
+#define FIREFLY_WL_IOC_SET_SCO_ALT (0xc0000000UL | ((sizeof(uint32_t) & 0x1fffUL) << 16) | ('W' << 8) | 15UL)
 
 void firefly_wireless_start(void);
 void firefly_wireless_register_dev(void);

@@ -143,10 +143,10 @@ static const uint8_t kConfigDesc[] = {
 };
 _Static_assert(sizeof(kConfigDesc) == 53, "kConfigDesc length mismatch");
 
-// Dedicated Bluetooth HCI USB configuration (IAD + 2 interfaces: HCI Control/ACL + SCO alt 0)
+// Dedicated Bluetooth HCI USB configuration matching real RTL8821CU IF0 (HCI) + IF1 (SCO Alt 0..5).
 // Self-powered (0xC0, no Remote Wakeup) so macOS does not enable selective suspend on Port 1.
 static const uint8_t kBtConfigDesc[] = {
-    9, 0x02, 56, 0, 2, 1, 0, 0xC0, 50,
+    9, 0x02, 185, 0, 2, 1, 0, 0xC0, 50,
     // Interface Association Descriptor grouping IF0 (HCI) + IF1 (SCO)
     8, 0x0B, 0, 2, 0xE0, 0x01, 0x01, 0,
     // Interface 0: Bluetooth HCI (0xE0/0x01/0x01)
@@ -154,10 +154,27 @@ static const uint8_t kBtConfigDesc[] = {
     7, 0x05, 0x81, 0x03, 16, 0, 4,             // Interrupt IN (HCI Events, 16 B, bInterval=4 = 1 ms HS)
     7, 0x05, 0x02, 0x02, 0x00, 0x02, 0,        // Bulk OUT (ACL TX, 512 B HS)
     7, 0x05, 0x82, 0x02, 0x00, 0x02, 0,        // Bulk IN  (ACL RX, 512 B HS)
-    // Interface 1: Bluetooth SCO (0 EPs in alt 0)
-    9, 0x04, 1, 0, 0, 0xE0, 0x01, 0x01, 0,
+    // Interface 1 Alt 0..5: real RTL8821CU SCO/eSCO Isochronous (0, 9, 17, 25, 33, 49 B, bInterval=4)
+    9, 0x04, 1, 0, 2, 0xE0, 0x01, 0x01, 0,
+    7, 0x05, 0x03, 0x01, 0, 0, 4,
+    7, 0x05, 0x83, 0x01, 0, 0, 4,
+    9, 0x04, 1, 1, 2, 0xE0, 0x01, 0x01, 0,
+    7, 0x05, 0x03, 0x01, 9, 0, 4,
+    7, 0x05, 0x83, 0x01, 9, 0, 4,
+    9, 0x04, 1, 2, 2, 0xE0, 0x01, 0x01, 0,
+    7, 0x05, 0x03, 0x01, 17, 0, 4,
+    7, 0x05, 0x83, 0x01, 17, 0, 4,
+    9, 0x04, 1, 3, 2, 0xE0, 0x01, 0x01, 0,
+    7, 0x05, 0x03, 0x01, 25, 0, 4,
+    7, 0x05, 0x83, 0x01, 25, 0, 4,
+    9, 0x04, 1, 4, 2, 0xE0, 0x01, 0x01, 0,
+    7, 0x05, 0x03, 0x01, 33, 0, 4,
+    7, 0x05, 0x83, 0x01, 33, 0, 4,
+    9, 0x04, 1, 5, 2, 0xE0, 0x01, 0x01, 0,
+    7, 0x05, 0x03, 0x01, 49, 0, 4,
+    7, 0x05, 0x83, 0x01, 49, 0, 4,
 };
-_Static_assert(sizeof(kBtConfigDesc) == 56, "kBtConfigDesc length mismatch");
+_Static_assert(sizeof(kBtConfigDesc) == 185, "kBtConfigDesc length mismatch");
 
 static size_t buildStringDescriptor(uint32_t portNum, uint8_t index, const FireflyUsbDeviceInfo *info, uint8_t *dst) {
     if (index == 0) {
@@ -248,6 +265,7 @@ static volatile uint64_t gLastRealEvtMs = 0;
 static volatile uint64_t gLastAclOutMs = 0;
 static volatile int gPendingRealCmds = 0;
 static volatile int gBtAclConns = 0;
+static volatile uint32_t gBtScoAlt = 0;
 static volatile uint32_t gBtResetGen = 0;
 
 static uint64_t nowMs(void) {
@@ -359,6 +377,11 @@ static int btForwardHciCmd(const uint8_t *cmd, size_t len) {
         __sync_add_and_fetch(&gBtResetGen, 1);
         gPendingRealCmds = 0;
         gBtAclConns = 0;
+        if (gBtScoAlt != 0 && ensureWlOpen()) {
+            uint32_t alt0 = 0;
+            (void)ioctl(gWlFd, FIREFLY_WL_IOC_SET_SCO_ALT, &alt0);
+            gBtScoAlt = 0;
+        }
         pthread_mutex_lock(&gSynEvtMu);
         gSynEvtHead = gSynEvtTail = 0;
         pthread_mutex_unlock(&gSynEvtMu);
@@ -455,7 +478,22 @@ static void prepareControlResponse(DevCtx *dc) {
         case 0x01: // CLEAR_FEATURE
         case 0x03: // SET_FEATURE
         case 0x05: // SET_ADDRESS
+            break;
         case 0x0B: // SET_INTERFACE
+            if (dc->portNum == 1 && req->wIndex == 1 && req->wValue <= 5) {
+                uint32_t alt = (uint32_t)req->wValue;
+                if (ensureWlOpen()) {
+                    int rc = ioctl(gWlFd, FIREFLY_WL_IOC_SET_SCO_ALT, &alt);
+                    if (rc == 0) {
+                        gBtScoAlt = alt;
+                        fprintf(stderr, "firefly-usbhci: SCO SET_INTERFACE(1, %u) OK\n", alt);
+                    } else {
+                        fprintf(stderr, "firefly-usbhci: SCO SET_INTERFACE(1, %u) rc=%d errno=%d\n", alt, rc, errno);
+                        dc->ctrlStall = YES;
+                    }
+                    fflush(stderr);
+                }
+            }
             break;
         case 0x06: { // GET_DESCRIPTOR
             uint8_t dt = (uint8_t)(req->wValue >> 8);
@@ -516,7 +554,7 @@ static void prepareControlResponse(DevCtx *dc) {
             }
             break;
         case 0x0A: // GET_INTERFACE
-            dc->ctrlResp[0] = 0;
+            dc->ctrlResp[0] = (dc->portNum == 1 && req->wIndex == 1) ? (uint8_t)gBtScoAlt : 0;
             dc->ctrlRespLen = 1;
             break;
         default:
@@ -983,8 +1021,31 @@ static void handleEndpointTransfers(uint32_t devAddr, uint32_t epAddr, IOUSBHost
                 });
             });
             break;
+        } else if (dc->portNum == 1 && epAddr == 0x03u && t == IOUSBHostCIMessageTypeNormalTransfer) {
+            // SCO/eSCO Isochronous OUT -> real RTL8821CU EP 0x03 via EHCI1 iTD
+            uint32_t bufLen = (cur->data0 & IOUSBHostCINormalTransferData0Length) >> IOUSBHostCINormalTransferData0LengthPhase;
+            uint8_t *buf = (uint8_t *)(uintptr_t)cur->data1;
+            if (gBtScoAlt > 0 && buf && bufLen > 0 && bufLen <= 64u && ensureWlOpen()) {
+                FireflyWlScoXferReq sreq;
+                memset(&sreq, 0, sizeof(sreq));
+                sreq.ep = 0x03u;
+                sreq.len = (uint16_t)bufLen;
+                sreq.timeout_ms = 12u;
+                memcpy(sreq.data, buf, bufLen);
+                int src = ioctl(gWlFd, FIREFLY_WL_IOC_SCO_XFER, &sreq);
+                [epSM enqueueTransferCompletionForMessage:cur
+                                                   status:(src == 0 ? IOUSBHostCIMessageStatusSuccess : IOUSBHostCIMessageStatusTransactionError)
+                                           transferLength:(src == 0 ? sreq.actual_len : 0)
+                                                    error:&err];
+            } else {
+                [epSM enqueueTransferCompletionForMessage:cur
+                                                   status:IOUSBHostCIMessageStatusSuccess
+                                           transferLength:bufLen
+                                                    error:&err];
+            }
+            break;
         } else {
-            // 0x81 / 0x82 IN endpoints are serviced by btInReaderThread; Port 1 non-EP0 stay idle.
+            // 0x81 / 0x82 IN endpoints are serviced by btInReaderThread; 0x83 idle when gBtScoAlt==0.
             break;
         }
     }

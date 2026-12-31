@@ -155,10 +155,11 @@ static NSData *patch_xml_output(NSData *raw, const BtLiveInfo *bt) {
         if (![it isKindOfClass:[NSMutableDictionary class]]) continue;
         NSMutableDictionary *cp = it[@"controller_properties"];
         if (![cp isKindOfClass:[NSMutableDictionary class]]) continue;
+        // Only map vendor identity when Apple bluetoothd itself reports State: On (never mask Off as On).
+        if (![cp[@"controller_state"] isEqualToString:@"attrib_on"]) continue;
         if (bt->bt_bd[0]) cp[@"controller_address"] = [NSString stringWithUTF8String:bt->bt_bd];
         cp[@"controller_chipset"] = @"Realtek RTL8821CU (Bluetooth 4.2)";
         if (bt->bt_fw[0]) cp[@"controller_firmwareVersion"] = [NSString stringWithUTF8String:bt->bt_fw];
-        cp[@"controller_state"] = @"attrib_on";
         cp[@"controller_transport"] = @"USB";
         cp[@"controller_vendorID"] = @"0x0BDA (Realtek Semiconductor Corp.)";
         changed = YES;
@@ -205,26 +206,20 @@ static NSString *patch_text_output(NSString *text, const BtLiveInfo *bt) {
   if (!text || text.length == 0) return text;
   NSArray<NSString *> *lines = [text componentsSeparatedByString:@"\n"];
   NSMutableArray<NSString *> *out = [NSMutableArray arrayWithCapacity:lines.count];
-  BOOL inBt = NO, inDisp = NO, inStor = NO, isRkEmmc = NO, btAddrAdded = NO;
+  BOOL inBt = NO, inDisp = NO, inStor = NO, isRkEmmc = NO, btIsOn = NO;
   for (NSString *line in lines) {
     NSString *trim = [line stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
-    if ([line hasPrefix:@"Bluetooth:"]) { inBt = YES; inDisp = NO; inStor = NO; isRkEmmc = NO; btAddrAdded = NO; }
+    if ([line hasPrefix:@"Bluetooth:"]) {
+      inBt = YES; inDisp = NO; inStor = NO; isRkEmmc = NO;
+      btIsOn = [text containsString:@"State: On"];
+    }
     else if ([line hasPrefix:@"Graphics/Displays:"]) { inDisp = YES; inBt = NO; inStor = NO; isRkEmmc = NO; }
     else if ([line hasPrefix:@"Storage:"]) { inStor = YES; inBt = NO; inDisp = NO; isRkEmmc = NO; }
     else if (line.length > 0 && ![line hasPrefix:@" "] && [line hasSuffix:@":"]) { inBt = NO; inDisp = NO; inStor = NO; isRkEmmc = NO; }
 
-    if (inBt && bt->bt_ready) {
-      if ([trim hasPrefix:@"Address:"]) {
-        btAddrAdded = YES;
+    if (inBt && bt->bt_ready && btIsOn) {
+      if ([trim hasPrefix:@"Address:"] && bt->bt_bd[0]) {
         [out addObject:[NSString stringWithFormat:@"          Address: %s", bt->bt_bd]];
-        continue;
-      }
-      if ([trim hasPrefix:@"State:"] && [trim containsString:@"Off"]) {
-        if (!btAddrAdded && bt->bt_bd[0]) {
-          [out addObject:[NSString stringWithFormat:@"          Address: %s", bt->bt_bd]];
-          btAddrAdded = YES;
-        }
-        [out addObject:@"          State: On"];
         continue;
       }
       if ([trim hasPrefix:@"Chipset:"] &&
