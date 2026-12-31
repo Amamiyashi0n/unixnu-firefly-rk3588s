@@ -1003,13 +1003,34 @@ static volatile BOOL gRestarting = NO;
 static BOOL gWakeStarted = NO;
 static char *const *gSavedArgv = NULL;
 
+static uint64_t currentBootSec(void) {
+    struct timeval bt = {0, 0};
+    size_t sz = sizeof(bt);
+    if (sysctlbyname("kern.boottime", &bt, &sz, NULL, 0) == 0 && bt.tv_sec > 0) {
+        return (uint64_t)bt.tv_sec;
+    }
+    return 0;
+}
+
 static void restartForRetry(const char *reason, int maxRetries, BOOL countBudget) {
     if (gEnumDone || gRestarting) return;
     gRestarting = YES;
     if (countBudget) {
+        uint64_t bootNow = currentBootSec();
+        uint64_t fileBoot = 0;
         int n = 0;
         FILE *f = fopen(kRetryCountPath, "r");
-        if (f) { if (fscanf(f, "%d", &n) != 1) n = 0; fclose(f); }
+        if (f) {
+            if (fscanf(f, "%llu %d", (unsigned long long *)&fileBoot, &n) != 2) {
+                fileBoot = 0;
+                n = 0;
+            }
+            fclose(f);
+        }
+        // Reset retry budget automatically across cold boots so stale prior-boot counts never carry over.
+        if (bootNow != 0 && fileBoot != bootNow) {
+            n = 0;
+        }
         if (n >= maxRetries) {
             fprintf(stderr, "firefly-usbhci: retries exhausted (%d) reason=%s\n", n, reason);
             fflush(stderr);
@@ -1017,7 +1038,7 @@ static void restartForRetry(const char *reason, int maxRetries, BOOL countBudget
             return;
         }
         f = fopen(kRetryCountPath, "w");
-        if (f) { fprintf(f, "%d\n", n + 1); fclose(f); }
+        if (f) { fprintf(f, "%llu %d\n", (unsigned long long)bootNow, n + 1); fclose(f); }
         fprintf(stderr, "firefly-usbhci: restarting bridge (retry %d/%d): %s\n", n + 1, maxRetries, reason);
     } else {
         fprintf(stderr, "firefly-usbhci: restarting bridge: %s\n", reason);
@@ -1090,7 +1111,7 @@ static void startWakeKeeper(void) {
             n++;
             if (!gEnumDone || !gBtEnumDone) {
                 uint64_t ms = (mach_absolute_time() - t0) * tb.numer / tb.denom / 1000000ull;
-                if (ms > 45000 && !gBtReadersStarted) break;
+                if (ms > 50000 && !gBtReadersStarted) break;
                 // Back-to-back UsbForcePower(3) overlaps AppleUSBUserHCI's sleep transition (matches Probe 382/04e5079)
                 // so PortPowerOn, DeviceCreate, and GET_DESCRIPTOR land while serviceState==1.
                 if (kr != KERN_SUCCESS) usleep(50000);
@@ -1166,7 +1187,18 @@ static void connectPort1IfReady(IOUSBHostControllerInterface *controller, const 
     }
     gPort1ConnectAttempts++;
     if (!gPort1ConnectedDone && (!psm.powered || psm.portState == IOUSBHostCIPortStateOff)) {
-        if (gPort1ConnectAttempts >= 15) {
+        static int gOscCount = 0;
+        static int gPrevCState = -1;
+        int curCState = (int)controller.controllerStateMachine.controllerState;
+        if (gPrevCState != -1 && curCState != gPrevCState &&
+            ((gPrevCState == 1 && curCState == 2) || (gPrevCState == 2 && curCState == 1))) {
+            gOscCount++;
+        }
+        gPrevCState = curCState;
+        // Fast-reset when AppleUSBUserHCI oscillates cState 1<->2 with p1Pwr=0 (never recovers without destroy/restart).
+        if (gOscCount >= 6 || gPort1ConnectAttempts >= 15) {
+            gOscCount = 0;
+            gPrevCState = -1;
             restartForRetry("port 1 not powered by kernel", 12, YES);
         }
         return;
@@ -1545,27 +1577,27 @@ int main(int argc, const char *argv[]) {
             if (!gPort1ConnectedDone || (!gSawPortStatus && ticks <= 12)) {
                 connectPort1IfReady(gController, "poll");
             }
-            if (!gPort2ConnectedDone && ticks <= 90) {
+            if (!gPort2ConnectedDone && ticks <= 120) {
                 connectPort2BtIfReady(gController, "poll2");
-            } else if (gPort2ConnectedDone && !gPort2EnumDone && ticks <= 90 && (ticks % 3 == 0)) {
+            } else if (gPort2ConnectedDone && !gPort2EnumDone && ticks <= 120 && (ticks % 3 == 0)) {
                 if (gBtEnumDone) sendPortEvent(gController, 2u, "poll2-ev");
             }
             if (gPort1ConnectedDone && gSawPortStatus && gPort2ConnectedDone && (gSawPort2Status || gPort2EnumDone)) {
                 dispatch_source_cancel(gPollTimer);
                 gPollTimer = nil;
-            } else if (ticks > 90) {
+            } else if (ticks > 120) {
                 dispatch_source_cancel(gPollTimer);
                 gPollTimer = nil;
             }
         });
         dispatch_resume(gPollTimer);
 
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 35LL * NSEC_PER_SEC), gCtrlQueue, ^{
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 40LL * NSEC_PER_SEC), gCtrlQueue, ^{
             if (gEnumDone) {
                 if (gBtCmdCount >= 2 && gBtEvtCount >= 2) unlink(kRetryCountPath);
                 return;
             }
-            restartForRetry("enumeration incomplete after 35s", 12, YES);
+            restartForRetry("enumeration incomplete after 40s", 12, YES);
         });
 
         // Poll EP0 every 20 ms during enumeration, then relax to 100 ms once enumerated.
