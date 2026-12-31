@@ -878,3 +878,9 @@
   - **实机验证（`sequoia-probe-521.img`, `sha256=de166779f4047acf1643189a8e3fc481aa4791c3718fb6dd65cf2268e7f7afac`, 已晋升 `sequoia-probe.img` 并 `--keep 1`）**：
     - 冷启 `launchctl list` 非零退出项清零（`0` 项）；`firefly-wifi-sta` 一次上线（`433 Mbps`、`ticks=0` FW IQK），`en1` 自动完成 DHCP（`[6/6] Native macOS DHCP OK on en1`），`firefly-net-bench --uid501` **`6/6 PASS`（`4.43 Mbps`、`0%` 丢包）**，`device-verify.sh --quick` **`QUICK_HARDWARE_CHECK_PASSED`**（`err=0`, `throttle_steps=0`, `fips20k_pass=1`）。
     - **记录偶发边界**：本轮冷启动中 `firefly-usbhci[264]` 曾报 `Failed to send interrupts to kernel.`（内核中断队列失联，后续可通过 `launchctl kickstart -k system/org.unixnu.firefly.usbhci` 即刻恢复 `State: On`；可在后续轮次针对 `enqueueInterrupt` 连续失败增加自重启）。
+
+- **Probe 522 (`v333`, `firefly-usbhci` 捕获内核终结/超时异常自重启)**:
+  - **根因**：`Probe 521` 日志确认 `Failed to send interrupts to kernel.` 之前内核已下发 `interest msg=0xe0005002 arg=0x5`（`IOUSBHostCIExceptionTypeCommandTimeout`）与 `0xe0000110`（`kIOMessageServiceIsTerminated`），而 `interestHandler()` 仅打印未触发重启。
+  - **修改文件**：`platform/drivers/core/Rk3588UsbHost/firefly-usbhci.m`（新增 `restartForRetryImpl(..., force)` 并在重启前关闭 `gBtScoAlt` 保护 EHCI1 周期调度；`interestHandler()` 在收到 `0xe0000110` 或 `0xe0005002/5` 时异步派发至 `gCtrlQueue` 执行受 `maxRetries=12` 限制的自重启）。
+  - **实机验证（`sequoia-probe-522.img`, `sha256=7dce11129239fe0d68cbc450a04faa0174716d35aa6ffea9ef35f94cd11c982a`, 已晋升 `sequoia-probe.img` 并 `--keep 1`）**：
+    - `0` 条 `Failed to send interrupts`；`SPUSBDataType` 同时枚举 `0x0bda:0xc820` 与 `0x0a12:0x0001`；原版与叠加层均诚实显示 `Off` → `State: On`（`retain=42`）；`launchctl list` 非零退出项清零（`0` 项）；`firefly-drivers-e2e` **`9/9`、`23/23` `sysctl`、`136/136` DTS 节点 `fails=0`**；`USBHCI_SELFTEST_OK` 与 `FIREFLY_BT_SELFTEST_OK` 通过；并发 BT-ON + Wi-Fi-ON `firefly-net-bench --uid501` **`6/6 PASS`（`4.39 Mbps`、`0%` 丢包）**；`device-verify.sh --quick` **`QUICK_HARDWARE_CHECK_PASSED`**（`err=0`, `throttle_steps=0`, `fips20k_pass=1`）。

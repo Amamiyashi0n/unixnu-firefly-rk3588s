@@ -1307,9 +1307,14 @@ static uint64_t currentBootSec(void) {
     return 0;
 }
 
-static void restartForRetry(const char *reason, int maxRetries, BOOL countBudget) {
-    if (gEnumDone || gRestarting) return;
+static void restartForRetryImpl(const char *reason, int maxRetries, BOOL countBudget, BOOL force) {
+    if ((!force && gEnumDone) || gRestarting) return;
     gRestarting = YES;
+    if (gBtScoAlt != 0 && gWlFd >= 0) {
+        uint32_t alt0 = 0;
+        (void)ioctl(gWlFd, FIREFLY_WL_IOC_SET_SCO_ALT, &alt0);
+        gBtScoAlt = 0;
+    }
     if (countBudget) {
         uint64_t bootNow = currentBootSec();
         uint64_t fileBoot = 0;
@@ -1345,6 +1350,10 @@ static void restartForRetry(const char *reason, int maxRetries, BOOL countBudget
         execv(gSavedArgv[0], gSavedArgv);
     }
     _exit(75);
+}
+
+static void restartForRetry(const char *reason, int maxRetries, BOOL countBudget) {
+    restartForRetryImpl(reason, maxRetries, countBudget, NO);
 }
 
 static BOOL isAllZeroSerial(const char *s) {
@@ -1812,6 +1821,17 @@ static void interestHandler(void *refCon, io_service_t service, uint32_t message
     fprintf(stderr, "firefly-usbhci: interest msg=0x%08x arg=0x%lx\n",
             messageType, (unsigned long)argVal);
     fflush(stderr);
+    // Self-heal if AppleUSBUserHCI terminates (kIOMessageServiceIsTerminated = 0xe0000110) or
+    // raises a fatal command-timeout exception (0xe0005002, arg=5), even after gEnumDone==1.
+    if (!gRestarting && gCtrlQueue &&
+        (messageType == 0xe0000110u || (messageType == 0xe0005002u && argVal == 5u))) {
+        const char *why = (messageType == 0xe0000110u)
+            ? "kernel AppleUSBUserHCI terminated (0xe0000110)"
+            : "kernel AppleUSBUserHCI command timeout (0xe0005002/5)";
+        dispatch_async(gCtrlQueue, ^{
+            restartForRetryImpl(why, 12, YES, YES);
+        });
+    }
 }
 
 int main(int argc, const char *argv[]) {
