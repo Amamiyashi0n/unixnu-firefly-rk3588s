@@ -1782,6 +1782,15 @@ int rkwlIoctl(dev_t, unsigned long cmd, char *data, int, struct proc *) {
     IOLockUnlock(gMutex);
     return rc;
   }
+  if (cmd == FIREFLY_WL_IOC_EXT_LIST) {
+    auto *out = reinterpret_cast<FireflyWlExtList *>(data);
+    if (!out) return 22;
+    void ehciExtFillListLocked(FireflyWlExtList *out);
+    IOLockLock(gMutex);
+    ehciExtFillListLocked(out);
+    IOLockUnlock(gMutex);
+    return 0;
+  }
   return 25; // ENOTTY
 }
 
@@ -1847,6 +1856,10 @@ struct ExtHub {
   uint8_t  nPorts;
   uint16_t vid;
   uint16_t pid;
+  uint16_t bcdDevice;
+  char     mfr[32];
+  char     product[48];
+  char     serial[32];
 };
 
 struct ExtUsbDev {
@@ -1862,6 +1875,7 @@ struct ExtUsbDev {
   uint8_t  ifClass;
   uint16_t vid;
   uint16_t pid;
+  uint16_t bcdDevice;
   // Mass Storage BOT
   bool     isBot;
   uint8_t  botInEp;
@@ -1874,7 +1888,9 @@ struct ExtUsbDev {
   uint32_t mscBlkBytes;
   uint64_t mscBlocks;
   void    *blkHandle;
-  char     product[24];
+  char     mfr[32];
+  char     product[48];
+  char     serial[32];
   // HID Boot Keyboard / Mouse
   uint8_t  kbdEp;
   uint16_t kbdMps;
@@ -1893,6 +1909,7 @@ ExtUsbDev gExtDevs[kMaxExtDevs] = {};
 bool      gExtThreadStarted = false;
 uint32_t  gExtRawTermPs[3] = {}; // cached Terminus p2..p4 status
 uint8_t   gExtTermErr[3]   = {}; // last non-zero enum failure stage on Terminus p2..p4
+uint32_t  gExtGen          = 0u; // incremented on any hub/leaf topology change
 
 bool extCtrl8(uint8_t addr, uint8_t mps, uint8_t speed,
               uint8_t ttAddr, uint8_t ttPort,
@@ -1907,6 +1924,54 @@ bool extCtrl8(uint8_t addr, uint8_t mps, uint8_t speed,
   int rc = ehciCtrlExLocked(addr, mps ? mps : 8u, speed, ttAddr, ttPort, s, buf, len, 400u, &act, &cc);
   if (actOut) *actOut = act;
   return rc == 0 && cc == 0u;
+}
+
+void readExtStrLocked(uint8_t addr, uint8_t mps, uint8_t speed, uint8_t ttAddr, uint8_t ttPort,
+                      uint8_t idx, char *out, size_t cap) {
+  if (!out || !cap) return;
+  out[0] = '\0';
+  if (!idx) return;
+  uint8_t buf[128] = {}; uint16_t act = 0u;
+  if (!extCtrl8(addr, mps, speed, ttAddr, ttPort, 0x80u, 0x06u, static_cast<uint16_t>(0x0300u | idx), 0x0409u, buf, sizeof(buf), &act)) return;
+  if (act < 2u || buf[1] != 0x03u) return;
+  uint8_t dl = (buf[0] < act) ? buf[0] : static_cast<uint8_t>(act);
+  size_t pos = 0u;
+  for (uint8_t o = 2u; o + 1u < dl && pos + 1u < cap; o += 2u) {
+    if (buf[o + 1u] == 0u && buf[o] >= 0x20u && buf[o] <= 0x7eu) out[pos++] = static_cast<char>(buf[o]);
+  }
+  out[pos] = '\0';
+}
+
+void ehciExtFillListLocked(FireflyWlExtList *out) {
+  memset(out, 0, sizeof(*out));
+  out->gen = gExtGen;
+  uint32_t c = 0u;
+  for (uint32_t i = 0; i < kMaxExtHubs && c < FIREFLY_WL_MAX_EXT_ENTRIES; ++i) {
+    const ExtHub &h = gExtHubs[i];
+    if (!h.present) continue;
+    FireflyWlExtEntry &e = out->entries[c++];
+    e.present = 1u; e.is_hub = 1u; e.root_port = h.parentPort; e.hub_port = 0u;
+    e.speed = h.speed; e.num_ports = h.nPorts; e.dev_class = 0x09u; e.if_class = 0x09u;
+    e.vid = h.vid; e.pid = h.pid; e.bcd_device = h.bcdDevice; e.mps0 = h.mps0;
+    strlcpy(e.manufacturer, h.mfr, sizeof(e.manufacturer));
+    strlcpy(e.product, h.product, sizeof(e.product));
+    strlcpy(e.serial, h.serial, sizeof(e.serial));
+  }
+  for (uint32_t i = 0; i < kMaxExtDevs && c < FIREFLY_WL_MAX_EXT_ENTRIES; ++i) {
+    const ExtUsbDev &d = gExtDevs[i];
+    if (!d.present) continue;
+    FireflyWlExtEntry &e = out->entries[c++];
+    e.present = 1u; e.is_hub = 0u;
+    e.root_port = (d.hubSlot == 0xffu) ? d.parentPort : gExtHubs[d.hubSlot].parentPort;
+    e.hub_port  = (d.hubSlot == 0xffu) ? 0u : d.parentPort;
+    e.speed = d.speed; e.dev_class = d.devClass; e.if_class = d.ifClass;
+    e.vid = d.vid; e.pid = d.pid; e.bcd_device = d.bcdDevice; e.mps0 = d.mps0;
+    e.flags = static_cast<uint8_t>((d.isBot ? 1u : 0u) | (d.kbdEp ? 2u : 0u) | (d.mouseEp ? 4u : 0u));
+    strlcpy(e.manufacturer, d.mfr, sizeof(e.manufacturer));
+    strlcpy(e.product, d.product, sizeof(e.product));
+    strlcpy(e.serial, d.serial, sizeof(e.serial));
+  }
+  out->count = c;
 }
 
 int ehciExtBulkXferLocked(ExtUsbDev &d, uint8_t epAddr, uint16_t mps,
@@ -2162,6 +2227,10 @@ void ehciExtEnumLeafLocked(uint32_t slot, uint8_t hubSlot, uint8_t port,
   d.devClass   = d18[4];
   d.vid        = static_cast<uint16_t>(d18[8] | (d18[9] << 8));
   d.pid        = static_cast<uint16_t>(d18[10] | (d18[11] << 8));
+  d.bcdDevice  = static_cast<uint16_t>(d18[12] | (d18[13] << 8));
+  readExtStrLocked(d.addr, d.mps0, d.speed, d.ttAddr, d.ttPort, d18[14], d.mfr, sizeof(d.mfr));
+  readExtStrLocked(d.addr, d.mps0, d.speed, d.ttAddr, d.ttPort, d18[15], d.product, sizeof(d.product));
+  readExtStrLocked(d.addr, d.mps0, d.speed, d.ttAddr, d.ttPort, d18[16], d.serial, sizeof(d.serial));
 
   uint8_t cfg[512] = {};
   uint16_t act = 0u;
@@ -2205,7 +2274,7 @@ void ehciExtEnumLeafLocked(uint32_t slot, uint8_t hubSlot, uint8_t port,
         uint8_t buf[36] = {};
         uint8_t cdb[10] = {};
         cdb[0] = 0x12u; cdb[4] = 36u;
-        if (ehciExtBotCmdLocked(d, cdb, 6u, buf, 36u, true)) {
+        if (!d.product[0] && ehciExtBotCmdLocked(d, cdb, 6u, buf, 36u, true)) {
           memcpy(d.product, buf + 16, 16); d.product[16] = 0;
           for (int k = 15; k >= 0 && (d.product[k] == ' ' || d.product[k] == 0); --k) d.product[k] = 0;
         }
@@ -2261,6 +2330,7 @@ int findExtDevSlotLocked(uint8_t hubSlot, uint8_t port) {
 }
 
 void ehciExtDetachSlotLocked(uint32_t idx, void **toDetachH, uint32_t &detachCnt) {
+  if (gExtDevs[idx].present) ++gExtGen;
   if (gExtDevs[idx].blkHandle) {
     toDetachH[detachCnt++] = gExtDevs[idx].blkHandle;
     gExtDevs[idx].blkHandle = nullptr;
@@ -2327,10 +2397,16 @@ void ehciExtScanPortLocked(uint8_t hubSlot, uint8_t hubAddr, uint8_t hubMps, uin
                 }
                 IOSleep(120);
                 ExtHub &h = gExtHubs[hi];
+                memset(&h, 0, sizeof(h));
                 h.present = true; h.parentPort = port; h.addr = hAddr; h.speed = spd;
                 h.mps0 = mps0; h.nPorts = np;
                 h.vid = static_cast<uint16_t>(d18[8] | (d18[9] << 8));
                 h.pid = static_cast<uint16_t>(d18[10] | (d18[11] << 8));
+                h.bcdDevice = static_cast<uint16_t>(d18[12] | (d18[13] << 8));
+                readExtStrLocked(hAddr, mps0, spd, ttA, ttP, d18[14], h.mfr, sizeof(h.mfr));
+                readExtStrLocked(hAddr, mps0, spd, ttA, ttP, d18[15], h.product, sizeof(h.product));
+                readExtStrLocked(hAddr, mps0, spd, ttA, ttP, d18[16], h.serial, sizeof(h.serial));
+                ++gExtGen;
                 err = 0u;
                 printf(kExtStrHubLog, port, h.vid, h.pid, hAddr, spd, np);
               }
@@ -2344,6 +2420,7 @@ void ehciExtScanPortLocked(uint8_t hubSlot, uint8_t hubAddr, uint8_t hubMps, uin
                 err = 6u;
                 if (extCtrl8(lAddr, mps0, spd, ttA, ttP, 0x80u, 0x06u, 0x0100u, 0u, d18, 18u, &act) && act >= 18u) {
                   ehciExtEnumLeafLocked(static_cast<uint32_t>(sl), hubSlot, port, spd, ttA, ttP, mps0, d18);
+                  ++gExtGen;
                   err = 0u;
                   if (gExtDevs[sl].isBot && gExtDevs[sl].mscBlocks > 0u) {
                     const uint32_t idx = aq.cnt++;
@@ -2365,6 +2442,7 @@ void ehciExtScanPortLocked(uint8_t hubSlot, uint8_t hubAddr, uint8_t hubMps, uin
       gExtTermErr[hi] = 0u;
       if (gExtHubs[hi].present) {
         gExtHubs[hi].present = false;
+        ++gExtGen;
         for (uint32_t i = 0; i < kMaxExtDevs; ++i) {
           if (gExtDevs[i].present && gExtDevs[i].hubSlot == hi) ehciExtDetachSlotLocked(i, toDetachH, detachCnt);
         }

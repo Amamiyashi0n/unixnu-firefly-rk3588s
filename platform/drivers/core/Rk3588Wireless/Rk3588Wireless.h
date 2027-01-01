@@ -148,6 +148,33 @@ typedef struct FireflyWlScoXferReq {
   uint8_t  data[64];         /* in (OUT) / out (IN) */
 } FireflyWlScoXferReq;
 
+#define FIREFLY_WL_MAX_EXT_ENTRIES 11u /* 3 hubs + 8 leaves on EHCI1 Terminus p2..p4 */
+
+typedef struct FireflyWlExtEntry {
+  uint8_t  present;
+  uint8_t  is_hub;           /* 1 = Hub directly on Terminus p2..p4, 0 = leaf device */
+  uint8_t  root_port;        /* Terminus port 2..4 */
+  uint8_t  hub_port;         /* 0 if directly on Terminus, else 1..7 on nested hub */
+  uint8_t  speed;            /* 0=FS(12M), 1=LS(1.5M), 2=HS(480M) */
+  uint8_t  num_ports;        /* Hub port count if is_hub */
+  uint8_t  dev_class;
+  uint8_t  if_class;
+  uint16_t vid;
+  uint16_t pid;
+  uint16_t bcd_device;
+  uint8_t  mps0;
+  uint8_t  flags;            /* bit0=isBot, bit1=hasKbd, bit2=hasMouse */
+  char     manufacturer[32];
+  char     product[48];
+  char     serial[32];
+} FireflyWlExtEntry;
+
+typedef struct FireflyWlExtList {
+  uint32_t count;
+  uint32_t gen;
+  FireflyWlExtEntry entries[FIREFLY_WL_MAX_EXT_ENTRIES];
+} FireflyWlExtList;
+
 #define FIREFLY_WL_IOC_INFO       (0x40000000UL | ((sizeof(FireflyWlInfo) & 0x1fffUL) << 16) | ('W' << 8) | 1UL)
 #define FIREFLY_WL_IOC_CTRL       (0xc0000000UL | ((sizeof(FireflyWlCtrlReq) & 0x1fffUL) << 16) | ('W' << 8) | 2UL)
 #define FIREFLY_WL_IOC_PIPE       (0xc0000000UL | ((sizeof(FireflyWlPipeReq) & 0x1fffUL) << 16) | ('W' << 8) | 3UL)
@@ -163,6 +190,7 @@ typedef struct FireflyWlScoXferReq {
 #define FIREFLY_WL_IOC_ETH_RX_ENQ (0xc0000000UL | ((sizeof(FireflyWlEthBatchReq) & 0x1fffUL) << 16) | ('W' << 8) | 13UL)
 #define FIREFLY_WL_IOC_SCO_XFER   (0xc0000000UL | ((sizeof(FireflyWlScoXferReq) & 0x1fffUL) << 16) | ('W' << 8) | 14UL)
 #define FIREFLY_WL_IOC_SET_SCO_ALT (0xc0000000UL | ((sizeof(uint32_t) & 0x1fffUL) << 16) | ('W' << 8) | 15UL)
+#define FIREFLY_WL_IOC_EXT_LIST   (0x40000000UL | ((sizeof(FireflyWlExtList) & 0x1fffUL) << 16) | ('W' << 8) | 16UL)
 
 void firefly_wireless_start(void);
 void firefly_wireless_register_dev(void);

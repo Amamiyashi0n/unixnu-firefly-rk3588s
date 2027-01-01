@@ -206,11 +206,16 @@ typedef struct {
     uint16_t wLength;
 } UsbSetupReq;
 
-#define MAX_DEV_ADDR 8
+#define MAX_DEV_ADDR 20
+#define EXT_ROOT_PORT_MIN 3u
+#define EXT_ROOT_PORT_MAX 5u
 
 typedef struct {
     BOOL used;
     uint32_t portNum;
+    uint32_t route;
+    BOOL isExt;
+    FireflyWlExtEntry ext;
     uint8_t activeConfig;
     UsbSetupReq lastSetup;
     BOOL haveSetup;
@@ -221,6 +226,101 @@ typedef struct {
     size_t ctrlOutLen;
     BOOL ctrlIsBtCmd;
 } DevCtx;
+
+static FireflyWlExtList gExtCache;
+static uint32_t gLastExtGen = 0xffffffffu;
+static uint8_t  gRootMirrored[EXT_ROOT_PORT_MAX + 1];
+static uint8_t  gRootEnumDone[EXT_ROOT_PORT_MAX + 1];
+static uint8_t  gRootRetryCount[EXT_ROOT_PORT_MAX + 1];
+static uint64_t gRootConnectMs[EXT_ROOT_PORT_MAX + 1];
+static uint16_t gRootVid[EXT_ROOT_PORT_MAX + 1];
+static uint16_t gRootPid[EXT_ROOT_PORT_MAX + 1];
+static uint8_t  gRootNotPwrLogged[EXT_ROOT_PORT_MAX + 1];
+static uint64_t nowMs(void);
+static volatile uint64_t gExtWakeUntilMs = 0;
+static pthread_mutex_t gWakeMu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t  gWakeCond = PTHREAD_COND_INITIALIZER;
+static void setExtWakeWindow(uint64_t durationMs) {
+    uint64_t until = nowMs() + durationMs;
+    if (until > gExtWakeUntilMs) gExtWakeUntilMs = until;
+    pthread_mutex_lock(&gWakeMu);
+    pthread_cond_broadcast(&gWakeCond);
+    pthread_mutex_unlock(&gWakeMu);
+}
+static uint8_t  gHubDevAddr[EXT_ROOT_PORT_MAX + 1];
+static uint16_t gHubChange[EXT_ROOT_PORT_MAX + 1][8];
+static dispatch_source_t gExtMirrorTimer = nil;
+
+static size_t buildExtDeviceDescriptor(const FireflyWlExtEntry *e, uint8_t *dst) {
+    // Expose real VID/PID/bcdDevice/mps0/bcdUSB/strings as a flat metadata device
+    // (bDeviceClass=0x00, interface 0xFF/0xFF/0xFF, 0 endpoints) so AppleUSBUserHCI never runs
+    // multi-step AppleUSB20Hub startup into serviceState=0 races and Rk3588Wireless/FireflyHid keep I/O.
+    const uint8_t mps0 = e->mps0 ? e->mps0 : (e->speed == 1u ? 8u : 64u);
+    const uint16_t bcdUsb = (e->speed == 2u) ? 0x0200u : 0x0110u;
+    const uint8_t desc[18] = {
+        18, 0x01,
+        (uint8_t)(bcdUsb & 0xff), (uint8_t)(bcdUsb >> 8),
+        0x00, 0x00, 0x00,
+        mps0,
+        (uint8_t)(e->vid & 0xff), (uint8_t)(e->vid >> 8),
+        (uint8_t)(e->pid & 0xff), (uint8_t)(e->pid >> 8),
+        (uint8_t)(e->bcd_device & 0xff), (uint8_t)(e->bcd_device >> 8),
+        (uint8_t)(e->manufacturer[0] ? 1u : 0u),
+        (uint8_t)(e->product[0] ? 2u : 0u),
+        (uint8_t)(e->serial[0] ? 3u : 0u),
+        1
+    };
+    memcpy(dst, desc, sizeof(desc));
+    return sizeof(desc);
+}
+
+static size_t buildExtConfigDescriptor(const FireflyWlExtEntry *e, uint8_t *dst) {
+    const uint8_t bmAttr = e->is_hub ? 0xC0u : 0x80u;
+    const uint8_t desc[18] = {
+        9, 0x02, 18, 0, 1, 1, 0, bmAttr, 50,
+        9, 0x04, 0, 0, 0, 0xFF, 0xFF, 0xFF, 0
+    };
+    memcpy(dst, desc, sizeof(desc));
+    return sizeof(desc);
+}
+
+static size_t buildExtStringDescriptor(const FireflyWlExtEntry *e, uint8_t index, uint8_t *dst) {
+    if (index == 0) {
+        dst[0] = 4; dst[1] = 0x03; dst[2] = 0x09; dst[3] = 0x04;
+        return 4;
+    }
+    const char *s = (index == 1) ? e->manufacturer : ((index == 2) ? e->product : ((index == 3) ? e->serial : NULL));
+    if (!s || !s[0]) return 0;
+    size_t n = strlen(s);
+    if (n > 60) n = 60;
+    dst[0] = (uint8_t)(2 + n * 2);
+    dst[1] = 0x03;
+    for (size_t i = 0; i < n; i++) {
+        dst[2 + i * 2] = (uint8_t)s[i];
+        dst[3 + i * 2] = 0;
+    }
+    return 2 + n * 2;
+}
+
+static const FireflyWlExtEntry *findExtEntry(uint32_t rootPort, uint8_t hubPort) {
+    (void)hubPort;
+    if (rootPort < EXT_ROOT_PORT_MIN || rootPort > EXT_ROOT_PORT_MAX) return NULL;
+    uint32_t targetIdx = rootPort - EXT_ROOT_PORT_MIN;
+    uint32_t seen = 0;
+    for (uint32_t i = 0; i < gExtCache.count && i < FIREFLY_WL_MAX_EXT_ENTRIES; i++) {
+        const FireflyWlExtEntry *e = &gExtCache.entries[i];
+        if (!e->present) continue;
+        if (seen == targetIdx) return e;
+        seen++;
+    }
+    return NULL;
+}
+
+static IOUSBHostCIDeviceSpeed extToCiSpeed(uint8_t spd) {
+    if (spd == 2u) return IOUSBHostCIDeviceSpeedHigh;
+    if (spd == 1u) return IOUSBHostCIDeviceSpeedLow;
+    return IOUSBHostCIDeviceSpeedFull;
+}
 
 static FireflyUsbDeviceInfo gDevInfo;
 static IOUSBHostControllerInterface *gController = nil;
@@ -511,6 +611,7 @@ static int btForwardHciCmd(const uint8_t *cmd, size_t len) {
 
 static void startBtReadersIfNeeded(void);
 static void startScoInReaderIfNeeded(void);
+static void syncExtUsbMirror(IOUSBHostControllerInterface *controller);
 static uint64_t gBtEnumDoneMs = 0;
 
 static void prepareControlResponse(DevCtx *dc) {
@@ -520,6 +621,47 @@ static void prepareControlResponse(DevCtx *dc) {
     dc->ctrlIsBtCmd = NO;
     dc->ctrlOutLen = 0;
     memset(dc->ctrlResp, 0, sizeof(dc->ctrlResp));
+
+    // Mirrored real EHCI1 external Hub and downstream devices on flat root ports 3..5.
+    if (dc->isExt) {
+        const uint32_t rp = dc->portNum;
+        if ((req->bmRequestType & 0x60) != 0x00) { dc->ctrlStall = YES; return; }
+        switch (req->bRequest) {
+            case 0x00: dc->ctrlResp[0] = dc->ext.is_hub ? 1 : 0; dc->ctrlRespLen = 2; break;
+            case 0x01: case 0x03: case 0x05: case 0x0B: break;
+            case 0x06: {
+                uint8_t dt = (uint8_t)(req->wValue >> 8), di = (uint8_t)(req->wValue & 0xff);
+                if (dt == 0x01) dc->ctrlRespLen = buildExtDeviceDescriptor(&dc->ext, dc->ctrlResp);
+                else if (dt == 0x02) dc->ctrlRespLen = buildExtConfigDescriptor(&dc->ext, dc->ctrlResp);
+                else if (dt == 0x03) {
+                    dc->ctrlRespLen = buildExtStringDescriptor(&dc->ext, di, dc->ctrlResp);
+                    if (dc->ctrlRespLen == 0) dc->ctrlStall = YES;
+                } else if (dt == 0x06 && dc->ext.speed == 2u) {
+                    const uint8_t dq[10] = { 10, 0x06, 0x00, 0x02, 0x00, 0x00, 0x00, 64, 1, 0 };
+                    memcpy(dc->ctrlResp, dq, 10); dc->ctrlRespLen = 10;
+                } else dc->ctrlStall = YES;
+                break;
+            }
+            case 0x08: dc->ctrlResp[0] = dc->activeConfig; dc->ctrlRespLen = 1; break;
+            case 0x09:
+                dc->activeConfig = (uint8_t)(req->wValue & 0xff);
+                if (dc->activeConfig && rp >= EXT_ROOT_PORT_MIN && rp <= EXT_ROOT_PORT_MAX && dc->route == 0) {
+                    gRootEnumDone[rp] = 1;
+                    gExtWakeUntilMs = 0; // immediately relax wake-keeper so retain drains back to ~50
+                    fprintf(stderr, "firefly-usbhci: ext root p%u configured %04x:%04x (hub=%u spd=%u)\n",
+                            rp, dc->ext.vid, dc->ext.pid, dc->ext.is_hub, dc->ext.speed);
+                    fflush(stderr);
+                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 800LL * NSEC_PER_MSEC), gCtrlQueue, ^{
+                        syncExtUsbMirror(gController);
+                    });
+                }
+                break;
+            case 0x0A: dc->ctrlResp[0] = 0; dc->ctrlRespLen = 1; break;
+            default: dc->ctrlStall = YES; break;
+        }
+        if (dc->ctrlRespLen > req->wLength) dc->ctrlRespLen = req->wLength;
+        return;
+    }
 
     // Class-specific BT HCI Command on BT port (Port 1): bmRequestType=0x20 (spec) or 0x21 (Class/IF), bRequest=0x00.
     // Note: BlueTool also issues zero-length rt=0x21 req=0x00 val=0x1388 idx=0x0003 len=0 (ACK cleanly without stall).
@@ -1403,6 +1545,16 @@ static void readPM(io_service_t svc, int *outCps, int *outDps, int *outOv) {
     if (pm) CFRelease(pm);
 }
 
+static void wakeSleepUs(useconds_t usec) {
+    struct timespec rel = { (time_t)(usec / 1000000u), (long)(usec % 1000000u) * 1000L };
+    pthread_mutex_lock(&gWakeMu);
+    uint64_t extUntil = gExtWakeUntilMs;
+    if (gRunning && !gRestarting && !(extUntil != 0 && nowMs() < extUntil)) {
+        pthread_cond_timedwait_relative_np(&gWakeCond, &gWakeMu, &rel);
+    }
+    pthread_mutex_unlock(&gWakeMu);
+}
+
 static void startWakeKeeper(void) {
     if (gWakeStarted || (gEnumDone && gBtEnumDone) || gRestarting) return;
     gWakeStarted = YES;
@@ -1448,18 +1600,24 @@ static void startWakeKeeper(void) {
                     usleep(1000);
                 }
             } else {
-                if (tWakeBt == 0) tWakeBt = mach_absolute_time();
-                uint64_t btMs = (mach_absolute_time() - tWakeBt) * tb.numer / tb.denom / 1000000ull;
                 uint64_t act = gLastBtActivityMs;
                 uint64_t now = nowMs();
-                BOOL active = (gBtAclConns > 0) || (act != 0 && now >= act && (now - act) < 12000ull);
+                uint64_t extUntil = gExtWakeUntilMs;
+                BOOL extBusy = (extUntil != 0 && now < extUntil);
+                if (tWakeBt == 0) tWakeBt = mach_absolute_time();
+                uint64_t btMs = (mach_absolute_time() - tWakeBt) * tb.numer / tb.denom / 1000000ull;
+                BOOL active = extBusy || (gBtAclConns > 0) || (act != 0 && now >= act && (now - act) < 12000ull);
                 BOOL initPhase = (gBtEvtCount < 25 || btMs < 60000ull || gPendingRealCmds > 0);
                 if (kr != KERN_SUCCESS) {
                     usleep(50000);
+                } else if (extBusy) {
+                    if (kr != KERN_SUCCESS) usleep(50000);
+                    // Back-to-back UsbForcePower(3) only for the bounded 5-8s Port 3 attach/hub window
+                    // (matching Probe 531, which enumerated 214b:7260 and drained retain back to 50).
                 } else if (gBtEvtCount < 25 && btMs < 60000ull) {
                     usleep(1000);
                 } else {
-                    usleep(initPhase ? 4000 : (active ? 12000 : 500000));
+                    wakeSleepUs(initPhase ? 4000 : (active ? 12000 : 500000));
                 }
             }
         }
@@ -1560,6 +1718,7 @@ static void connectPort2BtIfReady(IOUSBHostControllerInterface *controller, cons
                                error:&lsErr];
     gPort2ConnectedDone = 1;
     gPort2LastConnectMs = nowMs();
+    setExtWakeWindow(5000ull);
     fprintf(stderr, "firefly-usbhci: [%s] port 2 connected %04x:%04x lsOk=%d status=0x%x (try=%d)\n",
             reason, gDevInfo.vid, gDevInfo.pid, lsOk ? 1 : 0, (unsigned)psm.portStatus, gPort2RetryCount);
     fflush(stderr);
@@ -1592,6 +1751,127 @@ static void replugPort2(IOUSBHostControllerInterface *controller, const char *re
             if (!gPort2EnumDone) connectPort2BtIfReady(controller, "p2-replug");
         });
     });
+}
+
+static void syncExtUsbMirror(IOUSBHostControllerInterface *controller) {
+    if (!gBtEnumDone || !ensureWlOpen()) return;
+    uint64_t btAge = (gBtEnumDoneMs != 0) ? (nowMs() - gBtEnumDoneMs) : 0;
+    if ((!gPort2EnumDone || gBtEvtCount < 25) && btAge < 30000ull) return;
+    if (controller.controllerStateMachine.controllerState == IOUSBHostCIControllerStateOff) return;
+
+    FireflyWlExtList list;
+    memset(&list, 0, sizeof(list));
+    if (ioctl(gWlFd, FIREFLY_WL_IOC_EXT_LIST, &list) != 0) return;
+
+    BOOL needWork = NO;
+    for (uint32_t rp = EXT_ROOT_PORT_MIN; rp <= EXT_ROOT_PORT_MAX; rp++) {
+        if (gRootMirrored[rp] && !gRootEnumDone[rp]) needWork = YES;
+    }
+    if (!needWork && list.gen == gLastExtGen && list.count == gExtCache.count) {
+        BOOL allDone = YES;
+        for (uint32_t rp = EXT_ROOT_PORT_MIN; rp <= EXT_ROOT_PORT_MAX; rp++) {
+            const FireflyWlExtEntry *re = findExtEntry(rp, 0);
+            if (re && !gRootMirrored[rp]) allDone = NO;
+        }
+        if (allDone) return;
+    }
+    gExtCache = list;
+    gLastExtGen = list.gen;
+
+    for (uint32_t rp = EXT_ROOT_PORT_MIN; rp <= EXT_ROOT_PORT_MAX; rp++) {
+        NSError *e = nil;
+        IOUSBHostCIPortStateMachine *psm = [controller getPortStateMachineForPort:rp error:&e];
+        const FireflyWlExtEntry *rootE = findExtEntry(rp, 0);
+        BOOL changed = (rootE && gRootMirrored[rp] && (rootE->vid != gRootVid[rp] || rootE->pid != gRootPid[rp]));
+        if ((!rootE || changed) && gRootMirrored[rp]) {
+            gRootMirrored[rp] = 0;
+            gRootEnumDone[rp] = 0;
+            gRootRetryCount[rp] = 0;
+            gRootConnectMs[rp] = 0;
+            gRootVid[rp] = 0;
+            gRootPid[rp] = 0;
+            if (psm) {
+                psm.connected = NO;
+                NSError *lsErr = nil;
+                [psm updateLinkState:IOUSBHostCILinkStateRxDetect
+                               speed:IOUSBHostCIDeviceSpeedNone
+              inhibitLinkStateChange:YES
+                               error:&lsErr];
+                sendPortEvent(controller, rp, "ext-detach");
+            }
+            if (changed) {
+                gLastExtGen = 0xffffffffu;
+                return;
+            }
+        }
+    }
+
+    // Serialize attach/retry strictly one root port at a time so AppleUSBUserHCI stays clean.
+    for (uint32_t rp = EXT_ROOT_PORT_MIN; rp <= EXT_ROOT_PORT_MAX; rp++) {
+        NSError *e = nil;
+        IOUSBHostCIPortStateMachine *psm = [controller getPortStateMachineForPort:rp error:&e];
+        const FireflyWlExtEntry *rootE = findExtEntry(rp, 0);
+        if (!rootE) continue;
+
+        if (gRootMirrored[rp] && !gRootEnumDone[rp]) {
+            if (gRootRetryCount[rp] >= 5) {
+                gExtWakeUntilMs = 0;
+                continue; // exhausted retries on this port; let wake-keeper relax and proceed to next port
+            }
+            if (gRootConnectMs[rp] != 0 && (nowMs() - gRootConnectMs[rp]) > 12000ull) {
+                gRootRetryCount[rp]++;
+                gRootConnectMs[rp] = nowMs();
+                setExtWakeWindow(6000ull);
+                markBtActivity();
+                if (psm) {
+                    psm.connected = NO;
+                    NSError *lsErr = nil;
+                    [psm updateLinkState:IOUSBHostCILinkStateRxDetect
+                                   speed:IOUSBHostCIDeviceSpeedNone
+                  inhibitLinkStateChange:YES
+                                   error:&lsErr];
+                    sendPortEvent(controller, rp, "ext-replug-off");
+                }
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 800LL * NSEC_PER_MSEC), gCtrlQueue, ^{
+                    gRootMirrored[rp] = 0;
+                    gLastExtGen = 0xffffffffu;
+                    syncExtUsbMirror(controller);
+                });
+            }
+            return;
+        }
+
+        if (!gRootMirrored[rp]) {
+            if (!psm || !psm.powered || psm.portState == IOUSBHostCIPortStateOff) {
+                if (!gRootNotPwrLogged[rp]) {
+                    gRootNotPwrLogged[rp] = 1;
+                    fprintf(stderr, "firefly-usbhci: ext root p%u waiting for PortPowerOn (psm=%d pwr=%d st=%u)\n",
+                            rp, psm ? 1 : 0, psm ? (psm.powered ? 1 : 0) : 0, psm ? (unsigned)psm.portState : 99u);
+                    fflush(stderr);
+                }
+                continue;
+            }
+            setExtWakeWindow(6000ull);
+            markBtActivity();
+            psm.connected = YES;
+            NSError *lsErr = nil;
+            BOOL lsOk = [psm updateLinkState:IOUSBHostCILinkStateU0
+                                       speed:extToCiSpeed(rootE->speed)
+                      inhibitLinkStateChange:YES
+                                       error:&lsErr];
+            gRootMirrored[rp] = 1;
+            gRootEnumDone[rp] = 0;
+            gRootConnectMs[rp] = nowMs();
+            gRootVid[rp] = rootE->vid;
+            gRootPid[rp] = rootE->pid;
+            fprintf(stderr, "firefly-usbhci: ext root p%u connected %04x:%04x hub=%u spd=%u mfr='%s' prod='%s' ser='%s' lsOk=%d\n",
+                    rp, rootE->vid, rootE->pid, rootE->is_hub, rootE->speed,
+                    rootE->manufacturer, rootE->product, rootE->serial, lsOk ? 1 : 0);
+            fflush(stderr);
+            sendPortEvent(controller, rp, "ext-connect");
+            return;
+        }
+    }
 }
 
 static void handleCommand(IOUSBHostControllerInterface *controller, IOUSBHostCIMessage command) {
@@ -1659,13 +1939,26 @@ static void handleCommand(IOUSBHostControllerInterface *controller, IOUSBHostCIM
                 dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 1000LL * NSEC_PER_MSEC), gCtrlQueue, ^{
                     connectPort2BtIfReady(controller, "after-PortPowerOn2");
                 });
+            } else if (psm.portNumber >= EXT_ROOT_PORT_MIN && psm.portNumber <= EXT_ROOT_PORT_MAX) {
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 1200LL * NSEC_PER_MSEC), gCtrlQueue, ^{
+                    syncExtUsbMirror(controller);
+                });
             }
         } else if (t == IOUSBHostCIMessageTypePortPowerOff) {
             psm.powered = NO;
             [psm respondToCommand:&command status:IOUSBHostCIMessageStatusSuccess error:&err];
         } else if (t == IOUSBHostCIMessageTypePortReset) {
+            IOUSBHostCIDeviceSpeed spd = IOUSBHostCIDeviceSpeedNone;
+            if (psm.connected) {
+                if (psm.portNumber >= EXT_ROOT_PORT_MIN && psm.portNumber <= EXT_ROOT_PORT_MAX) {
+                    const FireflyWlExtEntry *re = findExtEntry(psm.portNumber, 0);
+                    spd = re ? extToCiSpeed(re->speed) : IOUSBHostCIDeviceSpeedHigh;
+                } else {
+                    spd = IOUSBHostCIDeviceSpeedHigh;
+                }
+            }
             [psm updateLinkState:IOUSBHostCILinkStateU0
-                           speed:(psm.connected ? IOUSBHostCIDeviceSpeedHigh : IOUSBHostCIDeviceSpeedNone)
+                           speed:spd
           inhibitLinkStateChange:YES
                            error:&err];
             [psm respondToCommand:&command status:IOUSBHostCIMessageStatusSuccess error:&err];
@@ -1676,14 +1969,32 @@ static void handleCommand(IOUSBHostControllerInterface *controller, IOUSBHostCIM
                            error:&err];
             [psm respondToCommand:&command status:IOUSBHostCIMessageStatusSuccess error:&err];
         } else if (t == IOUSBHostCIMessageTypePortSuspend) {
+            IOUSBHostCIDeviceSpeed spd = IOUSBHostCIDeviceSpeedNone;
+            if (psm.connected) {
+                if (psm.portNumber >= EXT_ROOT_PORT_MIN && psm.portNumber <= EXT_ROOT_PORT_MAX) {
+                    const FireflyWlExtEntry *re = findExtEntry(psm.portNumber, 0);
+                    spd = re ? extToCiSpeed(re->speed) : IOUSBHostCIDeviceSpeedHigh;
+                } else {
+                    spd = IOUSBHostCIDeviceSpeedHigh;
+                }
+            }
             [psm updateLinkState:IOUSBHostCILinkStateU3
-                           speed:(psm.connected ? IOUSBHostCIDeviceSpeedHigh : IOUSBHostCIDeviceSpeedNone)
+                           speed:spd
           inhibitLinkStateChange:YES
                            error:&err];
             [psm respondToCommand:&command status:IOUSBHostCIMessageStatusSuccess error:&err];
         } else if (t == IOUSBHostCIMessageTypePortResume) {
+            IOUSBHostCIDeviceSpeed spd = IOUSBHostCIDeviceSpeedNone;
+            if (psm.connected) {
+                if (psm.portNumber >= EXT_ROOT_PORT_MIN && psm.portNumber <= EXT_ROOT_PORT_MAX) {
+                    const FireflyWlExtEntry *re = findExtEntry(psm.portNumber, 0);
+                    spd = re ? extToCiSpeed(re->speed) : IOUSBHostCIDeviceSpeedHigh;
+                } else {
+                    spd = IOUSBHostCIDeviceSpeedHigh;
+                }
+            }
             [psm updateLinkState:IOUSBHostCILinkStateU0
-                           speed:(psm.connected ? IOUSBHostCIDeviceSpeedHigh : IOUSBHostCIDeviceSpeedNone)
+                           speed:spd
           inhibitLinkStateChange:YES
                            error:&err];
             [psm respondToCommand:&command status:IOUSBHostCIMessageStatusSuccess error:&err];
@@ -1701,19 +2012,47 @@ static void handleCommand(IOUSBHostControllerInterface *controller, IOUSBHostCIM
                                                                                              command:&command
                                                                                                error:&err];
         if (!dsm) return;
-        // Root port number is in command.data0 bits [3:0] (completeRoute is 0 for root-attached devices).
-        uint32_t rootPort = (uint32_t)(command.data0 & 0x0fu);
-        if (rootPort != 1 && rootPort != 2) {
+        uint32_t rootPort = (uint32_t)((command.data0 & IOUSBHostCIDeviceCreateCommandData0RootPort) >> IOUSBHostCIDeviceCreateCommandData0RootPortPhase);
+        uint32_t route    = (uint32_t)((command.data0 & IOUSBHostCIDeviceCreateCommandData0Route) >> IOUSBHostCIDeviceCreateCommandData0RoutePhase);
+        if (rootPort < 1 || rootPort > EXT_ROOT_PORT_MAX) {
             rootPort = (!gDevCtx[1].used) ? 1u : 2u;
         }
-        NSUInteger addr = (rootPort == 2) ? 2u : 1u;
+        NSUInteger addr = 0;
+        if (rootPort <= 2u) {
+            addr = rootPort;
+        } else {
+            for (NSUInteger a = 3u; a < MAX_DEV_ADDR; a++) {
+                if (!gDevCtx[a].used) { addr = a; break; }
+            }
+            if (addr == 0) {
+                [controller enqueueInterrupt:&command expedite:YES error:&err];
+                return;
+            }
+        }
         memset(&gDevCtx[addr], 0, sizeof(gDevCtx[addr]));
         gDevCtx[addr].used = YES;
         gDevCtx[addr].portNum = rootPort;
+        gDevCtx[addr].route = route;
+        if (rootPort >= EXT_ROOT_PORT_MIN && rootPort <= EXT_ROOT_PORT_MAX) {
+            uint8_t hp = (uint8_t)(route & 0x0fu);
+            const FireflyWlExtEntry *ee = findExtEntry(rootPort, hp);
+            if (ee) {
+                gDevCtx[addr].isExt = YES;
+                gDevCtx[addr].ext = *ee;
+                if (ee->is_hub && hp == 0) gHubDevAddr[rootPort] = (uint8_t)addr;
+                if (hp != 0) setExtWakeWindow(6000ull);
+                fprintf(stderr, "firefly-usbhci: ext child p%u/hp%u -> d%lu %04x:%04x mfr='%s' prod='%s'\n",
+                        rootPort, hp, (unsigned long)addr, ee->vid, ee->pid, ee->manufacturer, ee->product);
+                fflush(stderr);
+            }
+        }
         gDevices[@(addr)] = dsm;
         if (rootPort == 1) { gDeviceEnumerated = 1; gBtDevAddr = (int)addr; }
-        fprintf(stderr, "firefly-usbhci: DeviceCreate d0=0x%x route=0x%lx port=%u -> addr=%lu\n",
-                command.data0, (unsigned long)dsm.completeRoute, rootPort, (unsigned long)addr);
+        fprintf(stderr, "firefly-usbhci: DeviceCreate d0=0x%x route=0x%x port=%u -> addr=%lu (ext=%d %04x:%04x)\n",
+                command.data0, route, rootPort, (unsigned long)addr,
+                gDevCtx[addr].isExt ? 1 : 0,
+                gDevCtx[addr].isExt ? gDevCtx[addr].ext.vid : 0u,
+                gDevCtx[addr].isExt ? gDevCtx[addr].ext.pid : 0u);
         fflush(stderr);
         [dsm respondToCommand:&command status:IOUSBHostCIMessageStatusSuccess deviceAddress:addr error:&err];
         return;
@@ -1732,6 +2071,11 @@ static void handleCommand(IOUSBHostControllerInterface *controller, IOUSBHostCIM
             if (devAddr < MAX_DEV_ADDR) {
                 uint32_t destroyedPort = gDevCtx[devAddr].portNum;
                 if (destroyedPort == 1) gBtDevAddr = 0;
+                if (gDevCtx[devAddr].isExt && gDevCtx[devAddr].ext.is_hub &&
+                    destroyedPort >= EXT_ROOT_PORT_MIN && destroyedPort <= EXT_ROOT_PORT_MAX &&
+                    gHubDevAddr[destroyedPort] == devAddr) {
+                    gHubDevAddr[destroyedPort] = 0;
+                }
                 memset(&gDevCtx[devAddr], 0, sizeof(gDevCtx[devAddr]));
                 if (destroyedPort == 2 && !gPort2EnumDone) {
                     replugPort2(controller, "dev2-destroy", 1000LL);
@@ -1821,7 +2165,39 @@ static void pollEndpoints(void) {
         if (!esm) continue;
         uint32_t k = key.unsignedIntValue;
         uint32_t devAddr = (k >> 8) & 0xff, epAddr = k & 0xff;
-        if (epAddr != 0) continue; // Non-zero BT endpoints (0x81/0x02/0x82) are driven by real kernel doorbells.
+        BOOL isExtHubInt = (epAddr == 0x81u && devAddr < MAX_DEV_ADDR && gDevCtx[devAddr].used &&
+                            gDevCtx[devAddr].isExt && gDevCtx[devAddr].ext.is_hub);
+        if (epAddr != 0 && !isExtHubInt) continue; // BT endpoints (0x81/0x02/0x82) stay on real kernel doorbells.
+        if (isExtHubInt && esm.endpointState == IOUSBHostCIEndpointStateActive) {
+            uint32_t rp = gDevCtx[devAddr].portNum;
+            uint8_t bmp = 0;
+            if (rp >= EXT_ROOT_PORT_MIN && rp <= EXT_ROOT_PORT_MAX) {
+                for (uint8_t dp = 1; dp <= 7; dp++) {
+                    if (gHubChange[rp][dp]) bmp |= (uint8_t)(1u << dp);
+                }
+            }
+            if (bmp != 0) {
+                const IOUSBHostCIMessage *cm = esm.currentTransferMessage;
+                if (cm && (cm->control & IOUSBHostCIMessageControlValid) &&
+                    msgType(cm) == IOUSBHostCIMessageTypeNormalTransfer) {
+                    uint8_t *buf = (uint8_t *)(uintptr_t)cm->data1;
+                    uint32_t bufLen = (cm->data0 & IOUSBHostCINormalTransferData0Length) >> IOUSBHostCINormalTransferData0LengthPhase;
+                    if (buf && bufLen >= 1) buf[0] = bmp;
+                    static int gHubIntLogs = 0;
+                    if (gHubIntLogs < 24) {
+                        gHubIntLogs++;
+                        fprintf(stderr, "firefly-usbhci: hub p%u ep0x81 change bmp=0x%02x\n", rp, bmp);
+                        fflush(stderr);
+                    }
+                    NSError *herr = nil;
+                    [esm enqueueTransferCompletionForMessage:cm
+                                                      status:IOUSBHostCIMessageStatusSuccess
+                                              transferLength:(bufLen >= 1 ? 1u : 0u)
+                                                       error:&herr];
+                }
+            }
+            continue;
+        }
         IOUSBHostCIDoorbell db = (devAddr << IOUSBHostCIDoorbellDeviceAddressPhase)
                                | (epAddr << IOUSBHostCIDoorbellEndpointAddressPhase);
         NSError *err = nil;
@@ -1880,7 +2256,7 @@ int main(int argc, const char *argv[]) {
             .control = (IOUSBHostCIMessageTypeControllerCapabilities << IOUSBHostCIMessageControlTypePhase)
                      | IOUSBHostCIMessageControlNoResponse
                      | IOUSBHostCIMessageControlValid
-                     | (2u << IOUSBHostCICapabilitiesMessageControlPortCountPhase),
+                     | (5u << IOUSBHostCICapabilitiesMessageControlPortCountPhase),
             .data0   = (3u << IOUSBHostCICapabilitiesMessageData0CommandTimeoutThresholdPhase)
                      | (2u << IOUSBHostCICapabilitiesMessageData0ConnectionLatencyPhase),
             .data1   = 0
@@ -1905,10 +2281,22 @@ int main(int argc, const char *argv[]) {
             .data1   = 0
         };
 
-        NSMutableData *caps = [NSMutableData dataWithCapacity:3 * sizeof(IOUSBHostCIMessage)];
+        NSMutableData *caps = [NSMutableData dataWithCapacity:6 * sizeof(IOUSBHostCIMessage)];
         [caps appendBytes:&ctrlCaps length:sizeof(IOUSBHostCIMessage)];
         [caps appendBytes:&port1Caps length:sizeof(IOUSBHostCIMessage)];
         [caps appendBytes:&port2Caps length:sizeof(IOUSBHostCIMessage)];
+        for (uint32_t rp = EXT_ROOT_PORT_MIN; rp <= EXT_ROOT_PORT_MAX; rp++) {
+            const IOUSBHostCIMessage epc = {
+                .control = (IOUSBHostCIMessageTypePortCapabilities << IOUSBHostCIMessageControlTypePhase)
+                         | IOUSBHostCIMessageControlNoResponse
+                         | IOUSBHostCIMessageControlValid
+                         | (rp << IOUSBHostCIPortCapabilitiesMessageControlPortNumberPhase)
+                         | (3u << IOUSBHostCIPortCapabilitiesMessageControlConnectorTypePhase),
+                .data0   = ((500u / 8u) << IOUSBHostCIPortCapabilitiesMessageData0MaxPowerPhase),
+                .data1   = 0
+            };
+            [caps appendBytes:&epc length:sizeof(IOUSBHostCIMessage)];
+        }
 
         NSError *error = nil;
         gController = [[IOUSBHostControllerInterface alloc] initWithCapabilities:caps
@@ -1981,6 +2369,16 @@ int main(int argc, const char *argv[]) {
             if (gEndpoints.count && (!gEnumDone || (epTick % 5) == 0)) pollEndpoints();
         });
         dispatch_resume(epTimer);
+
+        gExtMirrorTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, gCtrlQueue);
+        dispatch_source_set_timer(gExtMirrorTimer,
+                                  dispatch_time(DISPATCH_TIME_NOW, 10LL * NSEC_PER_SEC),
+                                  3000LL * NSEC_PER_MSEC,
+                                  300LL * NSEC_PER_MSEC);
+        dispatch_source_set_event_handler(gExtMirrorTimer, ^{
+            syncExtUsbMirror(gController);
+        });
+        dispatch_resume(gExtMirrorTimer);
 
         dispatch_main();
     }
