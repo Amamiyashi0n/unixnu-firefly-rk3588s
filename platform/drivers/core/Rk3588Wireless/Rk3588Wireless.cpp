@@ -72,6 +72,12 @@ off_t uio_offset(struct uio *a_uio);
 extern "C" int firefly_cdev_mmap_slot(uint32_t slot, int64_t off, int prot);
 extern "C" void firefly_cdev_sync_slot(uint32_t slot);
 extern "C" unsigned long firefly_wireless_format(char *buf, unsigned long cap);
+extern "C" unsigned long firefly_ehci1_ext_format(char *buf, unsigned long cap);
+extern "C" void firefly_hid_inject_report(const uint8_t *data, size_t len);
+typedef int (*FireflyExtBlockIoFn)(void *ctx, uint64_t lba, uint32_t count, void *buf, bool isWrite);
+extern "C" void *firefly_ext_block_attach(const char *productName, uint32_t blockBytes, uint64_t blockCount,
+                                          bool removable, bool writable, FireflyExtBlockIoFn ioFn, void *ctx);
+extern "C" void firefly_ext_block_detach(void *handle);
 
 namespace {
 const char __attribute__((section("__DATA_CONST,__const"))) kWlStrDev[]   = "rkwireless";
@@ -117,6 +123,12 @@ constexpr uint32_t kOffEhciRxBuf0   = 0x10000u; // 8 x 16 KiB = 128 KiB continuo
 constexpr uint32_t kOffEhciPeriodic = 0x30000u; // 4 KiB 1024-entry EHCI Periodic Frame List (align 4096)
 constexpr uint32_t kOffEhciItd      = 0x31000u; // 64 B synchronous HS Isochronous Transfer Descriptor (align 32)
 constexpr uint32_t kOffEhciScoBuf   = 0x32000u; // 4 KiB single-page SCO TX/RX bounce buffer
+constexpr uint32_t kOffEhciExtBuf   = 0x33000u; // 32 KiB buffer for EHCI1 Hub p2..p4 / nested hub BOT & HID
+constexpr uint32_t kOffEhciExtCbw   = 0x3b000u; // 64 B BOT CBW
+constexpr uint32_t kOffEhciExtCsw   = 0x3b040u; // 64 B BOT CSW
+constexpr uint32_t kOffEhciExtHid   = 0x3b080u; // 64 B HID Interrupt IN bounce
+constexpr uint32_t kOffEhciExtIntQh = 0x3b100u; // 64 B Periodic Split/HS Interrupt QH
+constexpr uint32_t kOffEhciExtIntTd = 0x3b180u; // 32 B Periodic Interrupt qTD
 
 // OHCI 1.0a registers (FireflyHid uses ONLY 0x20/0x24 + CLF bit 1; Rk3588Wireless uses ONLY 0x28/0x2c + BLF bit 2)
 constexpr uint32_t kHcRevision        = 0x00u;
@@ -629,8 +641,9 @@ __attribute__((noinline)) void ehciRunQhLocked(EhciQh *qh, EhciQtd *qtdLast, uin
   dmaCleanInv(qtdLast, sizeof(EhciQtd));
 }
 
-__attribute__((noinline)) int ehciControlXferLocked(uint8_t addr, uint8_t mps, const uint8_t setup[8],
-                          uint8_t *data, uint16_t len, uint32_t timeoutMs,
+__attribute__((noinline)) int ehciCtrlExLocked(uint8_t addr, uint8_t mps, uint8_t speed,
+                          uint8_t hubAddr, uint8_t hubPort,
+                          const uint8_t setup[8], uint8_t *data, uint16_t len, uint32_t timeoutMs,
                           uint16_t *actualOut, uint32_t *ccOut) {
   const bool dirIn = (setup[0] & 0x80u) != 0u;
   auto *qh = reinterpret_cast<EhciQh *>(gDmaVirt + kOffEhciQhWork);
@@ -663,9 +676,11 @@ __attribute__((noinline)) int ehciControlXferLocked(uint8_t addr, uint8_t mps, c
   q2->token      = (1u << 31) | (3u << 10) | ((len > 0u && dirIn) ? 0u : (1u << 8)) | 0x80u;
   ehciFillQtdBufs(q2, 0u, 0u);
 
+  const uint32_t cFlag = (speed != 2u) ? (1u << 27) : 0u; // EHCI 1.0 §3.6 Control Endpoint Flag for FS/LS split
   qh->horizLink  = (gDmaPhysBase + kOffEhciQhHead) | 2u;
-  qh->epChar     = (static_cast<uint32_t>(mps) << 16) | (1u << 14) | (2u << 12) | (addr & 0x7fu);
-  qh->epCap      = (1u << 30);
+  qh->epChar     = cFlag | (static_cast<uint32_t>(mps) << 16) | (1u << 14) |
+                   (static_cast<uint32_t>(speed & 3u) << 12) | (addr & 0x7fu);
+  qh->epCap      = (1u << 30) | ((speed != 2u) ? ((static_cast<uint32_t>(hubPort) << 23) | (static_cast<uint32_t>(hubAddr) << 16)) : 0u);
   qh->currQtd    = 0u;
   qh->nextQtd    = gDmaPhysBase + kOffEhciQtd0;
   qh->altNextQtd = 1u;
@@ -686,20 +701,28 @@ __attribute__((noinline)) int ehciControlXferLocked(uint8_t addr, uint8_t mps, c
         for (uint16_t i = 0; i < actual; ++i) data[i] = gDmaVirt[kOffDataBuf + i];
       }
     }
-    if (setup[0] == 0x00u && setup[1] == 0x09u) {
-      resetAllTogglesLocked();
-      gInfo.cfg_value = setup[2];
-    } else if (setup[0] == 0x02u && setup[1] == 0x01u && setup[2] == 0x00u) {
-      const uint8_t ep = setup[4];
-      if ((ep & 0x80u) != 0u) gToggleIn[ep & 0x0fu] = 0u;
-      else                    gToggleOut[ep & 0x0fu] = 0u;
+    if (addr == kDefaultDevAddr) {
+      if (setup[0] == 0x00u && setup[1] == 0x09u) {
+        resetAllTogglesLocked();
+        gInfo.cfg_value = setup[2];
+      } else if (setup[0] == 0x02u && setup[1] == 0x01u && setup[2] == 0x00u) {
+        const uint8_t ep = setup[4];
+        if ((ep & 0x80u) != 0u) gToggleIn[ep & 0x0fu] = 0u;
+        else                    gToggleOut[ep & 0x0fu] = 0u;
+      }
+      __atomic_fetch_add(&gInfo.ctrl_xfers, 1u, __ATOMIC_RELAXED);
     }
-    __atomic_fetch_add(&gInfo.ctrl_xfers, 1u, __ATOMIC_RELAXED);
-  } else {
+  } else if (addr == kDefaultDevAddr) {
     __atomic_fetch_add(&gInfo.xfer_errors, 1u, __ATOMIC_RELAXED);
   }
   if (actualOut) *actualOut = actual;
   return ok ? 0 : 5;
+}
+
+__attribute__((noinline)) int ehciControlXferLocked(uint8_t addr, uint8_t mps, const uint8_t setup[8],
+                          uint8_t *data, uint16_t len, uint32_t timeoutMs,
+                          uint16_t *actualOut, uint32_t *ccOut) {
+  return ehciCtrlExLocked(addr, mps, 2u, 0u, 0u, setup, data, len, timeoutMs, actualOut, ccOut);
 }
 
 __attribute__((noinline)) int ehciPipeXferLocked(uint8_t addr, uint8_t epAddr, uint16_t mps,
@@ -1662,10 +1685,14 @@ int rkwlIoctl(dev_t, unsigned long cmd, char *data, int, struct proc *) {
   if (cmd == FIREFLY_WL_IOC_SET_HS) {
     auto *en = reinterpret_cast<uint32_t *>(data);
     if (!en) return 22;
+    void ehciStartExtThreadIfNeeded();
     IOLockLock(gMutex);
     IOLockLock(gRxMutex);
     int rc = ehciSwitchHighSpeedLocked(*en != 0u);
-    if (rc == 0 && gHighSpeed) (void)probeDeviceDescriptorsLocked();
+    if (rc == 0 && gHighSpeed) {
+      (void)probeDeviceDescriptorsLocked();
+      ehciStartExtThreadIfNeeded();
+    }
     *en = gHighSpeed ? 1u : 0u;
     IOLockUnlock(gRxMutex);
     IOLockUnlock(gMutex);
@@ -1758,6 +1785,16 @@ int rkwlIoctl(dev_t, unsigned long cmd, char *data, int, struct proc *) {
   return 25; // ENOTTY
 }
 
+__attribute__((noinline)) void ehciEnsurePeriodicLocked() {
+  if (!gScoPeriodicInit && gHighSpeed && gEhci1 && gDmaVirt) {
+    auto *fl = reinterpret_cast<volatile uint32_t *>(gDmaVirt + kOffEhciPeriodic);
+    for (uint32_t i = 0; i < 1024u; ++i) fl[i] = 1u;
+    dmaCleanInv(gDmaVirt + kOffEhciPeriodic, 4096u);
+    wr32(gEhci1, gEhciOp + 0x14u, gDmaPhysBase + kOffEhciPeriodic);
+    gScoPeriodicInit = true;
+  }
+}
+
 __attribute__((noinline)) int ehciScoSetAltLocked(uint32_t alt) {
   if (alt > 5u) return 22;
   if (!ensureMappedLocked()) return 6;
@@ -1769,13 +1806,7 @@ __attribute__((noinline)) int ehciScoSetAltLocked(uint32_t alt) {
   if (rc != 0 || cc != 0u) return rc ? rc : 5;
   gScoAlt = alt;
   if (gHighSpeed && gEhci1) {
-    if (!gScoPeriodicInit) {
-      auto *fl = reinterpret_cast<volatile uint32_t *>(gDmaVirt + kOffEhciPeriodic);
-      for (uint32_t i = 0; i < 1024u; ++i) fl[i] = 1u;
-      dmaCleanInv(gDmaVirt + kOffEhciPeriodic, 4096u);
-      wr32(gEhci1, gEhciOp + 0x14u, gDmaPhysBase + kOffEhciPeriodic); // PERIODICLISTBASE
-      gScoPeriodicInit = true;
-    }
+    ehciEnsurePeriodicLocked();
     uint32_t cmd = rd32(gEhci1, gEhciOp + 0x00u);
     if (alt > 0u) {
       wr32(gEhci1, gEhciOp + 0x00u, cmd | (1u << 4)); // USBCMD.PSE = 1
@@ -1787,6 +1818,631 @@ __attribute__((noinline)) int ehciScoSetAltLocked(uint32_t alt) {
     }
   }
   return 0;
+}
+
+// ---- EHCI1 Onboard Terminus Hub (p2..p4) & Nested Hub (e.g. 214b:7260) Host Engine ----
+// Drives USB 2.0 Hub Port 2+ Mass Storage (BOT -> native /dev/disk4) & HID (Boot Kbd/Mouse -> IOHIDFamily)
+// concurrently with RTL8821CU (addr=4 @ p1) at 480 Mbps High-Speed with EHCI 1.0 §4.12 Split Transactions.
+constexpr uint32_t kMaxExtHubs = 3u; // Terminus p2..p4 -> hub addrs 5,6,7
+constexpr uint32_t kMaxExtDevs = 8u; // leaf addrs 8..15
+
+const char __attribute__((section("__DATA_CONST,__const"))) kExtStrHubFmt[]  = "%sh%u:%04x:%04x(%up)";
+const char __attribute__((section("__DATA_CONST,__const"))) kExtStrDevFmt[]  = "%sd%u:%04x:%04x(c%02x/s%u%s%s)";
+const char __attribute__((section("__DATA_CONST,__const"))) kExtStrMsc[]     = ":msc";
+const char __attribute__((section("__DATA_CONST,__const"))) kExtStrHid[]     = ":hid";
+const char __attribute__((section("__DATA_CONST,__const"))) kExtStrNone[]    = "none";
+const char __attribute__((section("__DATA_CONST,__const"))) kExtStrStor[]    = "USB2 Storage";
+const char __attribute__((section("__DATA_CONST,__const"))) kExtStrHubLog[]  = "rk3588-ehci1: hub p%u %04x:%04x addr=%u spd=%u ports=%u\n";
+const char __attribute__((section("__DATA_CONST,__const"))) kExtStrDevLog[]  = "rk3588-ehci1: dev addr=%u h=%u/p%u s=%u %04x:%04x c=%02x/%02x bot=%d blk=%llu k=%02x m=%02x\n";
+const char __attribute__((section("__DATA_CONST,__const"))) kExtStrFailFmt[] = "%sp%u:%x(e%u)";
+const char __attribute__((section("__DATA_CONST,__const"))) kExtStrComma[]   = ",";
+const char __attribute__((section("__DATA_CONST,__const"))) kExtStrEmpty[]   = "";
+
+struct ExtHub {
+  bool     present;
+  uint8_t  parentPort; // Terminus port 2..4
+  uint8_t  addr;       // 5..7
+  uint8_t  speed;      // 2=HS, 0=FS, 1=LS
+  uint8_t  mps0;
+  uint8_t  nPorts;
+  uint16_t vid;
+  uint16_t pid;
+};
+
+struct ExtUsbDev {
+  bool     present;
+  uint8_t  hubSlot;    // 0xff = directly on Terminus p2..p4, else 0..kMaxExtHubs-1
+  uint8_t  parentPort; // port on parent hub
+  uint8_t  addr;       // 8..15
+  uint8_t  speed;      // 2=HS, 0=FS, 1=LS
+  uint8_t  ttAddr;     // immediate HS hub addr for FS/LS split transaction
+  uint8_t  ttPort;     // port on ttAddr
+  uint8_t  mps0;
+  uint8_t  devClass;
+  uint8_t  ifClass;
+  uint16_t vid;
+  uint16_t pid;
+  // Mass Storage BOT
+  bool     isBot;
+  uint8_t  botInEp;
+  uint8_t  botOutEp;
+  uint16_t botInMps;
+  uint16_t botOutMps;
+  uint8_t  botInTog;
+  uint8_t  botOutTog;
+  uint32_t cbwTag;
+  uint32_t mscBlkBytes;
+  uint64_t mscBlocks;
+  void    *blkHandle;
+  char     product[24];
+  // HID Boot Keyboard / Mouse
+  uint8_t  kbdEp;
+  uint16_t kbdMps;
+  uint8_t  kbdTog;
+  uint8_t  kbdLast[8];
+  uint8_t  mouseEp;
+  uint16_t mouseMps;
+  uint8_t  mouseTog;
+  bool     mouseBootOk;
+  uint8_t  mouseLastBtn;
+  uint32_t hidReports;
+};
+
+ExtHub    gExtHubs[kMaxExtHubs] = {};
+ExtUsbDev gExtDevs[kMaxExtDevs] = {};
+bool      gExtThreadStarted = false;
+uint32_t  gExtRawTermPs[3] = {}; // cached Terminus p2..p4 status
+uint8_t   gExtTermErr[3]   = {}; // last non-zero enum failure stage on Terminus p2..p4
+
+bool extCtrl8(uint8_t addr, uint8_t mps, uint8_t speed,
+              uint8_t ttAddr, uint8_t ttPort,
+              uint8_t bm, uint8_t req, uint16_t wval, uint16_t widx,
+              uint8_t *buf, uint16_t len, uint16_t *actOut = nullptr) {
+  uint8_t s[8] = {
+    bm, req, static_cast<uint8_t>(wval), static_cast<uint8_t>(wval >> 8),
+    static_cast<uint8_t>(widx), static_cast<uint8_t>(widx >> 8),
+    static_cast<uint8_t>(len), static_cast<uint8_t>(len >> 8)
+  };
+  uint16_t act = 0u; uint32_t cc = 0u;
+  int rc = ehciCtrlExLocked(addr, mps ? mps : 8u, speed, ttAddr, ttPort, s, buf, len, 400u, &act, &cc);
+  if (actOut) *actOut = act;
+  return rc == 0 && cc == 0u;
+}
+
+int ehciExtBulkXferLocked(ExtUsbDev &d, uint8_t epAddr, uint16_t mps,
+                          uint8_t &tog, uint32_t bufOff, uint32_t len,
+                          uint32_t timeoutMs, uint32_t *actualOut) {
+  if (!gHighSpeed || !gEhci1 || !gDmaVirt || len > 32768u) return 22;
+  const uint8_t epNum = epAddr & 0x0fu;
+  const bool dirIn = (epAddr & 0x80u) != 0u;
+  if (mps == 0u) mps = (d.speed == 2u) ? 512u : 64u;
+  auto *qh = reinterpret_cast<EhciQh *>(gDmaVirt + kOffEhciQhWork);
+  auto *q0 = reinterpret_cast<EhciQtd *>(gDmaVirt + kOffEhciQtd0);
+  auto *q1 = reinterpret_cast<EhciQtd *>(gDmaVirt + kOffEhciQtd1);
+
+  // Split len across up to 2 qTDs (each max 16 KiB <= 4 page crossings; 16 KiB is even packet count for all MPS)
+  const uint32_t l0 = (len > 16384u) ? 16384u : len;
+  const uint32_t l1 = len - l0;
+  const uint32_t dt = tog ? (1u << 31) : 0u;
+  const uint32_t dirBit = dirIn ? (1u << 8) : 0u;
+  q0->nextQtd    = (l1 > 0u) ? (gDmaPhysBase + kOffEhciQtd1) : 1u;
+  q0->altNextQtd = 1u;
+  q0->token      = dt | (l0 << 16) | (3u << 10) | dirBit | 0x80u;
+  ehciFillQtdBufs(q0, gDmaPhysBase + bufOff, l0);
+  EhciQtd *qLast = q0;
+  if (l1 > 0u) {
+    q1->nextQtd    = 1u;
+    q1->altNextQtd = 1u;
+    q1->token      = dt | (l1 << 16) | (3u << 10) | dirBit | 0x80u;
+    ehciFillQtdBufs(q1, gDmaPhysBase + bufOff + l0, l1);
+    qLast = q1;
+  }
+  if (len > 0u) dmaCleanInv(gDmaVirt + bufOff, len);
+  qh->horizLink  = (gDmaPhysBase + kOffEhciQhHead) | 2u;
+  qh->epChar     = (static_cast<uint32_t>(mps) << 16) | (1u << 14) |
+                   (static_cast<uint32_t>(d.speed & 3u) << 12) |
+                   (static_cast<uint32_t>(epNum) << 8) | (d.addr & 0x7fu);
+  qh->epCap      = (1u << 30) | ((d.speed != 2u) ? ((static_cast<uint32_t>(d.ttPort) << 23) | (static_cast<uint32_t>(d.ttAddr) << 16)) : 0u);
+  qh->currQtd    = 0u;
+  qh->nextQtd    = gDmaPhysBase + kOffEhciQtd0;
+  qh->altNextQtd = 1u;
+  qh->token      = 0u;
+
+  ehciRunQhLocked(qh, qLast, timeoutMs);
+  dmaCleanInv(q0, sizeof(EhciQtd));
+  if (l1 > 0u) dmaCleanInv(q1, sizeof(EhciQtd));
+  const bool retired0 = ((q0->token & 0x80u) == 0u);
+  const bool retiredLast = ((qLast->token & 0x80u) == 0u);
+  const uint32_t rem0 = (q0->token >> 16) & 0x7fffu;
+  const uint32_t rem1 = (l1 > 0u) ? ((q1->token >> 16) & 0x7fffu) : 0u;
+  const uint32_t act0 = (retired0 && rem0 <= l0) ? (l0 - rem0) : 0u;
+  const uint32_t act1 = (l1 > 0u && retiredLast && rem1 <= l1) ? (l1 - rem1) : 0u;
+  const uint32_t actual = act0 + act1;
+  const bool shortOk = (l1 > 0u && retired0 && !retiredLast && (q0->token & 0xfcu) == 0u && act0 < l0);
+  if (retiredLast || shortOk || (retired0 && act0 > 0u)) {
+    tog = static_cast<uint8_t>((qh->token >> 31) & 1u);
+  }
+  if (dirIn && actual > 0u) dmaCleanInv(gDmaVirt + bufOff, actual);
+  if (actualOut) *actualOut = actual;
+  if ((retiredLast && (qLast->token & 0xfcu) == 0u) || shortOk) return 0;
+  if (!retiredLast && (qLast->token & 0x7cu) == 0u) return 35;
+  return 5;
+}
+
+bool ehciExtBotCmdLocked(ExtUsbDev &d, const uint8_t *cdb, uint8_t cdbLen,
+                         void *data, uint32_t dataLen, bool dirIn) {
+  if (!d.isBot || !d.botInEp || !d.botOutEp || dataLen > 32768u) return false;
+  uint8_t *cbw = gDmaVirt + kOffEhciExtCbw;
+  memset(cbw, 0, 32u);
+  const uint32_t sig = 0x43425355u, tag = ++d.cbwTag;
+  memcpy(cbw + 0, &sig, 4);
+  memcpy(cbw + 4, &tag, 4);
+  memcpy(cbw + 8, &dataLen, 4);
+  cbw[12] = dirIn ? 0x80u : 0x00u;
+  cbw[14] = cdbLen;
+  memcpy(cbw + 15, cdb, cdbLen);
+  uint32_t act = 0u;
+  if (ehciExtBulkXferLocked(d, d.botOutEp, d.botOutMps, d.botOutTog, kOffEhciExtCbw, 31u, 1500u, &act) != 0) {
+    return false;
+  }
+  if (dataLen > 0u) {
+    uint8_t *db = gDmaVirt + kOffEhciExtBuf;
+    if (!dirIn && data) memcpy(db, data, dataLen);
+    uint8_t ep = dirIn ? d.botInEp : d.botOutEp;
+    uint16_t mps = dirIn ? d.botInMps : d.botOutMps;
+    uint8_t &tog = dirIn ? d.botInTog : d.botOutTog;
+    if (ehciExtBulkXferLocked(d, ep, mps, tog, kOffEhciExtBuf, dataLen, 2500u, &act) != 0) return false;
+    if (dirIn && data) memcpy(data, db, dataLen);
+  }
+  memset(gDmaVirt + kOffEhciExtCsw, 0, 32u);
+  if (ehciExtBulkXferLocked(d, d.botInEp, d.botInMps, d.botInTog, kOffEhciExtCsw, 13u, 1500u, &act) != 0) {
+    return false;
+  }
+  uint32_t cswSig = 0u;
+  memcpy(&cswSig, gDmaVirt + kOffEhciExtCsw, 4);
+  return cswSig == 0x53425355u && gDmaVirt[kOffEhciExtCsw + 12u] == 0u;
+}
+
+int ehciExtBlockIo(void *ctx, uint64_t lba, uint32_t count, void *buf, bool isWrite) {
+  uintptr_t slot = reinterpret_cast<uintptr_t>(ctx);
+  if (!gMutex || !buf || !count || slot >= kMaxExtDevs) return -1;
+  IOLockLock(gMutex);
+  ExtUsbDev &d = gExtDevs[slot];
+  if (!gHighSpeed || !d.present || !d.isBot || !d.mscBlocks || !d.mscBlkBytes ||
+      lba >= d.mscBlocks || count > d.mscBlocks - lba || lba > 0xffffffffULL) {
+    IOLockUnlock(gMutex);
+    return -1;
+  }
+  uint8_t *p = static_cast<uint8_t *>(buf);
+  while (count > 0u) {
+    const uint32_t maxSec = 32768u / d.mscBlkBytes;
+    const uint32_t step = (count > maxSec) ? maxSec : count;
+    const uint32_t bytes = step * d.mscBlkBytes;
+    const uint32_t lba32 = static_cast<uint32_t>(lba);
+    uint8_t cdb[10] = {
+      static_cast<uint8_t>(isWrite ? 0x2au : 0x28u), 0u,
+      static_cast<uint8_t>(lba32 >> 24), static_cast<uint8_t>(lba32 >> 16),
+      static_cast<uint8_t>(lba32 >> 8),  static_cast<uint8_t>(lba32),
+      0u, static_cast<uint8_t>(step >> 8), static_cast<uint8_t>(step), 0u
+    };
+    if (!ehciExtBotCmdLocked(d, cdb, 10u, p, bytes, !isWrite)) {
+      IOLockUnlock(gMutex);
+      return -1;
+    }
+    lba += step; p += bytes; count -= step;
+  }
+  IOLockUnlock(gMutex);
+  return 0;
+}
+
+// Polls FS/LS Split Interrupt IN (releasing gMutex across IOSleep(1..2) for zero Wi-Fi/BT jitter) or HS Interrupt IN.
+bool ehciExtIntInLocked(ExtUsbDev &d, uint8_t epAddr, uint16_t mps,
+                        uint8_t &tog, uint8_t *out, uint8_t wantLen, uint8_t *actOut) {
+  if (actOut) *actOut = 0u;
+  if (!gHighSpeed || !gEhci1 || !gDmaVirt || wantLen == 0u || wantLen > 64u) return false;
+  if (d.speed != 2u) {
+    ehciEnsurePeriodicLocked();
+    auto *fl = reinterpret_cast<volatile uint32_t *>(gDmaVirt + kOffEhciPeriodic);
+    const uint32_t fr = (rd32(gEhci1, gEhciOp + 0x0cu) >> 3) & 1023u;
+    const uint32_t slot = (fr + 1u) & 1023u;
+    if (fl[slot] != 1u) return false; // yield cleanly to active SCO iTD
+    auto *qh = reinterpret_cast<EhciQh *>(gDmaVirt + kOffEhciExtIntQh);
+    auto *td = reinterpret_cast<EhciQtd *>(gDmaVirt + kOffEhciExtIntTd);
+    memset(gDmaVirt + kOffEhciExtHid, 0, 64u);
+    dmaCleanInv(gDmaVirt + kOffEhciExtHid, 64u);
+    td->nextQtd = 1u; td->altNextQtd = 1u;
+    td->token = (tog ? (1u << 31) : 0u) | (static_cast<uint32_t>(wantLen) << 16) | (3u << 10) | (1u << 8) | 0x80u;
+    ehciFillQtdBufs(td, gDmaPhysBase + kOffEhciExtHid, wantLen);
+    qh->horizLink = 1u;
+    qh->epChar = (static_cast<uint32_t>(mps ? mps : 8u) << 16) | (1u << 14) |
+                 (static_cast<uint32_t>(d.speed & 3u) << 12) |
+                 (static_cast<uint32_t>(epAddr & 0x0fu) << 8) | (d.addr & 0x7fu);
+    // EHCI 1.0 §4.12 Split Interrupt IN: S-mask=0x01 (uF0), C-mask=0x1c (uF2..4)
+    qh->epCap = (1u << 30) | (static_cast<uint32_t>(d.ttPort) << 23) | (static_cast<uint32_t>(d.ttAddr) << 16) |
+                (0x1cu << 8) | 0x01u;
+    qh->currQtd = 0u; qh->nextQtd = gDmaPhysBase + kOffEhciExtIntTd; qh->altNextQtd = 1u; qh->token = 0u;
+    dmaCleanInv(td, sizeof(EhciQtd));
+    dmaCleanInv(qh, sizeof(EhciQh));
+    const uint32_t cmd = rd32(gEhci1, gEhciOp + 0x00u);
+    const bool turnedOnPse = ((cmd & (1u << 4)) == 0u);
+    if (turnedOnPse) wr32(gEhci1, gEhciOp + 0x00u, cmd | (1u << 4));
+    fl[slot] = (gDmaPhysBase + kOffEhciExtIntQh) | 2u;
+    dmaCleanInv(const_cast<uint32_t *>(&fl[slot]), 4u);
+    IOLockUnlock(gMutex);
+    bool done = false;
+    for (int i = 0; i < 4; ++i) {
+      IOSleep(1);
+      dmaCleanInv(td, sizeof(EhciQtd));
+      if ((td->token & 0x80u) == 0u) { done = true; break; }
+    }
+    IOLockLock(gMutex);
+    if (!gHighSpeed || !gEhci1) return false;
+    if (fl[slot] == ((gDmaPhysBase + kOffEhciExtIntQh) | 2u)) {
+      fl[slot] = 1u;
+      dmaCleanInv(const_cast<uint32_t *>(&fl[slot]), 4u);
+    }
+    if (turnedOnPse && gScoAlt == 0u) wr32(gEhci1, gEhciOp + 0x00u, rd32(gEhci1, gEhciOp + 0x00u) & ~(1u << 4));
+    if (!done) return false;
+    dmaCleanInv(qh, sizeof(EhciQh));
+    tog = static_cast<uint8_t>((qh->token >> 31) & 1u);
+    if ((td->token & 0xfcu) != 0u) return false;
+    uint32_t rem = (td->token >> 16) & 0x7fffu;
+    uint8_t act = (rem <= wantLen) ? static_cast<uint8_t>(wantLen - rem) : 0u;
+    if (act > 0u) { dmaCleanInv(gDmaVirt + kOffEhciExtHid, act); memcpy(out, gDmaVirt + kOffEhciExtHid, act); }
+    if (actOut) *actOut = act;
+    return act > 0u;
+  }
+  uint32_t act = 0u;
+  int rc = ehciExtBulkXferLocked(d, epAddr, mps, tog, kOffEhciExtHid, wantLen, 4u, &act);
+  if (rc == 0 && act > 0u) {
+    uint8_t n = (act > wantLen) ? wantLen : static_cast<uint8_t>(act);
+    memcpy(out, gDmaVirt + kOffEhciExtHid, n);
+    if (actOut) *actOut = n;
+    return true;
+  }
+  return false;
+}
+
+void ehciExtPollHidLocked(ExtUsbDev &d) {
+  if (d.kbdEp) {
+    uint8_t raw[64] = {}, act = 0u;
+    uint8_t rlen = (d.kbdMps > 64u) ? 64u : static_cast<uint8_t>(d.kbdMps ? d.kbdMps : 8u);
+    if (ehciExtIntInLocked(d, d.kbdEp, d.kbdMps, d.kbdTog, raw, rlen, &act) &&
+        act >= 8u && memcmp(raw, d.kbdLast, 8) != 0) {
+      memcpy(d.kbdLast, raw, 8);
+      uint8_t rep[9]; rep[0] = 1u; memcpy(rep + 1, raw, 8);
+      firefly_hid_inject_report(rep, sizeof(rep));
+      ++d.hidReports;
+    }
+  }
+  if (d.mouseEp) {
+    uint8_t raw[64] = {}, act = 0u;
+    uint8_t rlen = (d.mouseMps > 64u) ? 64u : static_cast<uint8_t>(d.mouseMps ? d.mouseMps : 8u);
+    if (ehciExtIntInLocked(d, d.mouseEp, d.mouseMps, d.mouseTog, raw, rlen, &act) && act >= 3u) {
+      uint8_t btns = 0u, dx = 0u, dy = 0u, wh = 0u;
+      if (act == 7u && raw[0] == 0x01u) {
+        btns = static_cast<uint8_t>(raw[1] & 0x07u);
+        int16_t dx12 = static_cast<int16_t>(raw[2] | ((raw[3] & 0x0fu) << 8));
+        if (dx12 & 0x0800) dx12 = static_cast<int16_t>(dx12 | 0xf000);
+        int16_t dy12 = static_cast<int16_t>((raw[3] >> 4) | (raw[4] << 4));
+        if (dy12 & 0x0800) dy12 = static_cast<int16_t>(dy12 | 0xf000);
+        if (dx12 > 127) dx12 = 127; else if (dx12 < -127) dx12 = -127;
+        if (dy12 > 127) dy12 = 127; else if (dy12 < -127) dy12 = -127;
+        dx = static_cast<uint8_t>(static_cast<int8_t>(dx12));
+        dy = static_cast<uint8_t>(static_cast<int8_t>(dy12));
+        wh = raw[5];
+      } else if (!d.mouseBootOk && act >= 5u && raw[0] >= 1u && raw[0] <= 4u) {
+        btns = static_cast<uint8_t>(raw[1] & 0x07u); dx = raw[2]; dy = raw[3]; wh = raw[4];
+      } else {
+        btns = static_cast<uint8_t>(raw[0] & 0x07u); dx = raw[1]; dy = raw[2]; wh = (act >= 4u) ? raw[3] : 0u;
+      }
+      if (btns != d.mouseLastBtn || dx != 0u || dy != 0u || wh != 0u) {
+        d.mouseLastBtn = btns;
+        uint8_t rep[5] = { 2u, btns, dx, dy, wh };
+        firefly_hid_inject_report(rep, sizeof(rep));
+        ++d.hidReports;
+      }
+    }
+  }
+}
+
+void ehciExtEnumLeafLocked(uint32_t slot, uint8_t hubSlot, uint8_t port,
+                           uint8_t speed, uint8_t ttAddr, uint8_t ttPort,
+                           uint8_t mps0, const uint8_t d18[18]) {
+  ExtUsbDev &d = gExtDevs[slot];
+  memset(&d, 0, sizeof(d));
+  d.present    = true;
+  d.hubSlot    = hubSlot;
+  d.parentPort = port;
+  d.addr       = static_cast<uint8_t>(8u + slot);
+  d.speed      = speed;
+  d.ttAddr     = ttAddr;
+  d.ttPort     = ttPort;
+  d.mps0       = mps0 ? mps0 : 8u;
+  d.devClass   = d18[4];
+  d.vid        = static_cast<uint16_t>(d18[8] | (d18[9] << 8));
+  d.pid        = static_cast<uint16_t>(d18[10] | (d18[11] << 8));
+
+  uint8_t cfg[512] = {};
+  uint16_t act = 0u;
+  if (extCtrl8(d.addr, d.mps0, d.speed, d.ttAddr, d.ttPort, 0x80u, 0x06u, 0x0200u, 0u, cfg, 9u, &act) && act >= 9u) {
+    uint16_t tot = static_cast<uint16_t>(cfg[2] | (cfg[3] << 8));
+    if (tot > sizeof(cfg)) tot = sizeof(cfg);
+    if (extCtrl8(d.addr, d.mps0, d.speed, d.ttAddr, d.ttPort, 0x80u, 0x06u, 0x0200u, 0u, cfg, tot, &act) && act >= 9u) {
+      tot = act;
+      uint8_t cfgVal = cfg[5] ? cfg[5] : 1u;
+      bool inBot = false, foundBot = false;
+      uint8_t curHidProto = 0u, curIf = 0u, kbdIf = 0xffu, mouseIf = 0xffu;
+      for (uint16_t o = 0; o + 2 <= tot; ) {
+        uint8_t bl = cfg[o], bt = cfg[o + 1];
+        if (bl < 2 || o + bl > tot) break;
+        if (bt == 0x04u && bl >= 9) {
+          if (!d.ifClass) d.ifClass = cfg[o + 5];
+          curIf = cfg[o + 2];
+          inBot = (!foundBot && cfg[o + 5] == 0x08u && cfg[o + 6] == 0x06u && cfg[o + 7] == 0x50u);
+          curHidProto = (cfg[o + 5] == 0x03u && (cfg[o + 7] == 0x01u || cfg[o + 7] == 0x02u)) ? cfg[o + 7] : 0u;
+        } else if (bt == 0x05u && bl >= 7) {
+          uint8_t ea = cfg[o + 2], attr = cfg[o + 3] & 3u;
+          uint16_t mps = static_cast<uint16_t>(cfg[o + 4] | (cfg[o + 5] << 8));
+          if (inBot && attr == 2u) {
+            if ((ea & 0x80u) != 0u) { if (!d.botInEp) { d.botInEp = ea; d.botInMps = mps ? mps : 512u; } }
+            else { if (!d.botOutEp) { d.botOutEp = ea; d.botOutMps = mps ? mps : 512u; } }
+            if (d.botInEp && d.botOutEp) foundBot = true;
+          } else if (curHidProto != 0u && attr == 3u && (ea & 0x80u) != 0u) {
+            if (curHidProto == 1u && !d.kbdEp) { d.kbdEp = ea; d.kbdMps = mps ? mps : 8u; kbdIf = curIf; }
+            else if (curHidProto == 2u && !d.mouseEp) { d.mouseEp = ea; d.mouseMps = mps ? mps : 8u; mouseIf = curIf; }
+            curHidProto = 0u;
+          }
+        }
+        o += bl;
+      }
+      if (foundBot || d.kbdEp || d.mouseEp) {
+        (void)extCtrl8(d.addr, d.mps0, d.speed, d.ttAddr, d.ttPort, 0x00u, 0x09u, cfgVal, 0u, nullptr, 0u);
+        IOSleep(15);
+      }
+      if (foundBot) {
+        d.isBot = true;
+        uint8_t buf[36] = {};
+        uint8_t cdb[10] = {};
+        cdb[0] = 0x12u; cdb[4] = 36u;
+        if (ehciExtBotCmdLocked(d, cdb, 6u, buf, 36u, true)) {
+          memcpy(d.product, buf + 16, 16); d.product[16] = 0;
+          for (int k = 15; k >= 0 && (d.product[k] == ' ' || d.product[k] == 0); --k) d.product[k] = 0;
+        }
+        cdb[0] = 0x00u; cdb[4] = 0u;
+        for (int r = 0; r < 6; ++r) {
+          if (ehciExtBotCmdLocked(d, cdb, 6u, nullptr, 0u, false)) break;
+          uint8_t sc[6] = {}; sc[0] = 0x03u; sc[4] = 18u;
+          (void)ehciExtBotCmdLocked(d, sc, 6u, buf, 18u, true);
+          IOSleep(25);
+        }
+        cdb[0] = 0x25u; cdb[4] = 0u;
+        if (ehciExtBotCmdLocked(d, cdb, 10u, buf, 8u, true)) {
+          uint32_t lastLba = (static_cast<uint32_t>(buf[0]) << 24) | (static_cast<uint32_t>(buf[1]) << 16) |
+                             (static_cast<uint32_t>(buf[2]) << 8) | static_cast<uint32_t>(buf[3]);
+          uint32_t blkSz = (static_cast<uint32_t>(buf[4]) << 24) | (static_cast<uint32_t>(buf[5]) << 16) |
+                           (static_cast<uint32_t>(buf[6]) << 8) | static_cast<uint32_t>(buf[7]);
+          if (blkSz >= 512u && blkSz <= 4096u) {
+            d.mscBlkBytes = blkSz;
+            d.mscBlocks = static_cast<uint64_t>(lastLba) + 1ULL;
+          }
+        }
+      }
+      if (d.kbdEp && kbdIf != 0xffu) {
+        (void)extCtrl8(d.addr, d.mps0, d.speed, d.ttAddr, d.ttPort, 0x21u, 0x0bu, 0u, kbdIf, nullptr, 0u);
+        (void)extCtrl8(d.addr, d.mps0, d.speed, d.ttAddr, d.ttPort, 0x21u, 0x0au, 0u, kbdIf, nullptr, 0u);
+      }
+      if (d.mouseEp && mouseIf != 0xffu) {
+        d.mouseBootOk = extCtrl8(d.addr, d.mps0, d.speed, d.ttAddr, d.ttPort, 0x21u, 0x0bu, 0u, mouseIf, nullptr, 0u);
+        (void)extCtrl8(d.addr, d.mps0, d.speed, d.ttAddr, d.ttPort, 0x21u, 0x0au, 0u, mouseIf, nullptr, 0u);
+      }
+    }
+  }
+  printf(kExtStrDevLog,
+         d.addr, (hubSlot == 0xffu) ? 2u : gExtHubs[hubSlot].addr, port, d.speed,
+         d.vid, d.pid, d.devClass, d.ifClass, d.isBot ? 1 : 0,
+         static_cast<unsigned long long>(d.mscBlocks), d.kbdEp, d.mouseEp);
+}
+
+int findFreeExtDevSlotLocked() {
+  for (uint32_t i = 0; i < kMaxExtDevs; ++i) {
+    if (!gExtDevs[i].present) return static_cast<int>(i);
+  }
+  return -1;
+}
+
+int findExtDevSlotLocked(uint8_t hubSlot, uint8_t port) {
+  for (uint32_t i = 0; i < kMaxExtDevs; ++i) {
+    if (gExtDevs[i].present && gExtDevs[i].hubSlot == hubSlot && gExtDevs[i].parentPort == port) {
+      return static_cast<int>(i);
+    }
+  }
+  return -1;
+}
+
+void ehciExtDetachSlotLocked(uint32_t idx, void **toDetachH, uint32_t &detachCnt) {
+  if (gExtDevs[idx].blkHandle) {
+    toDetachH[detachCnt++] = gExtDevs[idx].blkHandle;
+    gExtDevs[idx].blkHandle = nullptr;
+  }
+  gExtDevs[idx].present = false;
+}
+
+struct ExtAttachQueue {
+  uint32_t cnt;
+  uint32_t slot[kMaxExtDevs];
+  uint32_t blk[kMaxExtDevs];
+  uint64_t blks[kMaxExtDevs];
+  char     name[kMaxExtDevs][24];
+};
+
+// Shared reset+enumerate path for both onboard Terminus Hub (hubSlot=0xff, addr=2) and nested Hub (addr=5..7).
+void ehciExtScanPortLocked(uint8_t hubSlot, uint8_t hubAddr, uint8_t hubMps, uint8_t hubSpd,
+                           uint8_t hubTtA, uint8_t hubTtP, uint8_t port,
+                           ExtAttachQueue &aq, void **toDetachH, uint32_t &detachCnt) {
+  uint8_t pst[4] = {};
+  if (!extCtrl8(hubAddr, hubMps, hubSpd, hubTtA, hubTtP, 0xa3u, 0x00u, 0u, port, pst, 4u)) {
+    if (hubSlot == 0xffu) gExtTermErr[port - 2u] = 1u;
+    return;
+  }
+  uint16_t st = static_cast<uint16_t>(pst[0] | (pst[1] << 8));
+  uint16_t ch = static_cast<uint16_t>(pst[2] | (pst[3] << 8));
+  if (hubSlot == 0xffu) gExtRawTermPs[port - 2u] = st;
+  if (ch & 1u) (void)extCtrl8(hubAddr, hubMps, hubSpd, hubTtA, hubTtP, 0x23u, 0x01u, 16u, port, nullptr, 0u);
+  const bool conn = (st & 1u) != 0u;
+  const bool isTerm = (hubSlot == 0xffu);
+  const uint8_t hi = isTerm ? static_cast<uint8_t>(port - 2u) : 0u;
+  const int leaf = findExtDevSlotLocked(hubSlot, port);
+  if (conn && (!isTerm || !gExtHubs[hi].present) && leaf < 0) {
+    uint8_t err = 2u;
+    if (extCtrl8(hubAddr, hubMps, hubSpd, hubTtA, hubTtP, 0x23u, 0x03u, 4u, port, nullptr, 0u)) {
+      IOSleep(60);
+      (void)extCtrl8(hubAddr, hubMps, hubSpd, hubTtA, hubTtP, 0x23u, 0x01u, 20u, port, nullptr, 0u);
+      IOSleep(25);
+      err = 3u;
+      if (extCtrl8(hubAddr, hubMps, hubSpd, hubTtA, hubTtP, 0xa3u, 0x00u, 0u, port, pst, 4u) && ((pst[0] & 3u) == 3u)) {
+        st = static_cast<uint16_t>(pst[0] | (pst[1] << 8));
+        if (isTerm) gExtRawTermPs[hi] = st;
+        const uint8_t spd = (st & 0x0400u) ? 2u : ((st & 0x0200u) ? 1u : 0u);
+        const uint8_t ttA = (spd == 2u) ? 0u : ((hubSpd == 2u) ? hubAddr : 2u);
+        const uint8_t ttP = (spd == 2u) ? 0u : ((hubSpd == 2u) ? port : gExtHubs[hubSlot].parentPort);
+        uint8_t d18[18] = {}; uint16_t act = 0u;
+        err = 4u;
+        if (extCtrl8(0u, (spd == 1u) ? 8u : 64u, spd, ttA, ttP, 0x80u, 0x06u, 0x0100u, 0u, d18, 8u, &act) && act >= 8u) {
+          const uint8_t mps0 = d18[7] ? d18[7] : 8u;
+          err = 5u;
+          if (isTerm && d18[4] == 0x09u) {
+            const uint8_t hAddr = static_cast<uint8_t>(5u + hi);
+            if (extCtrl8(0u, mps0, spd, ttA, ttP, 0x00u, 0x05u, hAddr, 0u, nullptr, 0u)) {
+              IOSleep(15);
+              err = 6u;
+              if (extCtrl8(hAddr, mps0, spd, ttA, ttP, 0x80u, 0x06u, 0x0100u, 0u, d18, 18u, &act) && act >= 18u) {
+                (void)extCtrl8(hAddr, mps0, spd, ttA, ttP, 0x00u, 0x09u, 1u, 0u, nullptr, 0u);
+                uint8_t hd[9] = {}; uint8_t np = 4u;
+                if (extCtrl8(hAddr, mps0, spd, ttA, ttP, 0xa0u, 0x06u, 0x2900u, 0u, hd, 9u, &act) && act >= 3u && hd[2] > 0u) {
+                  np = (hd[2] > 7u) ? 7u : hd[2];
+                }
+                for (uint8_t hp = 1u; hp <= np; ++hp) {
+                  (void)extCtrl8(hAddr, mps0, spd, ttA, ttP, 0x23u, 0x03u, 8u, hp, nullptr, 0u);
+                }
+                IOSleep(120);
+                ExtHub &h = gExtHubs[hi];
+                h.present = true; h.parentPort = port; h.addr = hAddr; h.speed = spd;
+                h.mps0 = mps0; h.nPorts = np;
+                h.vid = static_cast<uint16_t>(d18[8] | (d18[9] << 8));
+                h.pid = static_cast<uint16_t>(d18[10] | (d18[11] << 8));
+                err = 0u;
+                printf(kExtStrHubLog, port, h.vid, h.pid, hAddr, spd, np);
+              }
+            }
+          } else {
+            const int sl = findFreeExtDevSlotLocked();
+            if (sl >= 0) {
+              const uint8_t lAddr = static_cast<uint8_t>(8u + sl);
+              if (extCtrl8(0u, mps0, spd, ttA, ttP, 0x00u, 0x05u, lAddr, 0u, nullptr, 0u)) {
+                IOSleep(15);
+                err = 6u;
+                if (extCtrl8(lAddr, mps0, spd, ttA, ttP, 0x80u, 0x06u, 0x0100u, 0u, d18, 18u, &act) && act >= 18u) {
+                  ehciExtEnumLeafLocked(static_cast<uint32_t>(sl), hubSlot, port, spd, ttA, ttP, mps0, d18);
+                  err = 0u;
+                  if (gExtDevs[sl].isBot && gExtDevs[sl].mscBlocks > 0u) {
+                    const uint32_t idx = aq.cnt++;
+                    aq.slot[idx] = static_cast<uint32_t>(sl);
+                    aq.blk[idx] = gExtDevs[sl].mscBlkBytes;
+                    aq.blks[idx] = gExtDevs[sl].mscBlocks;
+                    strlcpy(aq.name[idx], gExtDevs[sl].product[0] ? gExtDevs[sl].product : kExtStrStor, sizeof(aq.name[0]));
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+    if (isTerm) gExtTermErr[hi] = err;
+  } else if (!conn) {
+    if (isTerm) {
+      gExtTermErr[hi] = 0u;
+      if (gExtHubs[hi].present) {
+        gExtHubs[hi].present = false;
+        for (uint32_t i = 0; i < kMaxExtDevs; ++i) {
+          if (gExtDevs[i].present && gExtDevs[i].hubSlot == hi) ehciExtDetachSlotLocked(i, toDetachH, detachCnt);
+        }
+      }
+    }
+    if (leaf >= 0) ehciExtDetachSlotLocked(static_cast<uint32_t>(leaf), toDetachH, detachCnt);
+  }
+}
+
+void ehci1ExtThreadMain(void *, wait_result_t) {
+  IOSleep(1000);
+  uint32_t scanMs = 2000u;
+  for (;;) {
+    bool anyHid = false;
+    bool scanNow = (scanMs >= 2000u);
+    if (scanNow) scanMs = 0u;
+    void *toDetachH[kMaxExtDevs] = {};
+    uint32_t detachCnt = 0u;
+    ExtAttachQueue aq = {};
+
+    if (!gMutex) { IOSleep(250); continue; }
+    IOLockLock(gMutex);
+    if (!gHighSpeed || !gEhci1) {
+      for (uint32_t i = 0; i < kMaxExtDevs; ++i) ehciExtDetachSlotLocked(i, toDetachH, detachCnt);
+      for (uint32_t i = 0; i < kMaxExtHubs; ++i) gExtHubs[i].present = false;
+      IOLockUnlock(gMutex);
+      for (uint32_t i = 0; i < detachCnt; ++i) firefly_ext_block_detach(toDetachH[i]);
+      IOSleep(500);
+      continue;
+    }
+
+    if (scanNow) {
+      for (uint8_t p = 2u; p <= 4u; ++p) {
+        ehciExtScanPortLocked(0xffu, 2u, 64u, 2u, 0u, 0u, p, aq, toDetachH, detachCnt);
+      }
+      for (uint32_t hi = 0; hi < kMaxExtHubs; ++hi) {
+        if (!gExtHubs[hi].present) continue;
+        ExtHub &h = gExtHubs[hi];
+        const uint8_t hTtA = (h.speed == 2u) ? 0u : 2u;
+        const uint8_t hTtP = (h.speed == 2u) ? 0u : h.parentPort;
+        for (uint8_t dp = 1u; dp <= h.nPorts; ++dp) {
+          ehciExtScanPortLocked(static_cast<uint8_t>(hi), h.addr, h.mps0, h.speed, hTtA, hTtP, dp, aq, toDetachH, detachCnt);
+        }
+      }
+    }
+
+    for (uint32_t i = 0; i < kMaxExtDevs; ++i) {
+      if (gExtDevs[i].present && (gExtDevs[i].kbdEp || gExtDevs[i].mouseEp)) {
+        anyHid = true;
+        ehciExtPollHidLocked(gExtDevs[i]);
+      }
+    }
+    IOLockUnlock(gMutex);
+
+    for (uint32_t i = 0; i < detachCnt; ++i) firefly_ext_block_detach(toDetachH[i]);
+    for (uint32_t i = 0; i < aq.cnt; ++i) {
+      void *bh = firefly_ext_block_attach(aq.name[i], aq.blk[i], aq.blks[i], true, true,
+                                          ehciExtBlockIo, reinterpret_cast<void *>(static_cast<uintptr_t>(aq.slot[i])));
+      IOLockLock(gMutex);
+      if (gExtDevs[aq.slot[i]].present && !gExtDevs[aq.slot[i]].blkHandle) {
+        gExtDevs[aq.slot[i]].blkHandle = bh;
+        bh = nullptr;
+      }
+      IOLockUnlock(gMutex);
+      if (bh) firefly_ext_block_detach(bh);
+    }
+    const uint32_t dt = anyHid ? 16u : 250u;
+    IOSleep(dt);
+    scanMs += dt;
+  }
+}
+
+void ehciStartExtThreadIfNeeded() {
+  if (__atomic_exchange_n(&gExtThreadStarted, true, __ATOMIC_ACQ_REL)) return;
+  thread_t t = nullptr;
+  if (kernel_thread_start(ehci1ExtThreadMain, nullptr, &t) == KERN_SUCCESS && t) {
+    thread_deallocate(t);
+  }
 }
 
 __attribute__((noinline)) int ehciScoXferLocked(FireflyWlScoXferReq *req) {
@@ -1923,4 +2579,34 @@ extern "C" unsigned long firefly_wireless_format(char *buf, unsigned long cap) {
       gInfo.wl_xtal_cap, gInfo.wl_thermal_meter);
   if (n < 0) return 0u;
   return static_cast<unsigned long>(n) < cap ? static_cast<unsigned long>(n) : (cap - 1u);
+}
+
+extern "C" unsigned long firefly_ehci1_ext_format(char *buf, unsigned long cap) {
+  if (!buf || cap < 16u) return 0u;
+  unsigned long pos = 0u;
+  for (uint32_t i = 0; i < kMaxExtHubs && pos + 20u < cap; ++i) {
+    if (!gExtHubs[i].present) continue;
+    int m = snprintf(buf + pos, cap - pos, kExtStrHubFmt,
+                     pos ? kExtStrComma : kExtStrEmpty, gExtHubs[i].parentPort, gExtHubs[i].vid, gExtHubs[i].pid, gExtHubs[i].nPorts);
+    if (m > 0) pos += (static_cast<unsigned long>(m) < cap - pos) ? static_cast<unsigned long>(m) : (cap - pos - 1u);
+  }
+  for (uint32_t i = 0; i < kMaxExtDevs && pos + 24u < cap; ++i) {
+    if (!gExtDevs[i].present) continue;
+    const ExtUsbDev &d = gExtDevs[i];
+    int m = snprintf(buf + pos, cap - pos, kExtStrDevFmt,
+                     pos ? kExtStrComma : kExtStrEmpty, d.addr, d.vid, d.pid, d.ifClass ? d.ifClass : d.devClass, d.speed,
+                     d.isBot ? kExtStrMsc : kExtStrEmpty, (d.kbdEp || d.mouseEp) ? kExtStrHid : kExtStrEmpty);
+    if (m > 0) pos += (static_cast<unsigned long>(m) < cap - pos) ? static_cast<unsigned long>(m) : (cap - pos - 1u);
+  }
+  for (uint32_t i = 0; i < 3u && pos + 16u < cap; ++i) {
+    if (!gExtTermErr[i]) continue;
+    int m = snprintf(buf + pos, cap - pos, kExtStrFailFmt,
+                     pos ? kExtStrComma : kExtStrEmpty, i + 2u, gExtRawTermPs[i], gExtTermErr[i]);
+    if (m > 0) pos += (static_cast<unsigned long>(m) < cap - pos) ? static_cast<unsigned long>(m) : (cap - pos - 1u);
+  }
+  if (pos == 0u) {
+    int m = snprintf(buf, cap, kExtStrNone);
+    return (m > 0) ? static_cast<unsigned long>(m) : 0u;
+  }
+  return pos;
 }

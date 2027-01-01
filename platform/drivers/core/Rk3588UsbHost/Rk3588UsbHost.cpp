@@ -69,6 +69,7 @@ thread_t current_thread(void);
 }
 
 extern "C" size_t firefly_usb_format(char *buf, size_t cap);
+extern "C" unsigned long firefly_ehci1_ext_format(char *buf, unsigned long cap);
 extern "C" void firefly_hid_inject_report(const uint8_t *data, size_t len);
 typedef int (*FireflyExtBlockIoFn)(void *ctx, uint64_t lba, uint32_t count, void *buf, bool isWrite);
 extern "C" void *firefly_ext_block_attach(const char *productName, uint32_t blockBytes, uint64_t blockCount,
@@ -96,7 +97,7 @@ const char FF_KCONST kUsbStrSysctl[]   =
     "ehci0_ready=%u ehci0_handoffs=%u ohci0_ready=%u ohci0_rev=0x%x ehci1_companion_safe=%u "
     "ohci1_ready=%u ohci1_ctl=0x%x trb_rtt_ns=%u active_port=%u speed=%u vid=0x%04x pid=0x%04x "
     "class=0x%02x msc_blocks=%llu msc_block_bytes=%u ext_disk=%u hid_kbd=%u hid_mouse=%u hid_reports=%llu "
-    "ps=x0:%x,x1:%x,e0:%x,o0:%x,e1:%x,o1:%x product=%s";
+    "ps=x0:%x,x1:%x,e0:%x,o0:%x,e1:%x,o1:%x e1x=%s product=%s";
 
 const uint16_t FF_KCONST kUsb3Gates[13] = {
   512, 519, 567, 568, 569, 570, 594, 613, 616, 617, 686, 1234, 1237
@@ -1318,6 +1319,8 @@ extern "C" size_t firefly_usb_format(char *buf, size_t cap) {
   }
   uint32_t o0ps = gOhci0 ? rd32(gOhci0, 0x54u) : 0u;
   uint32_t o1ps = gOhci1 ? rd32(gOhci1, 0x54u) : 0u;
+  char e1x[88] = {};
+  (void)firefly_ehci1_ext_format(e1x, sizeof(e1x));
   int n = snprintf(buf, cap, kUsbStrSysctl,
       gCtrlMask,
       __atomic_load_n(&gXhciReady, __ATOMIC_RELAXED), gSnpsId, gHciVer, gCtxSize, gMaxPorts, gNoopDmaPasses,
@@ -1329,7 +1332,7 @@ extern "C" size_t firefly_usb_format(char *buf, size_t cap) {
       static_cast<unsigned long long>(gMscBlocks), gMscBlockSize,
       (gUsbBlockHandle || gTestExtDiskHandle) ? 1u : 0u,
       gHidKbdDci, gHidMouseDci, static_cast<unsigned long long>(gHidReports),
-      x0ps, x1ps, e0ps, o0ps, e1ps, o1ps,
+      x0ps, x1ps, e0ps, o0ps, e1ps, o1ps, e1x,
       gProductStr);
   if (n < 0) return 0;
   return static_cast<size_t>(n) < cap ? static_cast<size_t>(n) : (cap - 1);
