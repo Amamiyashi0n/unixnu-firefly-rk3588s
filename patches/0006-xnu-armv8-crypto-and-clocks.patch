@@ -40,10 +40,10 @@ index 591ab6c..20ca123 100644
  
  	*commpage_bits |= bits;
 diff --git a/pexpert/arm/pe_identify_machine.c b/pexpert/arm/pe_identify_machine.c
-index 937ce42..35450dd 100644
+index 937ce42..41e5c61 100644
 --- a/pexpert/arm/pe_identify_machine.c
 +++ b/pexpert/arm/pe_identify_machine.c
-@@ -146,12 +146,27 @@ pe_identify_machine(boot_args * bootArgs)
+@@ -146,12 +146,32 @@ pe_identify_machine(boot_args * bootArgs)
  		}
  	}
  
@@ -59,6 +59,11 @@ index 937ce42..35450dd 100644
 +		gPEClockFrequencyInfo.bus_frequency_min_hz = 408000000ULL;
 +		gPEClockFrequencyInfo.bus_frequency_max_hz = 1800000000ULL;
 +		gPEClockFrequencyInfo.bus_clock_rate_hz = 1800000000U;
++	}
++	if (gPEClockFrequencyInfo.mem_frequency_hz == 0) {
++		gPEClockFrequencyInfo.mem_frequency_hz = 2112000000ULL;
++		gPEClockFrequencyInfo.mem_frequency_min_hz = 528000000ULL;
++		gPEClockFrequencyInfo.mem_frequency_max_hz = 2112000000ULL;
 +	}
 +#endif
 +

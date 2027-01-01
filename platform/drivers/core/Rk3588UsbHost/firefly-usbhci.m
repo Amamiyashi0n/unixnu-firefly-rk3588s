@@ -1065,11 +1065,15 @@ static void *btInReaderThread(void *arg) {
         }
 
         dispatch_sync(gCtrlQueue, ^{
+            uintptr_t expectedCm = 0;
+            pthread_mutex_lock(&gBtInflightMu);
+            expectedCm = gBtInflightMsg[ep];
+            pthread_mutex_unlock(&gBtInflightMu);
             IOUSBHostCIEndpointStateMachine *curSm = gEndpoints[epKey((uint32_t)baddr, ep)];
             if (curSm && curSm.endpointState == IOUSBHostCIEndpointStateActive) {
                 const IOUSBHostCIMessage *cm = curSm.currentTransferMessage;
                 NSError *err = nil;
-                if (cm) {
+                if (cm && expectedCm != 0 && (uintptr_t)cm == expectedCm) {
                     [curSm enqueueTransferCompletionForMessage:cm
                                                         status:IOUSBHostCIMessageStatusSuccess
                                                 transferLength:(uint32_t)got
@@ -1077,7 +1081,7 @@ static void *btInReaderThread(void *arg) {
                 }
             }
             pthread_mutex_lock(&gBtInflightMu);
-            gBtInflightMsg[ep] = 0;
+            if (expectedCm == 0 || gBtInflightMsg[ep] == expectedCm) gBtInflightMsg[ep] = 0;
             pthread_mutex_unlock(&gBtInflightMu);
         });
     }
@@ -1595,7 +1599,7 @@ static void startWakeKeeper(void) {
             } else if ((!gPort2EnumDone || gPortsPoweredMask != 0x3eu) && !port2WakeDone) {
                 if (tPort2Wait == 0) tPort2Wait = mach_absolute_time();
                 uint64_t p2Ms = (mach_absolute_time() - tPort2Wait) * tb.numer / tb.denom / 1000000ull;
-                if (p2Ms > 25000ull) {
+                if (p2Ms > 45000ull) {
                     port2WakeDone = YES;
                 } else if (kr != KERN_SUCCESS) {
                     usleep(50000);

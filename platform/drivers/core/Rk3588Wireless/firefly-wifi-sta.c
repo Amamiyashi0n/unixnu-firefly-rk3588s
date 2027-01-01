@@ -2042,7 +2042,6 @@ static void ensure_sc_wifi_service_registered(const char *ifname) {
              "-c 'Add :NetworkServices:%s:Proxies dict' "
              "-c 'Add :Sets:%s:Network:Service:%s dict' "
              "-c 'Add :Sets:%s:Network:Service:%s:__LINK__ string /NetworkServices/%s' "
-             "-c 'Add :Sets:%s:Network:Global:IPv4:ServiceOrder:0 string %s' "
              "%s >/dev/null 2>&1",
              FIREFLY_WIFI_SVC_UUID, FIREFLY_WIFI_SVC_UUID, FIREFLY_WIFI_SVC_UUID,
              FIREFLY_WIFI_SVC_UUID, FIREFLY_WIFI_SVC_UUID, FIREFLY_WIFI_SVC_UUID,
@@ -2051,7 +2050,7 @@ static void ensure_sc_wifi_service_registered(const char *ifname) {
              FIREFLY_WIFI_SVC_UUID,
              set_id, FIREFLY_WIFI_SVC_UUID,
              set_id, FIREFLY_WIFI_SVC_UUID, FIREFLY_WIFI_SVC_UUID,
-             set_id, FIREFLY_WIFI_SVC_UUID, plist);
+             plist);
     (void)system(reg_cmd);
   } else {
     char upd_cmd[512];
@@ -2063,6 +2062,28 @@ static void ensure_sc_wifi_service_registered(const char *ifname) {
              FIREFLY_WIFI_SVC_UUID, ifname, FIREFLY_WIFI_SVC_UUID, plist);
     (void)system(upd_cmd);
   }
+
+  // Deduplicate ServiceOrder entries for FIREFLY_WIFI_SVC_UUID (keep at most one entry)
+  char dedup_cmd[1024];
+  snprintf(dedup_cmd, sizeof(dedup_cmd),
+           "/bin/sh -c 'seen=0; i=0; "
+           "while v=$(/usr/libexec/PlistBuddy -c \"Print :Sets:%s:Network:Global:IPv4:ServiceOrder:$i\" %s 2>/dev/null); do "
+           "  if [ \"$v\" = \"%s\" ]; then "
+           "    if [ \"$seen\" -eq 1 ]; then "
+           "      /usr/libexec/PlistBuddy -c \"Delete :Sets:%s:Network:Global:IPv4:ServiceOrder:$i\" %s >/dev/null 2>&1 || break; "
+           "      continue; "
+           "    fi; "
+           "    seen=1; "
+           "  fi; "
+           "  i=$((i+1)); "
+           "done; "
+           "if [ \"$seen\" -eq 0 ]; then "
+           "  /usr/libexec/PlistBuddy -c \"Add :Sets:%s:Network:Global:IPv4:ServiceOrder:0 string %s\" %s >/dev/null 2>&1 || true; "
+           "fi'",
+           set_id, plist, FIREFLY_WIFI_SVC_UUID,
+           set_id, plist,
+           set_id, FIREFLY_WIFI_SVC_UUID, plist);
+  (void)system(dedup_cmd);
 }
 
 static bool eth_attach_if_needed(WifiStaCtx *s) {
@@ -3302,7 +3323,7 @@ static void *tx_worker_thread(void *arg) {
     while (!g_stop && (s->tx_paused || s->tx_tail == s->tx_head)) {
       struct timespec ts;
       clock_gettime(CLOCK_REALTIME, &ts);
-      ts.tv_nsec += 50000000L; // 50ms wakeup check for clean g_stop exit
+      ts.tv_nsec += 200000000L; // 200ms idle wakeup check (TX frames signal tx_cv immediately)
       if (ts.tv_nsec >= 1000000000L) { ts.tv_sec++; ts.tv_nsec -= 1000000000L; }
       pthread_cond_timedwait(&s->tx_cv, &s->tx_mu, &ts);
     }

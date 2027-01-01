@@ -775,73 +775,91 @@ int runMacDmaLoopback(FireflyGmacLoopReq *req) {
 
   uint32_t okFrames = 0u, totBytes = 0u, mism = 0u, crcAcc = 0u;
   const uint32_t span = (maxB - minB) + 1u;
+  constexpr uint32_t kBatchMax = 16u;
+  uint32_t batchLen[kBatchMax];
+  uint32_t batchIdx[kBatchMax];
   const uint64_t t0 = nowUs();
 
-  for (uint32_t f = 0; f < count; ++f) {
-    const uint32_t flen = minB + ((f * 37u) % span);
-    const uint32_t tidx = gNet.txHead;
-    EqosDesc *td = txDesc(tidx);
-    dmaCleanInv(td, kDescStride);
-    for (unsigned w = 0; (td->d3 & kTDES3_OWN) && w < 500u; ++w) {
-      IODelay(4);
+  for (uint32_t base = 0; base < count; ) {
+    const uint32_t rem = count - base;
+    const uint32_t batch = (rem > kBatchMax) ? kBatchMax : rem;
+    uint32_t submitted = 0u;
+
+    for (uint32_t k = 0; k < batch; ++k) {
+      const uint32_t f = base + k;
+      const uint32_t flen = minB + ((f * 37u) % span);
+      const uint32_t tidx = gNet.txHead;
+      EqosDesc *td = txDesc(tidx);
       dmaCleanInv(td, kDescStride);
-    }
-    if (td->d3 & kTDES3_OWN) { ++mism; break; }
+      for (unsigned w = 0; (td->d3 & kTDES3_OWN) && w < 500u; ++w) {
+        IODelay(2);
+        dmaCleanInv(td, kDescStride);
+      }
+      if (td->d3 & kTDES3_OWN) { ++mism; break; }
 
-    uint8_t *tbuf = txBufVirt(tidx);
-    // Valid Ethernet II + IPv4/UDP test header + xorshift32 deterministic payload
-    for (int m = 0; m < 6; ++m) {
-      tbuf[m] = gNet.mac[m];
-      tbuf[6 + m] = gNet.mac[m];
-    }
-    tbuf[12] = 0x08; tbuf[13] = 0x00;
-    uint32_t s = seed ^ (f * 0x9e3779b9u);
-    for (uint32_t i = 14; i < flen; ++i) {
-      s ^= s << 13; s ^= s >> 17; s ^= s << 5;
-      tbuf[i] = static_cast<uint8_t>(s & 0xffu);
-    }
-    crcAcc = crc32Update(crcAcc, tbuf, flen);
-    dmaCleanInv(tbuf, flen);
+      uint8_t *tbuf = txBufVirt(tidx);
+      for (int m = 0; m < 6; ++m) {
+        tbuf[m] = gNet.mac[m];
+        tbuf[6 + m] = gNet.mac[m];
+      }
+      tbuf[12] = 0x08; tbuf[13] = 0x00;
+      uint32_t s = seed ^ (f * 0x9e3779b9u);
+      for (uint32_t i = 14; i < flen; ++i) {
+        s ^= s << 13; s ^= s >> 17; s ^= s << 5;
+        tbuf[i] = static_cast<uint8_t>(s & 0xffu);
+      }
+      crcAcc = crc32Update(crcAcc, tbuf, flen);
+      dmaCleanInv(tbuf, flen);
 
-    td->d0 = txBufBus(tidx);
-    td->d1 = 0;
-    td->d2 = kTDES2_IOC | flen;
-    __asm__ volatile("dsb st" ::: "memory");
-    td->d3 = kTDES3_OWN | kTDES3_FD | kTDES3_LD | flen;
-    dmaCleanInv(td, kDescStride);
+      td->d0 = txBufBus(tidx);
+      td->d1 = 0;
+      td->d2 = kTDES2_IOC | flen;
+      __asm__ volatile("dsb st" ::: "memory");
+      td->d3 = kTDES3_OWN | kTDES3_FD | kTDES3_LD | flen;
+      dmaCleanInv(td, kDescStride);
 
-    gNet.txHead = (tidx + 1u) % kTxCount;
+      batchLen[submitted] = flen;
+      batchIdx[submitted] = tidx;
+      ++submitted;
+      gNet.txHead = (tidx + 1u) % kTxCount;
+    }
+
+    if (submitted == 0u) break;
     wr32(gNet.gmac, kDMA_CH0_TX_TAIL, gNet.txHead ? txDescBus(gNet.txHead) : txDescBus(kTxCount));
 
-    // Poll hardware RX descriptor completion
-    bool got = false;
-    for (unsigned w = 0; w < 2000u; ++w) {
-      EqosDesc *rd = rxDesc(gNet.rxCur);
-      dmaCleanInv(rd, kDescStride);
-      const uint32_t r3 = rd->d3;
-      if ((r3 & kRDES3_OWN) == 0u) {
-        uint32_t rxLen = r3 & kRDES3_LEN_MASK;
-        if (rxLen >= flen + 4u) rxLen -= 4u; // strip hardware FCS if present
-        uint8_t *rbuf = rxBufVirt(gNet.rxCur);
-        dmaCleanInv(rbuf, flen);
-        bool match = ((r3 & kRDES3_ES) == 0u) && (rxLen == flen) && (memcmp(rbuf, tbuf, flen) == 0);
-        armRxDesc(gNet.rxCur);
-        wr32(gNet.gmac, kDMA_CH0_RX_TAIL, rxDescBus(kRxCount));
-        gNet.rxCur = (gNet.rxCur + 1u) % kRxCount;
-        uint32_t sts = rd32(gNet.gmac, kDMA_CH0_STATUS);
-        if (sts & 0xffffu) wr32(gNet.gmac, kDMA_CH0_STATUS, sts & 0xffffu);
-        if (match) {
-          ++okFrames;
-          totBytes += flen;
-        } else {
-          ++mism;
+    for (uint32_t k = 0; k < submitted; ++k) {
+      const uint32_t flen = batchLen[k];
+      const uint8_t *tbuf = txBufVirt(batchIdx[k]);
+      bool got = false;
+      for (unsigned w = 0; w < 2000u; ++w) {
+        EqosDesc *rd = rxDesc(gNet.rxCur);
+        dmaCleanInv(rd, kDescStride);
+        const uint32_t r3 = rd->d3;
+        if ((r3 & kRDES3_OWN) == 0u) {
+          uint32_t rxLen = r3 & kRDES3_LEN_MASK;
+          if (rxLen >= flen + 4u) rxLen -= 4u; // strip hardware FCS if present
+          uint8_t *rbuf = rxBufVirt(gNet.rxCur);
+          dmaCleanInv(rbuf, flen);
+          bool match = ((r3 & kRDES3_ES) == 0u) && (rxLen == flen) && (memcmp(rbuf, tbuf, flen) == 0);
+          armRxDesc(gNet.rxCur);
+          wr32(gNet.gmac, kDMA_CH0_RX_TAIL, rxDescBus(kRxCount));
+          gNet.rxCur = (gNet.rxCur + 1u) % kRxCount;
+          if (match) {
+            ++okFrames;
+            totBytes += flen;
+          } else {
+            ++mism;
+          }
+          got = true;
+          break;
         }
-        got = true;
-        break;
+        IODelay(1);
       }
-      IODelay(2);
+      if (!got) ++mism;
     }
-    if (!got) ++mism;
+    uint32_t sts = rd32(gNet.gmac, kDMA_CH0_STATUS);
+    if (sts & 0xffffu) wr32(gNet.gmac, kDMA_CH0_STATUS, sts & 0xffffu);
+    base += batch;
   }
 
   uint64_t dt = nowUs() - t0;
