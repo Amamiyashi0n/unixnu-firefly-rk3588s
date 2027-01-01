@@ -373,6 +373,14 @@ static size_t popSynEvt(uint8_t *dst, size_t maxLen) {
 }
 
 static const char *kRetryCountPath = "/private/var/tmp/firefly-usbhci.retries";
+static volatile int gRetryUnlinked = 0;
+
+static void clearRetryFileIfHealthy(void) {
+    if (gEnumDone && gBtCmdCount >= 2 && gBtEvtCount >= 2 &&
+        __sync_val_compare_and_swap(&gRetryUnlinked, 0, 1) == 0) {
+        unlink(kRetryCountPath);
+    }
+}
 
 static void onSignal(int sig) {
     (void)sig;
@@ -417,7 +425,6 @@ static void logBtHex(const char *tag, int idx, const uint8_t *buf, size_t len) {
 
 static int btForwardHciCmd(const uint8_t *cmd, size_t len) {
     if (!cmd || len < 3 || len > 258) return -1;
-    markBtActivity();
     uint16_t opcode = (uint16_t)cmd[0] | ((uint16_t)cmd[1] << 8);
     int cidx = __sync_add_and_fetch(&gBtCmdCount, 1);
     logBtHex("HCI-CMD", cidx, cmd, len);
@@ -468,6 +475,10 @@ static int btForwardHciCmd(const uint8_t *cmd, size_t len) {
     }
 
     if (!ensureWlOpen()) return -1;
+    // Do not pin wake-keeper at 83 Hz for recurring background LE scan cycling (0x200b/0x200c).
+    if (opcode != 0x200bu && opcode != 0x200cu) {
+        markBtActivity();
+    }
     gLastRealCmdMs = nowMs();
     __sync_add_and_fetch(&gPendingRealCmds, 1);
     signalEvtWake();
@@ -763,6 +774,7 @@ static void *btInReaderThread(void *arg) {
                         gLastRealEvtMs = nowMs();
                         idleBackoffUs = 0;
                         int idx = __sync_add_and_fetch(&gBtEvtCount, 1);
+                        clearRetryFileIfHealthy();
                         logBtHex(tag, idx, evtAsm, expected);
                         got = (expected <= bufLen) ? expected : bufLen;
                         if (dstBuf && got > 0) memcpy(dstBuf, evtAsm, got);
@@ -1199,6 +1211,7 @@ static void handleEndpointTransfers(uint32_t devAddr, uint32_t epAddr, IOUSBHost
             uint8_t *buf = (uint8_t *)(uintptr_t)cur->data1;
             NSData *aclData = (buf && bufLen > 0) ? [NSData dataWithBytes:buf length:bufLen] : [NSData data];
             gLastAclOutMs = nowMs();
+            markBtActivity();
             signalEvtWake();
             const IOUSBHostCIMessage *outPtr = cur;
             dispatch_async(gBtIoQueue, ^{
@@ -1436,7 +1449,7 @@ static void startWakeKeeper(void) {
                 uint64_t btMs = (mach_absolute_time() - tWakeBt) * tb.numer / tb.denom / 1000000ull;
                 uint64_t act = gLastBtActivityMs;
                 uint64_t now = nowMs();
-                BOOL active = (act != 0 && now >= act && (now - act) < 12000ull);
+                BOOL active = (gBtAclConns > 0) || (act != 0 && now >= act && (now - act) < 12000ull);
                 BOOL initPhase = (gBtEvtCount < 25 || btMs < 60000ull || gPendingRealCmds > 0);
                 if (kr != KERN_SUCCESS) {
                     usleep(50000);
@@ -1949,7 +1962,7 @@ int main(int argc, const char *argv[]) {
 
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 40LL * NSEC_PER_SEC), gCtrlQueue, ^{
             if (gEnumDone) {
-                if (gBtCmdCount >= 2 && gBtEvtCount >= 2) unlink(kRetryCountPath);
+                clearRetryFileIfHealthy();
                 return;
             }
             restartForRetry("enumeration incomplete after 40s", 12, YES);
