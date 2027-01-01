@@ -1,11 +1,14 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // firefly-sp-hook.m: Live hardware-backed macOS system_profiler hook (installed at /usr/local/bin/system_profiler)
-// Enriches SPBluetoothDataType & SPDisplaysDataType from live kernel sysctl debug.firefly_wireless
-// (real RTL8821CU BT 4.2 BD_ADDR/FW/state/USB vendor) and Mali-G610 MC4 identity while passing
-// every other reporter & option straight through /usr/sbin/system_profiler untouched.
+// Enriches SPBluetoothDataType, SPDisplaysDataType, SPStorageDataType, SPEthernetDataType,
+// SPCardReaderDataType, SPSerialATADataType & SPCameraDataType from live kernel sysctls
+// while passing every other reporter & option straight through /usr/sbin/system_profiler untouched.
 #import <Foundation/Foundation.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <ifaddrs.h>
+#include <net/if.h>
+#include <net/if_dl.h>
 #include <spawn.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -136,6 +139,226 @@ static BtLiveInfo query_live_bt(void) {
   return info;
 }
 
+static int read_sysctl_str(const char *name, char *buf, size_t cap) {
+  if (!buf || cap == 0) return -1;
+  buf[0] = '\0';
+  size_t len = cap - 1;
+  if (sysctlbyname(name, buf, &len, NULL, 0) != 0) return -1;
+  buf[len < cap ? len : cap - 1] = '\0';
+  return 0;
+}
+
+static unsigned parse_kv_uint(const char *s, const char *key, unsigned def) {
+  const char *p = s ? strstr(s, key) : NULL;
+  if (!p) return def;
+  p += strlen(key);
+  return (unsigned)strtoul(p, NULL, 0);
+}
+
+static unsigned long long parse_kv_ull(const char *s, const char *key, unsigned long long def) {
+  const char *p = s ? strstr(s, key) : NULL;
+  if (!p) return def;
+  p += strlen(key);
+  return strtoull(p, NULL, 0);
+}
+
+static void query_if_mac(const char *ifname, char *out, size_t cap) {
+  out[0] = '\0';
+  struct ifaddrs *ifa = NULL;
+  if (getifaddrs(&ifa) != 0 || !ifa) return;
+  for (struct ifaddrs *p = ifa; p; p = p->ifa_next) {
+    if (!p->ifa_name || strcmp(p->ifa_name, ifname) != 0) continue;
+    if (!p->ifa_addr || p->ifa_addr->sa_family != AF_LINK) continue;
+    const struct sockaddr_dl *sdl = (const struct sockaddr_dl *)p->ifa_addr;
+    if (sdl->sdl_alen == 6) {
+      const unsigned char *m = (const unsigned char *)LLADDR(sdl);
+      snprintf(out, cap, "%02x:%02x:%02x:%02x:%02x:%02x",
+               m[0], m[1], m[2], m[3], m[4], m[5]);
+      break;
+    }
+  }
+  freeifaddrs(ifa);
+}
+
+static NSMutableDictionary *build_ethernet_item(void) {
+  char buf[512];
+  if (read_sysctl_str("debug.firefly_gmac", buf, sizeof(buf)) != 0) return nil;
+  if (!parse_kv_uint(buf, "ready=", 0)) return nil;
+  unsigned ver = parse_kv_uint(buf, "ver=", 0);
+  unsigned phy_id = parse_kv_uint(buf, "phy_id=", 0);
+  unsigned link = parse_kv_uint(buf, "link=", 0);
+  unsigned speed = parse_kv_uint(buf, "speed=", 1000);
+  unsigned duplex = parse_kv_uint(buf, "duplex=", 0);
+  unsigned loop_mbps = parse_kv_uint(buf, "loop_mbps=", 0);
+  unsigned long long tx_pkts = parse_kv_ull(buf, "tx_pkts=", 0);
+  unsigned long long rx_pkts = parse_kv_ull(buf, "rx_pkts=", 0);
+  char mac[24];
+  query_if_mac("en0", mac, sizeof(mac));
+  NSMutableDictionary *d = [NSMutableDictionary dictionary];
+  d[@"_name"] = @"Synopsys DWC EQoS Gigabit Ethernet (GMAC1)";
+  d[@"spethernet_BSD_Device_Name"] = @"en0";
+  if (mac[0]) d[@"spethernet_mac_address"] = [NSString stringWithUTF8String:mac];
+  d[@"spethernet_vendor_name"] = @"Rockchip";
+  d[@"spethernet_vendor-id"] = @"0x1d87";
+  d[@"spethernet_product_name"] = [NSString stringWithFormat:@"RK3588S GMAC1 / RTL8211F-VD (PHY 0x%08x)", phy_id];
+  d[@"spethernet_device-id"] = [NSString stringWithFormat:@"0x%04x", ver];
+  d[@"spethernet_driver"] = @"Rk3588Gmac1";
+  d[@"spethernet_bus"] = @"Integrated SoC";
+  d[@"spethernet_max_link_speed"] = link
+      ? [NSString stringWithFormat:@"%u Mbps (%s-duplex, Active)", speed, duplex ? "full" : "half"]
+      : [NSString stringWithFormat:@"%u Mbps (No cable, loopback %u Mbps)", speed, loop_mbps];
+  d[@"spethernet_firmware_version"] = [NSString stringWithFormat:@"EQoS 0x%08x (tx=%llu rx=%llu)", ver, tx_pkts, rx_pkts];
+  d[@"spethernet_avb_support"] = @"no";
+  return d;
+}
+
+static void wake_lazy_dev(const char *path) {
+  int fd = open(path, O_RDONLY);
+  if (fd >= 0) {
+    char c = 0;
+    (void)read(fd, &c, 1);
+    close(fd);
+  }
+}
+
+static NSMutableDictionary *build_cardreader_item(void) {
+  char buf[512];
+  if (read_sysctl_str("debug.firefly_sdmmc", buf, sizeof(buf)) != 0) return nil;
+  if (!parse_kv_uint(buf, "ready=", 0)) {
+    wake_lazy_dev("/dev/rksdmmc");
+    if (read_sysctl_str("debug.firefly_sdmmc", buf, sizeof(buf)) != 0) return nil;
+    if (!parse_kv_uint(buf, "ready=", 0)) return nil;
+  }
+  unsigned verid = parse_kv_uint(buf, "verid=", 0);
+  unsigned card_present = parse_kv_uint(buf, "card_present=", 0);
+  unsigned card_sdhc = parse_kv_uint(buf, "card_sdhc=", 0);
+  unsigned long long card_blocks = parse_kv_ull(buf, "card_blocks=", 0);
+  unsigned fifo_words = parse_kv_uint(buf, "fifo_words=", 0);
+  unsigned idmac_ok = parse_kv_uint(buf, "idmac_ok=", 0);
+  NSMutableDictionary *d = [NSMutableDictionary dictionary];
+  d[@"_name"] = @"Rockchip DWC MSHC MicroSD Card Reader";
+  d[@"spcardreader_vendor-id"] = @"0x1d87";
+  d[@"spcardreader_product-id"] = [NSString stringWithFormat:@"0x%04x", verid & 0xffffu];
+  d[@"spcardreader_device-id"] = [NSString stringWithFormat:@"0x%08x", verid];
+  d[@"spcardreader_link-speed"] = idmac_ok
+      ? [NSString stringWithFormat:@"UHS-I 4-bit (IDMAC, %u-word FIFO)", fifo_words]
+      : @"SD 4-bit";
+  d[@"spcardreader_external"] = @"no";
+  if (card_present && card_blocks > 0) {
+    unsigned long long bytes = card_blocks * 512ULL;
+    d[@"spcardreader_card_productname"] = card_sdhc ? @"SDHC/SDXC Card" : @"SD Card";
+    d[@"spcardreader_card_specversion"] = card_sdhc ? @"SD 3.0" : @"SD 2.0";
+    d[@"size_in_bytes"] = @(bytes);
+    d[@"size"] = [NSString stringWithFormat:@"%.2f GB", (double)bytes / 1000000000.0];
+  }
+  return d;
+}
+
+static NSMutableDictionary *build_sata_item(void) {
+  char buf[512];
+  if (read_sysctl_str("debug.firefly_pciesata", buf, sizeof(buf)) != 0) return nil;
+  if (!parse_kv_uint(buf, "ready=", 0)) return nil;
+  unsigned ahci_vs = parse_kv_uint(buf, "ahci_vs=", 0);
+  unsigned ahci_cap = parse_kv_uint(buf, "ahci_cap=", 0);
+  unsigned pi = parse_kv_uint(buf, "pi=", 0);
+  unsigned ssts = parse_kv_uint(buf, "ssts=", 0);
+  unsigned pcie_link = parse_kv_uint(buf, "pcie_link=", 0);
+  unsigned fis_dma = parse_kv_uint(buf, "fis_dma=", 0);
+  unsigned maj = (ahci_vs >> 16) & 0xffu;
+  unsigned min = (ahci_vs >> 8) & 0xffu;
+  unsigned rev = ahci_vs & 0xffu;
+  NSMutableDictionary *d = [NSMutableDictionary dictionary];
+  d[@"_name"] = @"Rockchip ComboPhy0 SATA 3.0 AHCI Controller";
+  d[@"spsata_vendor"] = @"Rockchip";
+  d[@"spsata_product"] = @"DWC AHCI Controller (SATA0)";
+  d[@"spsata_protocol"] = @"SATA";
+  d[@"spsata_physical_interconnect"] = @"SATA 3.0";
+  d[@"spsata_portspeed"] = @"6 Gigabit";
+  d[@"spsata_negotiatedlinkspeed"] = ((ssts & 0x0fu) == 3u) ? @"6 Gigabit" : @"No link";
+  d[@"spsata_revision"] = [NSString stringWithFormat:@"AHCI %x.%x%x (CAP 0x%08x, FIS DMA %s)",
+                                                     maj, min, rev, ahci_cap, fis_dma ? "ready" : "off"];
+  d[@"spsata_ncq"] = (ahci_cap & (1u << 30)) ? @"Yes" : @"No";
+  d[@"spsata_ncq_depth"] = [NSString stringWithFormat:@"%u", ((ahci_cap >> 8) & 0x1fu) + 1u];
+  d[@"spsata_slot_name"] = [NSString stringWithFormat:@"Port mask 0x%x (PCIe link %s)",
+                                                      pi, pcie_link ? "up" : "down"];
+  return d;
+}
+
+static NSMutableDictionary *build_camera_item(void) {
+  char buf[512];
+  if (read_sysctl_str("debug.firefly_vi", buf, sizeof(buf)) != 0) return nil;
+  if (!parse_kv_uint(buf, "ready=", 0)) {
+    wake_lazy_dev("/dev/rkvi");
+    if (read_sysctl_str("debug.firefly_vi", buf, sizeof(buf)) != 0) return nil;
+    if (!parse_kv_uint(buf, "ready=", 0)) return nil;
+  }
+  unsigned isp0 = parse_kv_uint(buf, "isp0=", 0);
+  unsigned isp1 = parse_kv_uint(buf, "isp1=", 0);
+  unsigned csi_ver = parse_kv_uint(buf, "csi_ver=", 0);
+  NSMutableDictionary *d = [NSMutableDictionary dictionary];
+  d[@"_name"] = @"Rockchip RK3588S Dual ISP / MIPI CSI-2 Subsystem";
+  d[@"spcamera_model-id"] = [NSString stringWithFormat:@"ISP0 0x%08x / ISP1 0x%08x / CSI-2 0x%08x (no sensor)",
+                                                       isp0, isp1, csi_ver];
+  d[@"spcamera_unique-id"] = @"rk3588s-vi-isp0-isp1-csi2";
+  return d;
+}
+
+static NSString *format_ethernet_text(NSDictionary *d) {
+  if (!d) return nil;
+  NSMutableString *s = [NSMutableString stringWithFormat:@"Ethernet Cards:\n\n    %@:\n\n", d[@"_name"]];
+  [s appendFormat:@"      BSD Device Name: %@\n", d[@"spethernet_BSD_Device_Name"]];
+  if (d[@"spethernet_mac_address"]) [s appendFormat:@"      MAC Address: %@\n", d[@"spethernet_mac_address"]];
+  [s appendFormat:@"      Vendor: %@ (%@)\n", d[@"spethernet_vendor_name"], d[@"spethernet_vendor-id"]];
+  [s appendFormat:@"      Product: %@\n", d[@"spethernet_product_name"]];
+  [s appendFormat:@"      Device ID: %@\n", d[@"spethernet_device-id"]];
+  [s appendFormat:@"      Driver: %@\n", d[@"spethernet_driver"]];
+  [s appendFormat:@"      Bus: %@\n", d[@"spethernet_bus"]];
+  [s appendFormat:@"      Link Speed: %@\n", d[@"spethernet_max_link_speed"]];
+  [s appendFormat:@"      Firmware Version: %@\n", d[@"spethernet_firmware_version"]];
+  [s appendFormat:@"      AVB Support: %@\n", d[@"spethernet_avb_support"]];
+  return s;
+}
+
+static NSString *format_cardreader_text(NSDictionary *d) {
+  if (!d) return nil;
+  NSMutableString *s = [NSMutableString stringWithFormat:@"Card Reader:\n\n    %@:\n\n", d[@"_name"]];
+  [s appendFormat:@"      Vendor ID: %@\n", d[@"spcardreader_vendor-id"]];
+  [s appendFormat:@"      Product ID: %@\n", d[@"spcardreader_product-id"]];
+  [s appendFormat:@"      Device ID: %@\n", d[@"spcardreader_device-id"]];
+  [s appendFormat:@"      Link Speed: %@\n", d[@"spcardreader_link-speed"]];
+  [s appendFormat:@"      External: %@\n", d[@"spcardreader_external"]];
+  if (d[@"spcardreader_card_productname"]) {
+    [s appendFormat:@"      Card: %@ (%@, %@)\n",
+                    d[@"spcardreader_card_productname"], d[@"spcardreader_card_specversion"], d[@"size"]];
+  } else {
+    [s appendString:@"      Card Inserted: No\n"];
+  }
+  return s;
+}
+
+static NSString *format_sata_text(NSDictionary *d) {
+  if (!d) return nil;
+  NSMutableString *s = [NSMutableString stringWithFormat:@"SATA:\n\n    %@:\n\n", d[@"_name"]];
+  [s appendFormat:@"      Vendor: %@\n", d[@"spsata_vendor"]];
+  [s appendFormat:@"      Product: %@\n", d[@"spsata_product"]];
+  [s appendFormat:@"      Protocol: %@\n", d[@"spsata_protocol"]];
+  [s appendFormat:@"      Physical Interconnect: %@\n", d[@"spsata_physical_interconnect"]];
+  [s appendFormat:@"      Link Speed: %@\n", d[@"spsata_portspeed"]];
+  [s appendFormat:@"      Negotiated Link Speed: %@\n", d[@"spsata_negotiatedlinkspeed"]];
+  [s appendFormat:@"      Revision: %@\n", d[@"spsata_revision"]];
+  [s appendFormat:@"      NCQ: %@ (depth %@)\n", d[@"spsata_ncq"], d[@"spsata_ncq_depth"]];
+  [s appendFormat:@"      Slot: %@\n", d[@"spsata_slot_name"]];
+  return s;
+}
+
+static NSString *format_camera_text(NSDictionary *d) {
+  if (!d) return nil;
+  NSMutableString *s = [NSMutableString stringWithFormat:@"Camera:\n\n    %@:\n\n", d[@"_name"]];
+  [s appendFormat:@"      Model ID: %@\n", d[@"spcamera_model-id"]];
+  [s appendFormat:@"      Unique ID: %@\n", d[@"spcamera_unique-id"]];
+  return s;
+}
+
 static NSData *patch_xml_output(NSData *raw, const BtLiveInfo *bt) {
   if (!raw || raw.length == 0) return raw;
   NSPropertyListFormat fmt = NSPropertyListXMLFormat_v1_0;
@@ -192,6 +415,18 @@ static NSData *patch_xml_output(NSData *raw, const BtLiveInfo *bt) {
           changed = YES;
         }
       }
+    } else if ([dt isEqualToString:@"SPEthernetDataType"] && items.count == 0) {
+      NSMutableDictionary *d = build_ethernet_item();
+      if (d) { section[@"_items"] = [NSMutableArray arrayWithObject:d]; changed = YES; }
+    } else if ([dt isEqualToString:@"SPCardReaderDataType"] && items.count == 0) {
+      NSMutableDictionary *d = build_cardreader_item();
+      if (d) { section[@"_items"] = [NSMutableArray arrayWithObject:d]; changed = YES; }
+    } else if ([dt isEqualToString:@"SPSerialATADataType"] && items.count == 0) {
+      NSMutableDictionary *d = build_sata_item();
+      if (d) { section[@"_items"] = [NSMutableArray arrayWithObject:d]; changed = YES; }
+    } else if ([dt isEqualToString:@"SPCameraDataType"] && items.count == 0) {
+      NSMutableDictionary *d = build_camera_item();
+      if (d) { section[@"_items"] = [NSMutableArray arrayWithObject:d]; changed = YES; }
     }
   }
   if (!changed) return raw;
@@ -202,8 +437,9 @@ static NSData *patch_xml_output(NSData *raw, const BtLiveInfo *bt) {
   return out ?: raw;
 }
 
-static NSString *patch_text_output(NSString *text, const BtLiveInfo *bt) {
-  if (!text || text.length == 0) return text;
+static NSString *patch_text_output(NSString *text, const BtLiveInfo *bt,
+                                   BOOL wantEth, BOOL wantCard, BOOL wantSata, BOOL wantCam, BOOL allTypes) {
+  if (!text) text = @"";
   NSArray<NSString *> *lines = [text componentsSeparatedByString:@"\n"];
   NSMutableArray<NSString *> *out = [NSMutableArray arrayWithCapacity:lines.count];
   BOOL inBt = NO, inDisp = NO, inStor = NO, isRkEmmc = NO, btIsOn = NO;
@@ -267,7 +503,24 @@ static NSString *patch_text_output(NSString *text, const BtLiveInfo *bt) {
     }
     [out addObject:line];
   }
-  return [out componentsJoinedByString:@"\n"];
+  NSMutableString *res = [[out componentsJoinedByString:@"\n"] mutableCopy];
+  if ((wantEth || allTypes) && ![res containsString:@"Ethernet:"]) {
+    NSString *blk = format_ethernet_text(build_ethernet_item());
+    if (blk) { if (res.length > 0 && ![res hasSuffix:@"\n"]) [res appendString:@"\n"]; [res appendFormat:@"%@\n", blk]; }
+  }
+  if ((wantCard || allTypes) && ![res containsString:@"Card Reader:"]) {
+    NSString *blk = format_cardreader_text(build_cardreader_item());
+    if (blk) { if (res.length > 0 && ![res hasSuffix:@"\n"]) [res appendString:@"\n"]; [res appendFormat:@"%@\n", blk]; }
+  }
+  if ((wantSata || allTypes) && ![res containsString:@"SATA:"]) {
+    NSString *blk = format_sata_text(build_sata_item());
+    if (blk) { if (res.length > 0 && ![res hasSuffix:@"\n"]) [res appendString:@"\n"]; [res appendFormat:@"%@\n", blk]; }
+  }
+  if ((wantCam || allTypes) && ![res containsString:@"Camera:"]) {
+    NSString *blk = format_camera_text(build_camera_item());
+    if (blk) { if (res.length > 0 && ![res hasSuffix:@"\n"]) [res appendString:@"\n"]; [res appendFormat:@"%@\n", blk]; }
+  }
+  return res;
 }
 
 int main(int argc, char **argv) {
@@ -282,7 +535,8 @@ int main(int argc, char **argv) {
       return 127;
     }
 
-    BOOL wantXml = NO, wantBt = NO, wantDisp = NO, wantStor = NO, hasDataType = NO;
+    BOOL wantXml = NO, wantBt = NO, wantDisp = NO, wantStor = NO;
+    BOOL wantEth = NO, wantCard = NO, wantSata = NO, wantCam = NO, hasDataType = NO;
     for (int i = 1; i < argc; ++i) {
       if (strcmp(argv[i], "-xml") == 0) wantXml = YES;
       else if (strstr(argv[i], "DataType") != NULL) {
@@ -290,10 +544,14 @@ int main(int argc, char **argv) {
         if (strcmp(argv[i], "SPBluetoothDataType") == 0) wantBt = YES;
         if (strcmp(argv[i], "SPDisplaysDataType") == 0) wantDisp = YES;
         if (strcmp(argv[i], "SPStorageDataType") == 0) wantStor = YES;
+        if (strcmp(argv[i], "SPEthernetDataType") == 0) wantEth = YES;
+        if (strcmp(argv[i], "SPCardReaderDataType") == 0) wantCard = YES;
+        if (strcmp(argv[i], "SPSerialATADataType") == 0) wantSata = YES;
+        if (strcmp(argv[i], "SPCameraDataType") == 0) wantCam = YES;
       }
     }
     setenv("FIREFLY_SP_ORIG", "1", 1);
-    if (hasDataType && !wantBt && !wantDisp && !wantStor) {
+    if (hasDataType && !wantBt && !wantDisp && !wantStor && !wantEth && !wantCard && !wantSata && !wantCam) {
       execv(real_sp, argv);
       perror("execv(real system_profiler)");
       return 127;
@@ -342,7 +600,7 @@ int main(int argc, char **argv) {
     } else {
       NSString *txt = [[NSString alloc] initWithData:buf encoding:NSUTF8StringEncoding];
       if (txt) {
-        NSString *patched = patch_text_output(txt, &bt);
+        NSString *patched = patch_text_output(txt, &bt, wantEth, wantCard, wantSata, wantCam, !hasDataType);
         outData = [patched dataUsingEncoding:NSUTF8StringEncoding] ?: buf;
       }
     }

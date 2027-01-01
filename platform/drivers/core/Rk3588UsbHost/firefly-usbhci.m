@@ -1585,12 +1585,12 @@ static void startWakeKeeper(void) {
             n++;
             if (!gEnumDone || !gBtEnumDone) {
                 uint64_t ms = (mach_absolute_time() - t0) * tb.numer / tb.denom / 1000000ull;
-                if (ms > 50000 && !gBtReadersStarted) break;
+                if (ms > 85000 && !gBtReadersStarted) break;
                 // Proven silicon cadence (Probes 505/506/511/513/514 vs 504/516): back-to-back
                 // UsbForcePower(3) overlaps AppleUSBUserHCI's immediate sleep drop so PortPowerOn,
                 // DeviceCreate, and GET_DESCRIPTOR land while serviceState==1; retain drops to ~42-66 post-enum.
                 if (kr != KERN_SUCCESS) usleep(50000);
-            } else if (!gPort2EnumDone && !port2WakeDone) {
+            } else if ((!gPort2EnumDone || gPortsPoweredMask != 0x3eu) && !port2WakeDone) {
                 if (tPort2Wait == 0) tPort2Wait = mach_absolute_time();
                 uint64_t p2Ms = (mach_absolute_time() - tPort2Wait) * tb.numer / tb.denom / 1000000ull;
                 if (p2Ms > 25000ull) {
@@ -2360,12 +2360,12 @@ int main(int argc, const char *argv[]) {
         });
         dispatch_resume(gPollTimer);
 
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 40LL * NSEC_PER_SEC), gCtrlQueue, ^{
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 75LL * NSEC_PER_SEC), gCtrlQueue, ^{
             if (gEnumDone) {
                 clearRetryFileIfHealthy();
                 return;
             }
-            restartForRetry("enumeration incomplete after 40s", 12, YES);
+            restartForRetry("enumeration incomplete after 75s", 12, YES);
         });
 
         // Poll EP0 every 20 ms during enumeration, then relax to 100 ms once enumerated.

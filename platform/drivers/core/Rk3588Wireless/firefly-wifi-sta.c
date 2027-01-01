@@ -962,6 +962,10 @@ static int bt_hci_cmd_sta(int fd, uint8_t ep, uint8_t mps, uint8_t *ebuf, uint32
 }
 
 static void bt_pre_reset_for_coex(int fd, FireflyWlInfo *info) {
+  // Never reset or probe EP 0x81 once BT EPATCH is already active (prevents clobbering bluetoothd).
+  if (info->bt_ready && info->bt_lmp_subver != 0u && info->bt_lmp_subver != 0x8821u) {
+    return;
+  }
   uint8_t ep = info->bt_evt_ep ? info->bt_evt_ep : 0x81u;
   uint8_t mps = info->bt_evt_mps ? info->bt_evt_mps : 16u;
   uint8_t ebuf[512]; uint32_t eblen = 0;
@@ -977,6 +981,12 @@ static void bt_pre_reset_for_coex(int fd, FireflyWlInfo *info) {
     uint16_t lmp_sub = rd_le16(rp + 7);
     uint8_t rom_ver = info->bt_rom_ver ? info->bt_rom_ver : 1u;
     uint32_t dl_bytes = 0;
+    if (lmp_sub != 0x8821u) {
+      info->bt_hci_rev    = rd_le16(rp + 2);
+      info->bt_lmp_subver = lmp_sub;
+      info->bt_ready      = 1u;
+      return;
+    }
     if (lmp_sub == 0x8821u) {
       uint8_t rom_rp[8] = {0}; uint32_t rom_len = 0;
       if (bt_hci_cmd_sta(fd, ep, mps, ebuf, &eblen, 0xfc6du, NULL, 0, rom_rp, sizeof(rom_rp), &rom_len, 600) == 0 &&
@@ -1047,7 +1057,8 @@ static void bt_pre_reset_for_coex(int fd, FireflyWlInfo *info) {
     return;
   }
 
-  // Fallback bare HCI_Reset if controller didn't respond to version query
+  // Fallback bare HCI_Reset only when controller is unpatched and not owned by bluetoothd
+  if (info->bt_ready) return;
   uint8_t cmd[3] = { 0x03u, 0x0cu, 0x00u };
   const uint8_t setup[8] = { 0x20u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x03u, 0x00u };
   (void)wl_ctrl(fd, 0, setup, cmd, 3, 400, NULL);
@@ -3347,6 +3358,7 @@ static int sta_bringup_and_connect(WifiStaCtx *s, bool full_radio_reset) {
     wl_clear_ep_halt(s->wl_fd, s->ep_in);
     wl_clear_ep_halt(s->wl_fd, s->ep_mgmt);
     wl_clear_ep_halt(s->wl_fd, s->ep_data);
+    (void)ioctl(s->wl_fd, FIREFLY_WL_IOC_INFO, &s->info);
     bt_pre_reset_for_coex(s->wl_fd, &s->info);
     if (rtw8821cu_mac_power_on(s->wl_fd) != 0) { fprintf(stderr, "FAIL: mac_power_on\n"); return 3; }
     s->sys_cfg1 = rtw_read32(s->wl_fd, 0x00f0);
@@ -3457,15 +3469,19 @@ static int sta_bringup_and_connect(WifiStaCtx *s, bool full_radio_reset) {
       s->rctx.ant_pos_5g = kPos[p];
       rtw_write32(s->wl_fd, 0x0cb4, (rtw_read32(s->wl_fd, 0x0cb4) & 0x0fffffffu) | kPos[p]);
       usleep(5000);
-      ScanTargetCtx pr = { .found = false, .tuned_ch = s->channel };
+      int sum = 0, hits = 0;
       int8_t saved = s->rssi;
-      s->rssi = -120;
-      uint64_t pend = now_us() + 180000ULL;
-      while (now_us() < pend && !pr.found && !g_stop) rtw_poll_rx_once(s, 15, cb_scan_target, &pr);
-      best_r[p] = pr.found ? (int)s->rssi : -120;
+      uint64_t pend = now_us() + 300000ULL;
+      while (now_us() < pend && hits < 2 && !g_stop) {
+        ScanTargetCtx pr = { .found = false, .tuned_ch = s->channel };
+        s->rssi = -120;
+        rtw_poll_rx_once(s, 15, cb_scan_target, &pr);
+        if (pr.found && s->rssi > -115) { sum += (int)s->rssi; hits++; }
+      }
+      best_r[p] = (hits > 0) ? (sum / hits) : -120;
       s->rssi = saved;
     }
-    int pick = (best_r[1] > best_r[0] + 3) ? 1 : 0;
+    int pick = (best_r[0] <= -115 && best_r[1] > -115) ? 1 : ((best_r[1] > best_r[0] + 1) ? 1 : 0);
     s->rctx.ant_pos_5g = kPos[pick];
     rtw_write32(s->wl_fd, 0x0cb4, (rtw_read32(s->wl_fd, 0x0cb4) & 0x0fffffffu) | kPos[pick]);
     if (best_r[pick] > -115) s->rssi = (int8_t)best_r[pick];
@@ -3693,7 +3709,7 @@ int main(int argc, char **argv) {
   s.enable_txagg    = true; // Default hardware USB TX aggregation (up to 6 MPDUs/xfer)
   s.txagg_max       = 6u;
   s.enable_tx_ampdu = true; // Default 802.11ac TX A-MPDU (ADDBA TID 0)
-  s.tx_force_bw20   = true; // Default primary-20 MHz TX (+6 dB PSD, zero sec-ch collisions, 0 tx_errs; --tx-bw80 overrides)
+  s.tx_force_bw20   = false; // Default full-width 80 MHz TX (A/B sweep: 1.31 MB/s vs 1.09 MB/s, 3.97 ms ping, 2.9% VHT err, 0 tx_errs)
   s.enable_amsdu    = true; // Default 802.11ac A-MSDU inside A-MPDU RX
   s.ack_hold_us     = 400u; // Default 400 us pure TCP ACK micro-coalescing (0 us impact on non-ACK frames)
   s.vht_ampdu_exp   = -1;

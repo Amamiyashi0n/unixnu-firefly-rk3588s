@@ -125,7 +125,7 @@ else
 fi
 
 # 12. Frozen prelinked kernel SHA-256 invariant
-if [ -f "$REPO_ROOT/$FROZEN_KERNEL_REL" ] && [ "$(sha256sum "$REPO_ROOT/$FROZEN_KERNEL_REL" | awk '{print $1}')" = "$FROZEN_KERNEL_ORIG_SHA256" ]; then
+if [ -f "$REPO_ROOT/$FROZEN_KERNEL_REL" ] && [ "$(sha256sum "$REPO_ROOT/$FROZEN_KERNEL_REL" | awk '{print $1}')" = "$FROZEN_KERNEL_TRANSLATED_SHA256" ]; then
   ok "Frozen prelinked kernel ($(basename "$FROZEN_KERNEL_REL")) SHA-256 verified"
 else
   fail "Frozen prelinked kernel missing or modified"

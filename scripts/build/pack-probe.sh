@@ -59,7 +59,11 @@ if "rk3588-gpu=0" in toml_s:
 if "rk3588-gpu-max=800" in toml_s:
     toml_s = toml_s.replace("rk3588-gpu-max=800", "rk3588-gpu-max=900")
 if "mali-pool=320" in toml_s:
-    toml_s = toml_s.replace("mali-pool=320", "mali-pool=512")
+    toml_s = toml_s.replace("mali-pool=320", "mali-pool=1024")
+if "mali-pool=512" in toml_s:
+    toml_s = toml_s.replace("mali-pool=512", "mali-pool=1024")
+if "mali-pool=768" in toml_s:
+    toml_s = toml_s.replace("mali-pool=768", "mali-pool=1024")
 if "bt-transport-override=" not in toml_s:
     toml_s = toml_s.replace("rk3588-lowram=1\"", "rk3588-lowram=1 bt-transport-override=0\"")
 toml_b = toml_s.encode("utf-8")
