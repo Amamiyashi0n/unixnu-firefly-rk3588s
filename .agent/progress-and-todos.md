@@ -913,3 +913,9 @@
   - **已审无误**：`platform/drivers/core/Rk3588Hid/FireflyHid.cpp`（OHCI0/1、USB Hub 级联、Boot 键鼠与 Holtek 12-bit 2.4G 报告解析、`DataToggleMismatch` 恢复与拔出清理）。
   - **实机验证（`sequoia-probe-526.img`, `sha256=209a91fd73840cc40610c3051271c0d15b83c7ad0a2661c665cbfe1e4b425b40`, 已晋升 `sequoia-probe.img` 并 `--keep 1`）**：
     - 免手动刷写 `34.63 s`；`ALL_FIREFLY_COREAUDIO_CHECKS_PASSED`（4 设备 `underruns=0 overruns=0`）；`NO_RETRY_FILE`、`SPUSBDataType` 双口枚举、原版与叠加层均 **`State: On`**（近 `2 m` `49` 条 `BLE Scanner Device Found`、`0` `BD_VSC_LE_META` 错误）；`firefly-net-bench --uid501` **`6/6 PASS`（`6.94 Mbps`、`NSURLSession 438.8 ms`、`0%` 丢包）**；`firefly-drivers-e2e` **`136/136` `fails=0`**；`8/8` `SP_OK`；`device-verify.sh --quick` **`QUICK_HARDWARE_CHECK_PASSED`**（`43.5°C`, `err=0`, `throttle_steps=0`, `fips20k_pass=1`）。
+
+- **Probe 527 (`v335`, 实时 5 路 USB `PORTSC`/`RhPortStatus0` 遥测并定位 USB 2.0 口实体拓扑)**:
+  - **修改文件**：`platform/drivers/core/Rk3588UsbHost/Rk3588UsbHost.cpp`（`firefly_usb_format()` 新增实时只读 `ps=x0:%x,x1:%x,e0:%x,o0:%x,e1:%x,o1:%x`）；`scripts/lib/common.sh`（冻结内核推进至 `v335`，`130,023,424 B` 零膨胀，`248/248` PAC 对齐，`sites=310486`，`orig_sha256=f60db6d5a0f6591ed989d09f8a710ef4c80a30ce8d16ddb41792ea7300191d82`，`translated_sha256=1a695afde084e34153adb068730244a772201d4b6477b885ff4bfe031257f203`）。
+  - **实机发现（`sequoia-probe-527.img`, `sha256=822467aef4617a0cca6180ef36960a92b09ef2ab0425034f3e46a24dcf8e852f`, 已晋升 `sequoia-probe.img` 并 `--keep 1`）**：
+    - `ps=x0:2a0,x1:2a0,e0:2000,o0:100,e1:1007,o1:30100`；`dmesg` 捕获早期 `FireflyHid: OHCI1 detected USB Hub (4 ports powered on)` → **`p1=0bda:c820 (addr=4)`**（板载无线）→ **`p2=214b:7260 (addr=5, non-HID)`**（Huasheng USB 2.0 Hub，用户接入设备）。
+    - 确认用户接入的 USB 2.0 口位于板载 **`OHCI1/EHCI1` Hub Port 2**，并非 `EHCI0/OHCI0` 或 `xHCI`；且 `t=86.79 s` `firefly-wifi-sta` 将 `EHCI1` 切至 `480 Mbps` 高速模式（`e1:1007, o1:30100`）后 `FireflyHid` 打印 `OHCI1 root disconnected`，`Rk3588Wireless` 当前仅驱动 `p1` (`0bda:c820`)，尚未驱动 `p2` (`214b:7260`) 及其下游设备。

@@ -95,7 +95,8 @@ const char FF_KCONST kUsbStrSysctl[]   =
     "ctrl_mask=0x%x xhci_ready=%u snpsid=0x%08x hci=0x%x csz=%u ports=%u noop_dma_ok=%u "
     "ehci0_ready=%u ehci0_handoffs=%u ohci0_ready=%u ohci0_rev=0x%x ehci1_companion_safe=%u "
     "ohci1_ready=%u ohci1_ctl=0x%x trb_rtt_ns=%u active_port=%u speed=%u vid=0x%04x pid=0x%04x "
-    "class=0x%02x msc_blocks=%llu msc_block_bytes=%u ext_disk=%u hid_kbd=%u hid_mouse=%u hid_reports=%llu product=%s";
+    "class=0x%02x msc_blocks=%llu msc_block_bytes=%u ext_disk=%u hid_kbd=%u hid_mouse=%u hid_reports=%llu "
+    "ps=x0:%x,x1:%x,e0:%x,o0:%x,e1:%x,o1:%x product=%s";
 
 const uint16_t FF_KCONST kUsb3Gates[13] = {
   512, 519, 567, 568, 569, 570, 594, 613, 616, 617, 686, 1234, 1237
@@ -1304,6 +1305,19 @@ extern "C" size_t firefly_usb_format(char *buf, size_t cap) {
     IOLockUnlock(gUsbLock);
   }
   if (!gProductStr[0]) strlcpy(gProductStr, kUsbStrNone, sizeof(gProductStr));
+  uint32_t x0ps = (gXhci && gCapLen && gMaxPorts >= 1u) ? rd32(gXhci, gCapLen + 0x400u) : 0u;
+  uint32_t x1ps = (gXhci && gCapLen && gMaxPorts >= 2u) ? rd32(gXhci, gCapLen + 0x410u) : 0u;
+  uint32_t e0ps = 0u, e1ps = 0u;
+  if (gEhci0) {
+    uint32_t cap0 = rd32(gEhci0, 0x00u) & 0xffu;
+    if (cap0 >= 0x10u && cap0 <= 0x40u) e0ps = rd32(gEhci0, cap0 + 0x44u);
+  }
+  if (gEhci1) {
+    uint32_t cap1 = rd32(gEhci1, 0x00u) & 0xffu;
+    if (cap1 >= 0x10u && cap1 <= 0x40u) e1ps = rd32(gEhci1, cap1 + 0x44u);
+  }
+  uint32_t o0ps = gOhci0 ? rd32(gOhci0, 0x54u) : 0u;
+  uint32_t o1ps = gOhci1 ? rd32(gOhci1, 0x54u) : 0u;
   int n = snprintf(buf, cap, kUsbStrSysctl,
       gCtrlMask,
       __atomic_load_n(&gXhciReady, __ATOMIC_RELAXED), gSnpsId, gHciVer, gCtxSize, gMaxPorts, gNoopDmaPasses,
@@ -1315,6 +1329,7 @@ extern "C" size_t firefly_usb_format(char *buf, size_t cap) {
       static_cast<unsigned long long>(gMscBlocks), gMscBlockSize,
       (gUsbBlockHandle || gTestExtDiskHandle) ? 1u : 0u,
       gHidKbdDci, gHidMouseDci, static_cast<unsigned long long>(gHidReports),
+      x0ps, x1ps, e0ps, o0ps, e1ps, o1ps,
       gProductStr);
   if (n < 0) return 0;
   return static_cast<size_t>(n) < cap ? static_cast<size_t>(n) : (cap - 1);
