@@ -757,7 +757,8 @@ static void *btInReaderThread(void *arg) {
                         if (evtAsm[0] == 0x0eu || evtAsm[0] == 0x0fu) {
                             int prev = gPendingRealCmds;
                             if (prev > 0) __sync_sub_and_fetch(&gPendingRealCmds, 1);
-                        } else if (evtAsm[0] == 0x03u && expected >= 5 && evtAsm[2] == 0x00u) {
+                        } else if (evtAsm[0] == 0x03u && expected >= 12 &&
+                                   evtAsm[2] == 0x00u && evtAsm[11] == 0x01u) {
                             uint16_t ch = (uint16_t)evtAsm[3] | ((uint16_t)evtAsm[4] << 8);
                             aclHandleAdd(ch);
                             signalEvtWake();
@@ -1216,7 +1217,9 @@ static void handleEndpointTransfers(uint32_t devAddr, uint32_t epAddr, IOUSBHost
             const IOUSBHostCIMessage *outPtr = cur;
             dispatch_async(gBtIoQueue, ^{
                 int ok = 0;
-                if (aclData.length > 0 && aclData.length <= FIREFLY_WL_MAX_PIPE_BYTES && ensureWlOpen()) {
+                if (aclData.length == 0) {
+                    ok = 1; // ACK USB 2.0 zero-length ACL OUT terminator cleanly.
+                } else if (aclData.length <= FIREFLY_WL_MAX_PIPE_BYTES && ensureWlOpen()) {
                     int idx = __sync_add_and_fetch(&gBtAclOutCount, 1);
                     logBtHex("ACL-OUT", idx, (const uint8_t *)aclData.bytes, aclData.length);
                     FireflyWlPipeReq preq;

@@ -326,7 +326,10 @@ static int wl_ctrl(int fd, const uint8_t setup[8], void *data, uint16_t len, uin
   req.timeout_ms = timeout_ms;
   if (len > 0 && !(setup[0] & 0x80u) && data) memcpy(req.data, data, len);
   if (ioctl(fd, FIREFLY_WL_IOC_CTRL, &req) != 0) return -1;
-  if (len > 0 && (setup[0] & 0x80u) && data && req.actual_len > 0) memcpy(data, req.data, req.actual_len);
+  if (len > 0 && (setup[0] & 0x80u) && data && req.actual_len > 0) {
+    uint16_t cn = (req.actual_len <= len) ? req.actual_len : len;
+    memcpy(data, req.data, cn);
+  }
   return 0;
 }
 
@@ -341,9 +344,10 @@ static int wl_pipe(int fd, uint8_t ep, uint16_t mps, void *data, uint16_t len,
   req.timeout_ms = timeout_ms;
   if (len > 0 && !(ep & 0x80u) && data) memcpy(req.data, data, len);
   int rc = ioctl(fd, FIREFLY_WL_IOC_PIPE, &req);
+  uint16_t cn = (req.actual_len <= len) ? req.actual_len : len;
   if (cc_out) *cc_out = req.ohci_cc;
-  if (actual_out) *actual_out = req.actual_len;
-  if (req.actual_len > 0 && (ep & 0x80u) && data) memcpy(data, req.data, req.actual_len);
+  if (actual_out) *actual_out = (ep & 0x80u) ? cn : req.actual_len;
+  if (cn > 0 && (ep & 0x80u) && data) memcpy(data, req.data, cn);
   return rc;
 }
 
