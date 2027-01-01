@@ -793,6 +793,15 @@ void pollXhciHidEventsLocked() {
   }
 }
 
+void disableXhciSlotLocked(uint32_t slotId) {
+  if (!slotId || slotId > 16u || !gXhci || !gDmaVirt) return;
+  XhciTrb evt = {};
+  (void)submitCmd(0, 0, (10u << 10) | (slotId << 24), evt);
+  auto *dcbaa = reinterpret_cast<uint64_t *>(gDmaVirt + kOffDcbaa);
+  dcbaa[slotId] = 0ULL;
+  dmaSync(&dcbaa[slotId], 8);
+}
+
 void tryEnumerateXhciPort(uint32_t portIdx) {
   const uint32_t poff = gCapLen + 0x400 + portIdx * 0x10;
   uint32_t psc = rd32(gXhci, poff);
@@ -836,11 +845,17 @@ void tryEnumerateXhciPort(uint32_t portIdx) {
   dmaSync(gDmaVirt + kOffInCtx, 33 * gCtxSize);
   dmaSync(gDmaVirt + kOffOutCtx, 32 * gCtxSize);
 
-  if (!submitCmd(gDmaBus + kOffInCtx, 0, (11u << 10) | (slotId << 24), evt)) return;
+  if (!submitCmd(gDmaBus + kOffInCtx, 0, (11u << 10) | (slotId << 24), evt)) {
+    disableXhciSlotLocked(slotId);
+    return;
+  }
   IOSleep(10);
 
   uint8_t devDesc[18] = {};
-  if (!xhciControlIn(slotId, 0x80, 6, 0x0100, 0, 18, devDesc)) return;
+  if (!xhciControlIn(slotId, 0x80, 6, 0x0100, 0, 18, devDesc)) {
+    disableXhciSlotLocked(slotId);
+    return;
+  }
   gActiveSlot = slotId;
   gActivePort = portIdx + 1u;
   gActiveSpeed = speed;
@@ -848,13 +863,13 @@ void tryEnumerateXhciPort(uint32_t portIdx) {
   gActivePid = static_cast<uint16_t>(devDesc[10] | (devDesc[11] << 8));
   gActiveClass = devDesc[4];
 
-  uint8_t cfg[256] = {};
+  uint8_t cfg[512] = {};
   if (xhciControlIn(slotId, 0x80, 6, 0x0200, 0, 9, cfg)) {
     uint16_t total = static_cast<uint16_t>(cfg[2] | (cfg[3] << 8));
     if (total > sizeof(cfg)) total = sizeof(cfg);
     if (xhciControlIn(slotId, 0x80, 6, 0x0200, 0, total, cfg)) {
       uint8_t cfgVal = cfg[5];
-      bool isBot = false;
+      bool isBot = false, foundBot = false;
       uint8_t curHidProto = 0, curIf = 0;
       uint8_t epInAddr = 0, epOutAddr = 0;
       uint16_t epInMps = 512, epOutMps = 512;
@@ -867,15 +882,16 @@ void tryEnumerateXhciPort(uint32_t portIdx) {
         if (bType == 4 && pos + 9 <= total) {
           if (gActiveClass == 0) gActiveClass = cfg[pos + 5];
           curIf = cfg[pos + 2];
-          isBot = (cfg[pos + 5] == 0x08 && cfg[pos + 6] == 0x06 && cfg[pos + 7] == 0x50);
+          isBot = (!foundBot && cfg[pos + 5] == 0x08 && cfg[pos + 6] == 0x06 && cfg[pos + 7] == 0x50);
           curHidProto = (cfg[pos + 5] == 0x03 && (cfg[pos + 7] == 0x01 || cfg[pos + 7] == 0x02)) ? cfg[pos + 7] : 0u;
         } else if (bType == 5 && pos + 7 <= total) {
           const uint8_t addr = cfg[pos + 2];
           const uint8_t attr = cfg[pos + 3] & 3u;
           const uint16_t mps = static_cast<uint16_t>(cfg[pos + 4] | (cfg[pos + 5] << 8));
           if (isBot && attr == 2u) {
-            if (addr & 0x80u) { epInAddr = addr; epInMps = mps; }
-            else { epOutAddr = addr; epOutMps = mps; }
+            if (addr & 0x80u) { if (!epInAddr) { epInAddr = addr; epInMps = mps; } }
+            else { if (!epOutAddr) { epOutAddr = addr; epOutMps = mps; } }
+            if (epInAddr && epOutAddr) foundBot = true;
           } else if (curHidProto != 0 && attr == 3u && (addr & 0x80u)) {
             if (curHidProto == 1u && !kbdEpAddr) {
               kbdEpAddr = addr; kbdMps = mps ? mps : 8u; kbdIntv = cfg[pos + 6]; kbdIf = curIf;
@@ -887,7 +903,7 @@ void tryEnumerateXhciPort(uint32_t portIdx) {
         }
         pos += bLen;
       }
-      if (isBot && epInAddr && epOutAddr) {
+      if (foundBot && epInAddr && epOutAddr) {
         (void)xhciControlIn(slotId, 0x00, 9, cfgVal, 0, 0, nullptr);
         gBulkInDci = static_cast<uint8_t>(((epInAddr & 0xfu) * 2u) + 1u);
         gBulkOutDci = static_cast<uint8_t>((epOutAddr & 0xfu) * 2u);
@@ -1206,6 +1222,7 @@ void usbHostWorkerMain(void *, wait_result_t) {
           const uint32_t poff = gCapLen + 0x400 + (gActivePort - 1u) * 0x10;
           if ((rd32(gXhci, poff) & 1u) == 0) {
             printf(kUsbStrDisc, gActivePort);
+            disableXhciSlotLocked(gActiveSlot);
             gActiveSlot = 0; gActivePort = 0; gActiveVid = 0; gActivePid = 0; gMscBlocks = 0;
             gBulkInDci = 0; gBulkOutDci = 0;
             gHidKbdDci = 0; gHidMouseDci = 0; gHidKbdArmed = false; gHidMouseArmed = false;

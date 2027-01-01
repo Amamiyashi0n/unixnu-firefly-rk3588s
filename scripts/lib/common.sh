@@ -17,10 +17,10 @@ FIREFLY_LLVM_CLANG="${FIREFLY_LLVM_CLANG:-/opt/unixnu-linux/llvm/bin/clang-24}"
 FIREFLY_CLT_BIN="${FIREFLY_CLT_BIN:-/opt/unixnu-linux/CommandLineTools/usr/bin}"
 FIREFLY_SDK_STUBS="$REPO_ROOT/build/sequoia-metal/sdk-stubs"
 
-# Frozen Prelinked Kernel Invariants (Probe 305 + v306 perflevels + v307 Mali bundle mmap + v308 FJCVTZS + v309 FRINTTS/FlagM2 + v313 CS_TILER_OOM + v315-v317 7.65 GiB 5-bank lowram & dynamic 40-bit Venc/Vdec/Av1d IOMMUs + v318 DWC3 ADB recovery + v319 dynamic 512MB VRAM + v320 957MHz@850mV GPU + v324 13 dynamic low4g WC DMA drivers + v325 7.67 GiB 5-bank merged LOWRAM2 & 0 static DMA below 0x31400000 + v326 7.69 GiB / 99.16% 7-bank UEFI BootServices reclaim + v327 SavePanicInfo null-guard & NativeMaliMetal deferral.rs deadlock fix + v328 Rk3588GicPinPhy 8-core awake mask fix + v329 native macOS L2 en1 Wi-Fi ifnet retiring utun0/utun1/utun5 + v330 NativeEmmc internal eMMC/SSD metadata, AGX vendor/device IDs & firefly-sp-hook + v331 NativeEmmc whole-disk GUID_partition_scheme tag & bindfs /usr/sbin/system_profiler overlay + v332 Rk3588Gmac1 KEV_DL_LINK_ON/OFF events & Rk3588PcieSata auto hotplug thread + v333 Rk3588Wireless EHCI1 Periodic Frame List + 1ms iTD SCO Alt 0..5 isochronous engine)
-FROZEN_KERNEL_REL="build/sequoia-xnu/arm64-fileset/24H241-soft-pauth-apfs-v333.macho"
-FROZEN_KERNEL_ORIG_SHA256="4eaea0ded113489eafad101b4dc7a5980d5e154ec41fcd69b433526c48725d08"
-FROZEN_KERNEL_TRANSLATED_SHA256="0f097437f51e15209280914f19752d33337963e8fdbe84f064e419c0a9b27b10"
+# Frozen Prelinked Kernel Invariants (Probe 305 + v306 perflevels + v307 Mali bundle mmap + v308 FJCVTZS + v309 FRINTTS/FlagM2 + v313 CS_TILER_OOM + v315-v317 7.65 GiB 5-bank lowram & dynamic 40-bit Venc/Vdec/Av1d IOMMUs + v318 DWC3 ADB recovery + v319 dynamic 512MB VRAM + v320 957MHz@850mV GPU + v324 13 dynamic low4g WC DMA drivers + v325 7.67 GiB 5-bank merged LOWRAM2 & 0 static DMA below 0x31400000 + v326 7.69 GiB / 99.16% 7-bank UEFI BootServices reclaim + v327 SavePanicInfo null-guard & NativeMaliMetal deferral.rs deadlock fix + v328 Rk3588GicPinPhy 8-core awake mask fix + v329 native macOS L2 en1 Wi-Fi ifnet retiring utun0/utun1/utun5 + v330 NativeEmmc internal eMMC/SSD metadata, AGX vendor/device IDs & firefly-sp-hook + v331 NativeEmmc whole-disk GUID_partition_scheme tag & bindfs /usr/sbin/system_profiler overlay + v332 Rk3588Gmac1 KEV_DL_LINK_ON/OFF events & Rk3588PcieSata auto hotplug thread + v333 Rk3588Wireless EHCI1 Periodic Frame List + 1ms iTD SCO Alt 0..5 isochronous engine + v334 Rk3588UsbHost composite BOT fix, xHCI Disable Slot cleanup, 512B cfg descriptor)
+FROZEN_KERNEL_REL="build/sequoia-xnu/arm64-fileset/24H241-soft-pauth-apfs-v334.macho"
+FROZEN_KERNEL_ORIG_SHA256="f61c5bc8f4dea813e70fb0d6e9f78c20b50c4073cbc3ba33793208303b8fe351"
+FROZEN_KERNEL_TRANSLATED_SHA256="442d56b5ac66c274bc5cee7c6fc754710795fcf6a49f6ce4a0a4da9c03547d17"
 FROZEN_ADT_BYTES=15304
 
 AGENT_FILES=(
