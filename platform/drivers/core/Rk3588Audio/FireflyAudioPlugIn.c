@@ -211,6 +211,9 @@ static void ensureBtAudioRing(void) {
         return;
     }
     FireflyBtAudioRing *r = m;
+    const Boolean reuse = (r->magic == FIREFLY_BT_AUDIO_MAGIC &&
+                           r->version == FIREFLY_BT_AUDIO_VERSION &&
+                           r->ring_frames == FIREFLY_BT_AUDIO_RING_FRAMES);
     r->magic = FIREFLY_BT_AUDIO_MAGIC;
     r->version = FIREFLY_BT_AUDIO_VERSION;
     r->sample_rate = FIREFLY_BT_AUDIO_RATE;
@@ -219,6 +222,13 @@ static void ensureBtAudioRing(void) {
     r->active = 0;
     r->peak_s16 = 0;
     r->reserved = 0;
+    if (reuse) {
+        gBtWriteCursor = __atomic_load_n(&r->write_pos, __ATOMIC_ACQUIRE);
+    } else {
+        __atomic_store_n(&r->write_pos, 0ULL, __ATOMIC_RELEASE);
+        __atomic_store_n(&r->read_pos, 0ULL, __ATOMIC_RELEASE);
+        gBtWriteCursor = 0;
+    }
     gBtRing = r;
     os_log_info(OS_LOG_DEFAULT, "FireflyAudio: BT audio ring mapped (%zu B)", sz);
 }
