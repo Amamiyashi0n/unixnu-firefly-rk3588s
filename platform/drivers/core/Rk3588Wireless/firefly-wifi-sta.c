@@ -2285,6 +2285,7 @@ static void configure_wifi_en1_dhcp(WifiStaCtx *s) {
   if (h) {
     fn_SCDynamicStoreCreate fn_create = (fn_SCDynamicStoreCreate)dlsym(h, "SCDynamicStoreCreate");
     fn_SCDynamicStoreSetValue fn_set  = (fn_SCDynamicStoreSetValue)dlsym(h, "SCDynamicStoreSetValue");
+    fn_SCDynamicStoreCopyValue fn_cpy = (fn_SCDynamicStoreCopyValue)dlsym(h, "SCDynamicStoreCopyValue");
     typedef Boolean (*fn_SCDynamicStoreRemoveValue)(SCDynamicStoreRef_t, CFStringRef);
     fn_SCDynamicStoreRemoveValue fn_rm = (fn_SCDynamicStoreRemoveValue)dlsym(h, "SCDynamicStoreRemoveValue");
     if (fn_create && fn_rm) {
@@ -2306,6 +2307,40 @@ static void configure_wifi_en1_dhcp(WifiStaCtx *s) {
             CFRelease(if_dict);
           }
           if (if_cf) CFRelease(if_cf);
+          // Deduplicate live SCDynamicStore Setup:/Network/Global/IPv4 ServiceOrder so SPNetworkDataType matches preferences.plist.
+          if (fn_cpy) {
+            CFPropertyListRef gip = fn_cpy(sc, CFSTR("Setup:/Network/Global/IPv4"));
+            if (gip && CFGetTypeID(gip) == CFDictionaryGetTypeID()) {
+              CFTypeRef order_raw = CFDictionaryGetValue((CFDictionaryRef)gip, CFSTR("ServiceOrder"));
+              if (order_raw && CFGetTypeID(order_raw) == CFArrayGetTypeID()) {
+                CFArrayRef order = (CFArrayRef)order_raw;
+                CFIndex cnt = CFArrayGetCount(order);
+                CFMutableArrayRef dedup = CFArrayCreateMutable(kCFAllocatorDefault, cnt, &kCFTypeArrayCallBacks);
+                if (dedup) {
+                  bool dup_found = false;
+                  for (CFIndex i = 0; i < cnt; ++i) {
+                    CFTypeRef elem = CFArrayGetValueAtIndex(order, i);
+                    bool already = false;
+                    for (CFIndex j = 0; j < CFArrayGetCount(dedup); ++j) {
+                      if (CFEqual(CFArrayGetValueAtIndex(dedup, j), elem)) { already = true; break; }
+                    }
+                    if (already) dup_found = true;
+                    else CFArrayAppendValue(dedup, elem);
+                  }
+                  if (dup_found) {
+                    CFMutableDictionaryRef ng = CFDictionaryCreateMutableCopy(kCFAllocatorDefault, 0, (CFDictionaryRef)gip);
+                    if (ng) {
+                      CFDictionarySetValue(ng, CFSTR("ServiceOrder"), dedup);
+                      (void)fn_set(sc, CFSTR("Setup:/Network/Global/IPv4"), ng);
+                      CFRelease(ng);
+                    }
+                  }
+                  CFRelease(dedup);
+                }
+              }
+            }
+            if (gip) CFRelease(gip);
+          }
         }
         CFRelease(sc);
       }
@@ -2944,6 +2979,13 @@ static void ba_release_to(WifiStaCtx *s, BaRxReorder *ba, uint16_t target_sn) {
   ba_flush_ready(s, ba);
 }
 
+static bool ba_any_buffered(const WifiStaCtx *s) {
+  for (int t = 0; t < 8; ++t) {
+    if (s->ba[t].active && s->ba[t].buffered > 0u) return true;
+  }
+  return false;
+}
+
 static void ba_flush_expired(WifiStaCtx *s, uint64_t now) {
   for (int t = 0; t < 8; ++t) {
     BaRxReorder *ba = &s->ba[t];
@@ -3123,7 +3165,7 @@ static void *eth_reader_thread(void *arg) {
     req.user_buf   = (uint64_t)(uintptr_t)buf;
     req.buf_len    = sizeof(buf);
     req.max_frames = 32u;
-    req.timeout_ms = 50u;
+    req.timeout_ms = 250u;
     if (ioctl(s->wl_fd, FIREFLY_WL_IOC_ETH_TX_DEQ, &req) != 0 || req.out_frames == 0u) continue;
 
     uint32_t off = 0u, pushed = 0u;
@@ -3966,7 +4008,7 @@ int main(int argc, char **argv) {
       // Full-Duplex Streaming Mode: TX runs concurrently in tx_worker_thread; RX pulls continuously with ZERO IAAD!
       bool hot = (now_us() - s.last_active_us) < 250000ULL;
       uint32_t prev_ip = s.rx_ip_pkts;
-      uint32_t rx_n = rtw_poll_rx_once(&s, hot ? 20u : 50u, cb_data_plane, NULL);
+      uint32_t rx_n = rtw_poll_rx_once(&s, (hot || ba_any_buffered(&s)) ? 20u : 150u, cb_data_plane, NULL);
       eth_rx_flush(&s);
       if (rx_n >= 2u || s.rx_ip_pkts != prev_ip) {
         s.last_active_us = now_us();

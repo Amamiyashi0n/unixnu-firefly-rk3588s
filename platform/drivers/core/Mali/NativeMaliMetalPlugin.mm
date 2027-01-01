@@ -166,7 +166,11 @@ static void mlog(const char *fmt, ...) {
     va_end(ap);
     msg[sizeof(msg) - 1] = '\0';
 
-    fprintf(stderr, "NativeMaliMetal: %s\n", msg);
+    static int sStderr = -1;
+    if (sStderr < 0) sStderr = (getenv("FIREFLY_MALI_LOG") != nullptr) ? 1 : 0;
+    if (sStderr || strstr(msg, "missing ") || strstr(msg, "FAIL") || strstr(msg, "ERROR") || strstr(msg, "threw")) {
+        fprintf(stderr, "NativeMaliMetal: %s\n", msg);
+    }
     os_log(OS_LOG_DEFAULT, "NativeMaliMetal: %{public}s", msg);
 
     pthread_mutex_lock(&gLogMu);

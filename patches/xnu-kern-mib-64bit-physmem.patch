@@ -1,8 +1,8 @@
 diff --git a/bsd/kern/kern_mib.c b/bsd/kern/kern_mib.c
-index c521960..a2edda6 100644
+index c521960..8034797 100644
 --- a/bsd/kern/kern_mib.c
 +++ b/bsd/kern/kern_mib.c
-@@ -304,6 +304,60 @@ sysctl_hw_generic(__unused struct sysctl_oid *oidp, void *arg1,
+@@ -304,6 +304,68 @@ sysctl_hw_generic(__unused struct sysctl_oid *oidp, void *arg1,
  	 * does not exist in this system.
  	 */
  	int perflevel = (int)arg1;
@@ -57,13 +57,21 @@ index c521960..a2edda6 100644
 +			default:
 +				break;
 +			}
++		} else if (ff_arg2 == HW_L2CACHESIZE) {
++			val = 131072;
++			qval = val;
++			return ff_doquad ? SYSCTL_RETURN(req, qval) : SYSCTL_RETURN(req, val);
++		} else if (ff_arg2 == HW_L3CACHESIZE) {
++			val = 3145728;
++			qval = val;
++			return ff_doquad ? SYSCTL_RETURN(req, qval) : SYSCTL_RETURN(req, val);
 +		}
 +	}
 +#endif
  	int n_perflevels = __builtin_popcount(ml_get_cpu_types());
  
  	if (arg2 & CTLHW_PERFLEVEL) {
-@@ -575,9 +629,13 @@ sysctl_hw_generic(__unused struct sysctl_oid *oidp, void *arg1,
+@@ -575,9 +637,13 @@ sysctl_hw_generic(__unused struct sysctl_oid *oidp, void *arg1,
  #endif
  	case HW_USERMEM:
  	{
@@ -80,16 +88,19 @@ index c521960..a2edda6 100644
  	}
  	case HW_EPOCH:
  		epochTemp = PEGetPlatformEpoch();
-@@ -630,7 +688,7 @@ sysctl_hw_cachesize(struct sysctl_oid *oidp __unused, void *arg1 __unused,
+@@ -630,9 +696,9 @@ sysctl_hw_cachesize(struct sysctl_oid *oidp __unused, void *arg1 __unused,
  #elif __arm64__
  	cluster_type_t min_perflevel_cluster_type = cpu_type_for_perflevel(__builtin_popcount(ml_get_cpu_types()) - 1);
  
 -	cachesize[0] = ml_get_machine_mem();
 +	cachesize[0] = mem_size;
  	cachesize[1] = cache_info_type(min_perflevel_cluster_type)->c_dsize; /* Using the DCache */
- 	cachesize[2] = cache_info_type(min_perflevel_cluster_type)->c_l2size;
+-	cachesize[2] = cache_info_type(min_perflevel_cluster_type)->c_l2size;
++	cachesize[2] = 131072; /* RK3588S E-core (Cortex-A55) L2; shared DSU L3 is 3 MiB */
  #else
-@@ -1014,8 +1072,20 @@ SYSCTL_PROC(_hw, HW_MACHINE, machine, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_MASK
+ #error unknown architecture
+ #endif
+@@ -1014,8 +1080,20 @@ SYSCTL_PROC(_hw, HW_MACHINE, machine, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_MASK
  SYSCTL_PROC(_hw, HW_MODEL, model, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_MASKED | CTLFLAG_LOCKED, 0, HW_MODEL, sysctl_hw_generic, "A", "");
  SYSCTL_PROC(_hw, HW_TARGET, target, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_MASKED | CTLFLAG_LOCKED, 0, HW_TARGET, sysctl_hw_generic, "A", "");
  SYSCTL_PROC(_hw, HW_PRODUCT, product, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_MASKED | CTLFLAG_LOCKED, 0, HW_PRODUCT, sysctl_hw_generic, "A", "");

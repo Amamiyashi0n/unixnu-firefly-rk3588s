@@ -401,6 +401,20 @@ static NSData *patch_xml_output(NSData *raw, const BtLiveInfo *bt) {
           it[@"spdisplays_vendor"] = @"ARM (0x13b5)";
           changed = YES;
         }
+        NSArray *ndrvs = it[@"spdisplays_ndrvs"];
+        if ([ndrvs isKindOfClass:[NSArray class]]) {
+          for (id drv in ndrvs) {
+            if (![drv isKindOfClass:[NSMutableDictionary class]]) continue;
+            if ([drv[@"_name"] isEqualToString:@"Color LCD"]) {
+              drv[@"_name"] = @"Firefly HDMI0 1080p60";
+              changed = YES;
+            }
+            if ([drv[@"spdisplays_connection_type"] isEqualToString:@"spdisplays_internal"]) {
+              drv[@"spdisplays_connection_type"] = @"spdisplays_hdmi";
+              changed = YES;
+            }
+          }
+        }
       }
     } else if ([dt isEqualToString:@"SPStorageDataType"]) {
       for (id it in items) {
@@ -490,6 +504,15 @@ static NSString *patch_text_output(NSString *text, const BtLiveInfo *bt,
       }
       if ([trim isEqualToString:@"Vendor: Apple (0x106b)"]) {
         [out addObject:@"      Vendor: ARM (0x13b5)"];
+        continue;
+      }
+      if ([line isEqualToString:@"        Color LCD:"]) {
+        [out addObject:@"        Firefly HDMI0 1080p60:"];
+        continue;
+      }
+      if ([trim isEqualToString:@"Connection Type: Internal"] ||
+          [trim isEqualToString:@"Connection Type: spdisplays_hdmi"]) {
+        [out addObject:@"          Connection Type: HDMI"];
         continue;
       }
     }

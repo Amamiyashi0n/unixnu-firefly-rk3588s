@@ -27,6 +27,7 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/sysctl.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include "../Rk3588Wireless/Rk3588Wireless.h"
@@ -950,7 +951,7 @@ static void *btInReaderThread(void *arg) {
                 uint64_t tNow = nowMs();
                 BOOL busyCmd = (gPendingRealCmds > 0 || gBtEvtCount < 25);
                 BOOL recentEvt = (gLastRealEvtMs != 0 && tNow >= gLastRealEvtMs && (tNow - gLastRealEvtMs) < 250ull);
-                preq.timeout_ms = (busyCmd || evtAsmLen > 0) ? 12u : (recentEvt ? 2u : 1u);
+                preq.timeout_ms = (busyCmd || evtAsmLen > 0) ? 12u : 1u;
                 int rc = ioctl(gWlFd, FIREFLY_WL_IOC_PIPE, &preq);
                 int savedErrno = (rc < 0) ? errno : 0;
                 if (dbgPipe < 3) {
@@ -989,7 +990,7 @@ static void *btInReaderThread(void *arg) {
                         waitEvtWakeUs(1000, wakeSeq);
                     } else if (recentEvt) {
                         idleBackoffUs = 0;
-                        waitEvtWakeUs(5000, wakeSeq);
+                        waitEvtWakeUs(15000, wakeSeq);
                     } else {
                         idleBackoffUs = (idleBackoffUs < 25000) ? 25000
                                       : (idleBackoffUs < 50000 ? 50000
@@ -2259,6 +2260,14 @@ int main(int argc, const char *argv[]) {
 
         signal(SIGTERM, onSignal);
         signal(SIGINT, onSignal);
+
+        {
+            struct stat logSt;
+            if (fstat(STDERR_FILENO, &logSt) == 0 && S_ISREG(logSt.st_mode) && logSt.st_size > 512 * 1024) {
+                (void)ftruncate(STDERR_FILENO, 0);
+                (void)lseek(STDERR_FILENO, 0, SEEK_SET);
+            }
+        }
 
         gDevices = [[NSMutableDictionary alloc] init];
         gEndpoints = [[NSMutableDictionary alloc] init];

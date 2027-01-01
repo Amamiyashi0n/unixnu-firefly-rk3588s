@@ -967,7 +967,7 @@ __attribute__((noinline)) int ehciRxDeqLocked(uint64_t ubuf, uint32_t maxLen, ui
     }
     if (!retired) {
       for (uint32_t m = 0u; m < timeoutMs && gRxStreamActive; ) {
-        uint32_t step = (timeoutMs > 4u && m >= 10u) ? 4u : ((timeoutMs > 4u && m >= 2u) ? 2u : 1u);
+        uint32_t step = (timeoutMs <= 4u) ? 1u : (m >= 48u ? 16u : (m >= 16u ? 8u : (m >= 4u ? 4u : (m >= 2u ? 2u : 1u))));
         if (step > timeoutMs - m) step = timeoutMs - m;
         IOSleep(step);
         m += step;
