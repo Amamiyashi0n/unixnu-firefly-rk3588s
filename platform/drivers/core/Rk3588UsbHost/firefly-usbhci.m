@@ -333,6 +333,7 @@ static DevCtx gDevCtx[MAX_DEV_ADDR];
 static volatile int gWlFd = -1;
 static volatile int gEnumDone = 0;
 static volatile int gBtEnumDone = 0;
+static volatile uint32_t gPortsPoweredMask = 0;
 static volatile int gPort2EnumDone = 0;
 static volatile int gBtDevAddr = 0;
 static volatile int gBtReadersStarted = 0;
@@ -1587,7 +1588,7 @@ static void startWakeKeeper(void) {
                 if (ms > 50000 && !gBtReadersStarted) break;
                 // Proven silicon cadence (Probes 505/506/511/513/514 vs 504/516): back-to-back
                 // UsbForcePower(3) overlaps AppleUSBUserHCI's immediate sleep drop so PortPowerOn,
-                // DeviceCreate, and GET_DESCRIPTOR land while serviceState==1; retain drops to ~42 post-enum.
+                // DeviceCreate, and GET_DESCRIPTOR land while serviceState==1; retain drops to ~42-66 post-enum.
                 if (kr != KERN_SUCCESS) usleep(50000);
             } else if (!gPort2EnumDone && !port2WakeDone) {
                 if (tPort2Wait == 0) tPort2Wait = mach_absolute_time();
@@ -1929,6 +1930,11 @@ static void handleCommand(IOUSBHostControllerInterface *controller, IOUSBHostCIM
         }
         if (t == IOUSBHostCIMessageTypePortPowerOn) {
             psm.powered = YES;
+            if (psm.portNumber >= 1u && psm.portNumber <= 5u) {
+                uint32_t mask = __atomic_fetch_or(&gPortsPoweredMask, (1u << psm.portNumber), __ATOMIC_RELAXED) | (1u << psm.portNumber);
+                fprintf(stderr, "firefly-usbhci: PortPowerOn p%lu mask=0x%x\n", (unsigned long)psm.portNumber, mask);
+                fflush(stderr);
+            }
             [psm respondToCommand:&command status:IOUSBHostCIMessageStatusSuccess error:&err];
             startWakeKeeper();
             if (psm.portNumber == 1) {
@@ -1946,6 +1952,9 @@ static void handleCommand(IOUSBHostControllerInterface *controller, IOUSBHostCIM
             }
         } else if (t == IOUSBHostCIMessageTypePortPowerOff) {
             psm.powered = NO;
+            if (psm.portNumber >= 1u && psm.portNumber <= 5u) {
+                __atomic_fetch_and(&gPortsPoweredMask, ~(1u << psm.portNumber), __ATOMIC_RELAXED);
+            }
             [psm respondToCommand:&command status:IOUSBHostCIMessageStatusSuccess error:&err];
         } else if (t == IOUSBHostCIMessageTypePortReset) {
             IOUSBHostCIDeviceSpeed spd = IOUSBHostCIDeviceSpeedNone;

@@ -740,6 +740,8 @@ void native_legacy_display_late_probe(void) {
                 const uint8_t builtIn = 1u;
                 if (OSData *d = OSData::withBytes("sgx", 4))               { sgx->setProperty("device_type", d); d->release(); }
                 if (OSData *d = OSData::withBytes("Arm Mali-G610 MC4", 18)){ sgx->setProperty("model", d); d->release(); }
+                if (OSData *d = OSData::withBytes("ARM", 4))               { sgx->setProperty("vendor-name", d); d->release(); }
+                if (OSData *d = OSData::withBytes("Arm Mali-G610 MC4", 18)){ sgx->setProperty("device-name", d); d->release(); }
                 if (OSData *d = OSData::withBytes(&gpuCores, 4))           { sgx->setProperty("gpu-core-count", d); d->release(); }
                 if (OSData *d = OSData::withBytes(&vendId, 4))             { sgx->setProperty("vendor-id", d); d->release(); }
                 if (OSData *d = OSData::withBytes(&devId, 4))              { sgx->setProperty("device-id", d); d->release(); }
@@ -762,6 +764,8 @@ void native_legacy_display_late_probe(void) {
                     if (agxSvc) {
                         const uint32_t gpuVend = 0x13b5u, gpuDev = 0xa867u;
                         agxSvc->setProperty("model", "Arm Mali-G610 MC4");
+                        agxSvc->setProperty("vendor-name", "ARM");
+                        agxSvc->setProperty("device-name", "Arm Mali-G610 MC4");
                         if (OSData *vd = OSData::withBytes(&gpuVend, 4)) { agxSvc->setProperty("vendor-id", vd); vd->release(); }
                         if (OSData *dd = OSData::withBytes(&gpuDev, 4))  { agxSvc->setProperty("device-id", dd); dd->release(); }
                         agxSvc->setProperty("gpu-core-count", 4ULL, 32);

@@ -108,6 +108,12 @@
 #include "EmmcHost.h"
 #include "Gpt.h"
 #include "RootManifest.h"
+#include "VirtualGpt.h"
+
+// Keep verbose diagnostic format strings in __DATA_CONST,__const so __TEXT stays inside its
+// prelink fileset hole (0x18c000).
+#define FF_EMMC_KSTR(s) ([]() -> const char * { static const char __attribute__((section("__DATA_CONST,__const"))) _k[] = s; return _k; }())
+#define IOLog(fmt, ...) (IOLog)(FF_EMMC_KSTR(fmt), ##__VA_ARGS__)
 
 // xnu's own device-memory mapper (osfmk/arm/machine_routines.h), as the platform code uses it
 // for the GIC and the UART. Declared here because the driver does not include that header.
@@ -376,7 +382,8 @@ class NativeEmmc : public IOService {
   // `role` is what the kernel will later ask about the window: 0 none, 1 the "OS" window (the root
   // volume, native_emmc_root_trusted), 2 the "SystemOS" window (the cryptex volume,
   // native_emmc_volume_device and native_emmc_cache_trusted).
-  NativeEmmcBlock *publishWindow(const char *label, uint64_t first, uint64_t blocks, unsigned role = 0, bool writable = false);
+  NativeEmmcBlock *publishWindow(const char *label, uint64_t first, uint64_t blocks, unsigned role = 0, bool writable = false,
+                                 bool enableVgpt = false);
   void publishRoot();
   static void rootPublisher(void *self, wait_result_t);
 
@@ -497,9 +504,12 @@ class NativeEmmcBlock : public IOBlockStorageDevice {
   bool online = false;
   bool writable = false;            // card window the host core may write (the Data window of emmc-data-persist=1)
   bool removable = false;
+  bool vgptEnabled = false;         // in-memory Protective MBR + GPT wrapper around [first .. first+physBlocks-1]
+  emmc::VirtualGpt vgpt = {};
 
  public:
-  bool configure(NativeEmmc *controller, const char *name, uint64_t firstBlock, uint64_t blockCount, bool canWrite = false);
+  bool configure(NativeEmmc *controller, const char *name, uint64_t firstBlock, uint64_t blockCount, bool canWrite = false,
+                 bool enableVgpt = false, unsigned role = 0);
   bool configureRam(const char *name, uint8_t *memory, uint64_t bytes);
   bool configureExternal(const char *name, uint32_t blockSize, uint64_t blockCount, bool isRemovable, bool canWrite,
                          FireflyExtBlockIoFn ioFn, void *ctx);
@@ -539,12 +549,20 @@ class NativeEmmcBlock : public IOBlockStorageDevice {
 
 OSDefineMetaClassAndStructors(NativeEmmcBlock, IOBlockStorageDevice)
 
-bool NativeEmmcBlock::configure(NativeEmmc *controller, const char *name, uint64_t firstBlock, uint64_t blockCount, bool canWrite) {
-  if (!controller || !name || !blockCount || firstBlock > UINT64_MAX - blockCount ||
-      blockCount > UINT64_MAX / emmc::kBlockBytes) return false;
+bool NativeEmmcBlock::configure(NativeEmmc *controller, const char *name, uint64_t firstBlock, uint64_t blockCount, bool canWrite,
+                                bool enableVgpt, unsigned role) {
+  if (!controller || !name || !blockCount || firstBlock > UINT64_MAX - blockCount) return false;
+  if (enableVgpt) {
+    if (!vgpt.init(blockCount, role, name) || vgpt.totalBlocks() > UINT64_MAX / emmc::kBlockBytes) return false;
+    vgptEnabled = true;
+    blocks = vgpt.totalBlocks();
+  } else {
+    if (blockCount > UINT64_MAX / emmc::kBlockBytes) return false;
+    vgptEnabled = false;
+    blocks = blockCount;
+  }
   owner = controller;
   first = firstBlock;
-  blocks = blockCount;
   writable = canWrite;
   strlcpy(label, name, sizeof(label));
   bounce = static_cast<uint8_t *>(IOMallocData(kChunkBytes));
@@ -676,20 +694,47 @@ IOReturn NativeEmmcBlock::doAsyncReadWrite(IOMemoryDescriptor *buffer, UInt64 bl
   const IODirection cardDirection = buffer->getDirection();
   const bool write = cardDirection == kIODirectionOut;
   if (cardDirection != kIODirectionIn && !(writable && write)) return kIOReturnNotWritable;
+  if (vgptEnabled && write && !vgpt.isDataRange(block, count)) return kIOReturnNotWritable;
   if (!online) return kIOReturnNotReady;
 
   uint64_t serial = __atomic_fetch_add(&native_emmc_block_requests, 1, __ATOMIC_RELAXED);
   if (serial < kRequestLogLines) {
-    IOLog("NativeEmmcBlock[%s]: %s #%llu lba %llu count %llu\n", label, write ? "write" : "read", ull(serial), ull(block), ull(count));
+    IOLog("NativeEmmcBlock[%s]: %s #%llu lba %llu count %llu%s\n", label, write ? "write" : "read", ull(serial), ull(block), ull(count),
+          vgptEnabled ? " (vgpt)" : "");
   }
   const uint64_t total = count * emmc::kBlockBytes;
   uint64_t done = 0;
   IOReturn result = kIOReturnSuccess;
   IOLockLock(lock);
   while (done < total) {
-    uint32_t chunk = static_cast<uint32_t>(total - done > kChunkBytes ? kChunkBlocks : (total - done) / emmc::kBlockBytes);
+    const uint64_t curLba = block + done / emmc::kBlockBytes;
+    const uint64_t remBlocks = (total - done) / emmc::kBlockBytes;
+    // Synthesize Protective MBR / Primary GPT / Backup GPT sectors on reads outside the physical window.
+    if (vgptEnabled && !write && (curLba < vgpt.dataFirst() || curLba >= vgpt.dataEnd())) {
+      uint64_t synAvail = (curLba < vgpt.dataFirst()) ? (vgpt.dataFirst() - curLba) : remBlocks;
+      uint32_t synBlocks = static_cast<uint32_t>(synAvail > remBlocks ? remBlocks : synAvail);
+      if (synBlocks > kChunkBlocks) synBlocks = kChunkBlocks;
+      for (uint32_t i = 0; i < synBlocks; ++i) {
+        vgpt.fillSector(curLba + i, bounce + i * emmc::kBlockBytes);
+      }
+      const uint32_t synBytes = synBlocks * emmc::kBlockBytes;
+      if (buffer->writeBytes(done, bounce, synBytes) != synBytes) {
+        result = kIOReturnIOError;
+        break;
+      }
+      done += synBytes;
+      continue;
+    }
+    uint64_t physBlocksRem = remBlocks;
+    uint64_t physLba = first + curLba;
+    if (vgptEnabled) {
+      const uint64_t dataAvail = vgpt.dataEnd() - curLba;
+      if (physBlocksRem > dataAvail) physBlocksRem = dataAvail;
+      physLba = first + (curLba - vgpt.dataFirst());
+    }
+    uint32_t chunk = static_cast<uint32_t>(physBlocksRem > kChunkBlocks ? kChunkBlocks : physBlocksRem);
     const uint32_t chunkBytes = chunk * emmc::kBlockBytes;
-    const uint64_t at = first + block + done / emmc::kBlockBytes;
+    const uint64_t at = physLba;
     bool sgDone = false;
     if (owner->dmaReady()) {
       emmc::SgEntry segs[emmc::kMaxAdmaDesc];
@@ -1064,15 +1109,26 @@ bool originalStorageClassMatches() {
   return baseSize == sizeof(IOBlockStorageDevice) && serviceSize == sizeof(IOService) && linked;
 }
 
+bool hasGuidPartitionScheme() {
+  if (!originalStorageClassMatches()) return false;
+  const OSSymbol *name = OSSymbol::withCString("IOGUIDPartitionScheme");
+  const OSMetaClass *meta = name ? OSMetaClass::getMetaClassWithName(name) : nullptr;
+  if (name) name->release();
+  IOLog("NativeEmmc: IOGUIDPartitionScheme metaclass %s\n", meta ? "present" : "absent");
+  return meta != nullptr;
+}
+
 }  // namespace
 
-NativeEmmcBlock *NativeEmmc::publishWindow(const char *label, uint64_t first, uint64_t blocks, unsigned role, bool writable) {
+NativeEmmcBlock *NativeEmmc::publishWindow(const char *label, uint64_t first, uint64_t blocks, unsigned role, bool writable,
+                                           bool enableVgpt) {
   if (!originalStorageClassMatches()) {
     IOLog("NativeEmmc: refusing to publish %s: the original storage classes are not the ones the driver was built for\n", label);
     return nullptr;
   }
   NativeEmmcBlock *device = OSTypeAlloc(NativeEmmcBlock);
-  if (!device || !device->init(static_cast<OSDictionary *>(nullptr)) || !device->configure(this, label, first, blocks, writable) ||
+  if (!device || !device->init(static_cast<OSDictionary *>(nullptr)) ||
+      !device->configure(this, label, first, blocks, writable, enableVgpt, role) ||
       !device->attach(this)) {
     IOLog("NativeEmmc: cannot prepare block device %s\n", label);
     if (device) device->release();
@@ -1089,8 +1145,8 @@ NativeEmmcBlock *NativeEmmc::publishWindow(const char *label, uint64_t first, ui
   }
   // Started objects keep their reference: IOMedia clients hold the device for the life of the system.
   __atomic_fetch_add(&native_emmc_blocks_published, 1, __ATOMIC_RELAXED);
-  IOLog("NativeEmmc: published %s: lba %llu + %llu blocks (%llu MiB), %s\n", device->windowLabel(), ull(first), ull(blocks),
-        ull(blocks >> 11), writable ? "WRITABLE" : "read-only");
+  IOLog("NativeEmmc: published %s: lba %llu + %llu blocks (%llu MiB), %s%s\n", device->windowLabel(), ull(first), ull(blocks),
+        ull(blocks >> 11), writable ? "WRITABLE" : "read-only", enableVgpt ? ", vgpt=1" : "");
   return device;
 }
 
@@ -1565,15 +1621,16 @@ void tagWholeMediaGpt(IOService *window) {
     IOService *m = static_cast<IOService *>(e);
     if (m->getProperty("Whole") != kOSBooleanTrue) continue;
     OSString *c = static_cast<OSString *>(m->getProperty("Content"));
-    if (c && c->getLength()) continue;
-    m->setProperty("Content", "GUID_partition_scheme");
-    m->setProperty("Content Hint", "GUID_partition_scheme");
+    if (!c || !c->getLength()) m->setProperty("Content", "GUID_partition_scheme");
+    OSString *ch = static_cast<OSString *>(m->getProperty("Content Hint"));
+    if (!ch || !ch->getLength()) m->setProperty("Content Hint", "GUID_partition_scheme");
     break;
   }
   it->release();
 }
 
 void NativeEmmc::publishRoot() {
+  const bool useVgpt = bootArg("emmc-vgpt", 1) != 0 && hasGuidPartitionScheme();
   for (unsigned position = 0; position < rootPlan.count; ++position) {
     const emmc::RootWindow &window = root.window[rootPlan.order[position]];
     const uint64_t winFirst = rootLba + window.offset / emmc::kBlockBytes;
@@ -1585,7 +1642,8 @@ void NativeEmmc::publishRoot() {
       IOLog("NativeEmmc: emmc-os-rw=1: OS window %llu..%llu writable=%d\n",
             ull(winFirst), ull(winFirst + winBlocks - 1), winWritable ? 1 : 0);
     }
-    NativeEmmcBlock *device = publishWindow(window.name, winFirst, winBlocks, winRole, winWritable);
+    const bool winVgpt = useVgpt && (winRole == 1u || winRole == 2u);
+    NativeEmmcBlock *device = publishWindow(window.name, winFirst, winBlocks, winRole, winWritable, winVgpt);
     if (!device) {
       IOLog("NativeEmmc: root publisher stops: %s did not publish\n", window.name);
       return;
@@ -1597,7 +1655,7 @@ void NativeEmmc::publishRoot() {
           ull(native_emmc_block_requests), ull(native_emmc_block_failures));
     mediaBelow(device, true);
   }
-  IOLog("NativeEmmc: all %u root windows published\n", rootPlan.count);
+  IOLog("NativeEmmc: all %u root windows published (vgpt=%d)\n", rootPlan.count, useVgpt ? 1 : 0);
 }
 
 void NativeEmmc::rootPublisher(void *self, wait_result_t) {

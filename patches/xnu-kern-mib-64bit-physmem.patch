@@ -1,0 +1,105 @@
+diff --git a/bsd/kern/kern_mib.c b/bsd/kern/kern_mib.c
+index c521960..c5be44c 100644
+--- a/bsd/kern/kern_mib.c
++++ b/bsd/kern/kern_mib.c
+@@ -304,6 +304,60 @@ sysctl_hw_generic(__unused struct sysctl_oid *oidp, void *arg1,
+ 	 * does not exist in this system.
+ 	 */
+ 	int perflevel = (int)arg1;
++#if defined(FIREFLY_MACOS_16K) && defined(ARM64_BOARD_CONFIG_BCM2837)
++	/*
++	 * RK3588S exposes 4x Cortex-A76 (P) + 4x Cortex-A55 (E) with 3 MiB shared DSU L3.
++	 * BCM2837 builds with __AMP__ == 0 (sched-slowcpus=240 handles core placement),
++	 * so report both perflevels here without altering cluster_type/pset invariants.
++	 */
++	{
++		const unsigned int ff_doquad = (unsigned int)arg2 & CTLHW_RETQUAD;
++		const unsigned int ff_arg2 = (unsigned int)arg2 & ~CTLHW_RETQUAD;
++		if (ff_arg2 == HW_NPERFLEVELS) {
++			val = 2;
++			return SYSCTL_RETURN(req, val);
++		}
++		if (ff_arg2 & CTLHW_PERFLEVEL) {
++			if (perflevel < 0 || perflevel >= 2) {
++				return ENOENT;
++			}
++			const bool is_p = (perflevel == 0);
++			switch (ff_arg2) {
++			case HW_PERFLEVEL_PHYSICALCPU:
++			case HW_PERFLEVEL_PHYSICALCPUMAX:
++			case HW_PERFLEVEL_LOGICALCPU:
++			case HW_PERFLEVEL_LOGICALCPUMAX:
++				val = 4;
++				return SYSCTL_RETURN(req, val);
++			case HW_PERFLEVEL_L1ICACHESIZE:
++			case HW_PERFLEVEL_L1DCACHESIZE:
++				val = is_p ? 65536 : 32768;
++				qval = val;
++				return ff_doquad ? SYSCTL_RETURN(req, qval) : SYSCTL_RETURN(req, val);
++			case HW_PERFLEVEL_L2CACHESIZE:
++				val = is_p ? 524288 : 131072;
++				qval = val;
++				return ff_doquad ? SYSCTL_RETURN(req, qval) : SYSCTL_RETURN(req, val);
++			case HW_PERFLEVEL_CPUSPERL2:
++				val = 1;
++				return SYSCTL_RETURN(req, val);
++			case HW_PERFLEVEL_L3CACHESIZE:
++				val = 3145728;
++				qval = val;
++				return ff_doquad ? SYSCTL_RETURN(req, qval) : SYSCTL_RETURN(req, val);
++			case HW_PERFLEVEL_CPUSPERL3:
++				val = 8;
++				return SYSCTL_RETURN(req, val);
++			case HW_PERFLEVEL_NAME: {
++				const char *nm = is_p ? "Performance" : "Efficiency";
++				return SYSCTL_OUT(req, nm, strlen(nm) + 1);
++			}
++			default:
++				break;
++			}
++		}
++	}
++#endif
+ 	int n_perflevels = __builtin_popcount(ml_get_cpu_types());
+ 
+ 	if (arg2 & CTLHW_PERFLEVEL) {
+@@ -575,9 +629,13 @@ sysctl_hw_generic(__unused struct sysctl_oid *oidp, void *arg1,
+ #endif
+ 	case HW_USERMEM:
+ 	{
+-		int usermem = (int)(mem_size - vm_page_wire_count * page_size);
+-
+-		return SYSCTL_RETURN(req, usermem);
++		uint64_t wired = (uint64_t)vm_page_wire_count * (uint64_t)page_size;
++		uint64_t avail64 = (max_mem > wired) ? (max_mem - wired) : 0ULL;
++		if (req->oldptr != USER_ADDR_NULL && req->oldlen == sizeof(uint32_t)) {
++			uint32_t avail32 = (avail64 > UINT32_MAX) ? UINT32_MAX : (uint32_t)avail64;
++			return SYSCTL_OUT(req, &avail32, sizeof(avail32));
++		}
++		return SYSCTL_OUT(req, &avail64, sizeof(avail64));
+ 	}
+ 	case HW_EPOCH:
+ 		epochTemp = PEGetPlatformEpoch();
+@@ -1014,8 +1072,20 @@ SYSCTL_PROC(_hw, HW_MACHINE, machine, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_MASK
+ SYSCTL_PROC(_hw, HW_MODEL, model, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_MASKED | CTLFLAG_LOCKED, 0, HW_MODEL, sysctl_hw_generic, "A", "");
+ SYSCTL_PROC(_hw, HW_TARGET, target, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_MASKED | CTLFLAG_LOCKED, 0, HW_TARGET, sysctl_hw_generic, "A", "");
+ SYSCTL_PROC(_hw, HW_PRODUCT, product, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_MASKED | CTLFLAG_LOCKED, 0, HW_PRODUCT, sysctl_hw_generic, "A", "");
+-SYSCTL_COMPAT_UINT(_hw, HW_PHYSMEM, physmem, CTLFLAG_RD | CTLFLAG_MASKED | CTLFLAG_LOCKED, &mem_size, 0, "");
+-SYSCTL_PROC(_hw, HW_USERMEM, usermem, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_MASKED | CTLFLAG_LOCKED, 0, HW_USERMEM, sysctl_hw_generic, "I", "");
++static int
++sysctl_hw_physmem(__unused struct sysctl_oid *oidp, __unused void *arg1,
++    __unused int arg2, struct sysctl_req *req)
++{
++	if (req->oldptr != USER_ADDR_NULL && req->oldlen == sizeof(uint32_t)) {
++		uint32_t val32 = (uint32_t)(mem_size > UINT32_MAX ? UINT32_MAX : mem_size);
++		return SYSCTL_OUT(req, &val32, sizeof(val32));
++	}
++	uint64_t val64 = max_mem;
++	return SYSCTL_OUT(req, &val64, sizeof(val64));
++}
++
++SYSCTL_PROC(_hw, HW_PHYSMEM, physmem, CTLTYPE_QUAD | CTLFLAG_RD | CTLFLAG_MASKED | CTLFLAG_LOCKED, 0, 0, sysctl_hw_physmem, "Q", "");
++SYSCTL_PROC(_hw, HW_USERMEM, usermem, CTLTYPE_QUAD | CTLFLAG_RD | CTLFLAG_MASKED | CTLFLAG_LOCKED, 0, HW_USERMEM, sysctl_hw_generic, "Q", "");
+ SYSCTL_PROC(_hw, HW_EPOCH, epoch, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_MASKED | CTLFLAG_LOCKED, 0, HW_EPOCH, sysctl_hw_generic, "I", "");
+ SYSCTL_PROC(_hw, HW_VECTORUNIT, vectorunit, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_MASKED | CTLFLAG_LOCKED, 0, HW_VECTORUNIT, sysctl_hw_generic, "I", "");
+ SYSCTL_PROC(_hw, HW_L2SETTINGS, l2settings, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_MASKED | CTLFLAG_LOCKED, 0, HW_L2SETTINGS, sysctl_hw_generic, "I", "");
