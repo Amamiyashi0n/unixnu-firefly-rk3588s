@@ -7,7 +7,7 @@ source "$(cd "$(dirname "${BASH_SOURCE[0]}")/../lib" && pwd)/common.sh"
 PROBE_ID="${1:-}"
 init_scratch
 
-python3 - "$REPO_ROOT" "$FIREFLY_SCRATCH" "$FROZEN_KERNEL_TRANSLATED_SHA256" "$FROZEN_ADT_BYTES" "$PROBE_ID" <<'PY'
+python3 - "$REPO_ROOT" "$FIREFLY_SCRATCH" "$FROZEN_KERNEL_TRANSLATED_SHA256" "$FROZEN_ADT_BYTES" "$PROBE_ID" "$FROZEN_KERNEL_REL" <<'PY'
 import hashlib, json, shutil, struct, subprocess, sys, uuid, zlib
 from pathlib import Path
 
@@ -16,6 +16,7 @@ scratch = Path(sys.argv[2])
 exp_ksha = sys.argv[3]
 exp_adt = int(sys.argv[4])
 probe_id = sys.argv[5]
+frozen_kernel_rel = sys.argv[6]
 
 sys.path.insert(0, str(root / "refs/UniXNU-latest/scripts"))
 from unixnu.ipsw import im4p_payload
@@ -64,10 +65,12 @@ if "mali-pool=512" in toml_s:
     toml_s = toml_s.replace("mali-pool=512", "mali-pool=1024")
 if "mali-pool=768" in toml_s:
     toml_s = toml_s.replace("mali-pool=768", "mali-pool=1024")
+if "vsync=60 " in toml_s and "vsync-fixed=" not in toml_s:
+    toml_s = toml_s.replace("vsync=60 ", "vsync=60 vsync-fixed=1 ")
 if "bt-transport-override=" not in toml_s:
     toml_s = toml_s.replace("rk3588-lowram=1\"", "rk3588-lowram=1 bt-transport-override=0\"")
 toml_b = toml_s.encode("utf-8")
-kern_b = subprocess.check_output(["mtype", "-i", str(base_img), "::/EFI/UniXNU/Payloads/kernel.macho"])
+kern_b = (root / frozen_kernel_rel).read_bytes()
 adt_b = subprocess.check_output(["mtype", "-i", str(base_img), "::/EFI/UniXNU/Payloads/kernel.macho.adt"])
 
 assert hashlib.sha256(kern_b).hexdigest() == exp_ksha, "Frozen kernel SHA-256 mismatch!"

@@ -1,0 +1,104 @@
+[
+  {
+    "text_off": "0x3bc",
+    "reg": "x17",
+    "from_div": "0xd0dc",
+    "to_div": "0x6594"
+  },
+  {
+    "text_off": "0x89c",
+    "reg": "x17",
+    "from_div": "0x26fd",
+    "to_div": "0x74f2"
+  },
+  {
+    "text_off": "0x1524",
+    "reg": "x17",
+    "from_div": "0xd0dc",
+    "to_div": "0x6594"
+  },
+  {
+    "text_off": "0x1a64",
+    "reg": "x17",
+    "from_div": "0xd0dc",
+    "to_div": "0x6594"
+  },
+  {
+    "text_off": "0x20cc",
+    "reg": "x17",
+    "from_div": "0xe396",
+    "to_div": "0x9cdc"
+  },
+  {
+    "text_off": "0x270c",
+    "reg": "x17",
+    "from_div": "0xe396",
+    "to_div": "0x9cdc"
+  },
+  {
+    "text_off": "0x2ce4",
+    "reg": "x17",
+    "from_div": "0xd0dc",
+    "to_div": "0x6594"
+  },
+  {
+    "text_off": "0x3588",
+    "reg": "x17",
+    "from_div": "0x7dbf",
+    "to_div": "0x7713"
+  },
+  {
+    "text_off": "0x3620",
+    "reg": "x17",
+    "from_div": "0xd0dc",
+    "to_div": "0x6594"
+  },
+  {
+    "text_off": "0x38c0",
+    "reg": "x17",
+    "from_div": "0xd0dc",
+    "to_div": "0x6594"
+  },
+  {
+    "text_off": "0x54dc",
+    "reg": "x17",
+    "from_div": "0xd0dc",
+    "to_div": "0x6594"
+  },
+  {
+    "text_off": "0x5644",
+    "reg": "x17",
+    "from_div": "0xd0dc",
+    "to_div": "0x6594"
+  },
+  {
+    "text_off": "0x5e74",
+    "reg": "x17",
+    "from_div": "0xc697",
+    "to_div": "0xdcfc"
+  },
+  {
+    "text_off": "0x6348",
+    "reg": "x16",
+    "from_div": "0x7dbf",
+    "to_div": "0x7713"
+  },
+  {
+    "text_off": "0x6428",
+    "reg": "x16",
+    "from_div": "0x7dbf",
+    "to_div": "0x7713"
+  },
+  {
+    "text_off": "0x65c8",
+    "reg": "x17",
+    "from_div": "0x38ea",
+    "to_div": "0xcaa"
+  },
+  {
+    "text_off": "0x6e2c",
+    "reg": "x16",
+    "from_div": "0x7dbf",
+    "to_div": "0x7713"
+  }
+]

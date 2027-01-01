@@ -3903,6 +3903,7 @@ int main(int argc, char **argv) {
   uint64_t last_ipck  = t_start;
   uint64_t last_dhcpr = t_start;
   int      dhcp_retry = 0;
+  bool     warm_reload = false;
 
   while (!g_stop) {
     if (s.need_reconnect) {
@@ -3916,8 +3917,16 @@ int main(int argc, char **argv) {
       }
       strlcpy(s.state_str, "reconnecting", sizeof(s.state_str));
       write_sta_status_json(&s);
-      fprintf(stderr, "[sta] Auto-reconnecting (attempt #%llu)...\n", (unsigned long long)s.reconnects);
-      if (sta_bringup_and_connect(&s, true) != 0) {
+      const bool try_warm = warm_reload && s.fw_ver != 0u && s.rctx.phy_writes > 0u;
+      warm_reload = false;
+      fprintf(stderr, "[sta] Auto-reconnecting (attempt #%llu, mode=%s)...\n",
+              (unsigned long long)s.reconnects, try_warm ? "warm" : "full");
+      int rrc = try_warm ? sta_bringup_and_connect(&s, false) : -1;
+      if (rrc != 0) {
+        if (try_warm) fprintf(stderr, "[sta] Warm reconnect failed (rc=%d); falling back to full reset\n", rrc);
+        rrc = sta_bringup_and_connect(&s, true);
+      }
+      if (rrc != 0) {
         usleep(2000000);
         continue;
       }
@@ -4018,7 +4027,8 @@ int main(int argc, char **argv) {
       if (g_reload) {
         g_reload = 0;
         if (config_path && load_config_file(config_path, &s) == 0) {
-          printf("[sta] SIGHUP reloaded %s -> reconnecting\n", config_path);
+          printf("[sta] SIGHUP reloaded %s -> warm reconnecting\n", config_path);
+          warm_reload = true;
           s.need_reconnect = true;
         }
       }

@@ -164,6 +164,19 @@ constexpr uint32_t kRegGlobalOpEnable   = 0xf008;
 
 constexpr uint64_t kMacsPerTask = 16ULL * 16ULL * 32ULL * 32ULL; // 262,144 MACs = 524,288 INT8 ops
 
+const char __attribute__((section("__DATA_CONST,__const"))) kNpuStrInit[] = "rk3588-npu: 3-core RKNPU @ 0xfdab0000 ready=0x%x ver=[0x%08x,0x%08x,0x%08x] clk=%uMHz rail=%umV mmu=[0x%x,0x%x,0x%x,0x%x] mode=%s boot_selftest=%s (0x%x) axi=[rd:%u,wt:%u,wr:%u] /dev/rknpu major=%d\n";
+const char __attribute__((section("__DATA_CONST,__const"))) kNpuStrFail[] = "rk3588-npu: failed to map PMU/CRU/DMA carveout\n";
+const char __attribute__((section("__DATA_CONST,__const"))) kNpuStrCal[]  = "rk3588-npu: calibrate best=%u\n";
+const char __attribute__((section("__DATA_CONST,__const"))) kNpuStrFmt[]  = "ready_mask=0x%x version=[0x%08x,0x%08x,0x%08x] ver_num=[0x%x,0x%x,0x%x] freq_mhz=%u rail_mv=%u mmu_status=[0x%x,0x%x,0x%x,0x%x] mode=%s boot_pass=0x%x total_jobs=%u axi_rd=%u axi_wt=%u axi_wr=%u last_1core_gops=%u.%03u last_3core_gops=%u.%03u";
+const char __attribute__((section("__DATA_CONST,__const"))) kNpuStrDev[]  = "rknpu";
+const char __attribute__((section("__DATA_CONST,__const"))) kNpuStrBoot[] = "firefly-no-npu";
+const char __attribute__((section("__DATA_CONST,__const"))) kNpuStrThr[]  = "rk3588-npu-init";
+const char __attribute__((section("__DATA_CONST,__const"))) kNpuStrCThr[] = "rk3588-npu-c%u";
+const char __attribute__((section("__DATA_CONST,__const"))) kNpuStrPc[]   = "pc_dma";
+const char __attribute__((section("__DATA_CONST,__const"))) kNpuStrMmio[] = "hw_mmio_dma";
+const char __attribute__((section("__DATA_CONST,__const"))) kNpuStrPass[] = "PASS";
+const char __attribute__((section("__DATA_CONST,__const"))) kNpuStrWarn[] = "WARN";
+
 volatile uint32_t *gPmu = nullptr;
 volatile uint32_t *gCru = nullptr;
 volatile uint32_t *gCore[3] = {};
@@ -348,9 +361,10 @@ void initNpuClocksAndPower() {
 
   gDomainOkMask = (pdTop ? 1u : 0u) | (pd1 ? 2u : 0u) | (pd2 ? 4u : 0u);
 
-  // 6. Now that PD_NPUTOP + NPU_PVTPLL + NPU_GRF are powered and out of reset, switch SCMI_CLK_NPU to 800 MHz
+  // 6. Now that PD_NPUTOP + NPU_PVTPLL + NPU_GRF are powered and out of reset, switch SCMI_CLK_NPU to 1000 MHz
+  //    (RK3588S OPP 1000 MHz requires ~787.5-800 mV; vdd_npu_s0 RK8602 is already supplying 837 mV).
   if (pdTop) {
-    (void)rk3588_scmi_clock_rate_set(kRk3588ScmiClkNpu, 800000000ULL);
+    (void)rk3588_scmi_clock_rate_set(kRk3588ScmiClkNpu, 1000000000ULL);
     IODelay(100);
     uint64_t hz = 0;
     if (rk3588_scmi_clock_rate_get(kRk3588ScmiClkNpu, &hz) == 0 && hz > 0) {
@@ -611,7 +625,7 @@ bool calibrateAndSelfTest() {
     }
   }
   if (!found) {
-    printf("rk3588-npu: calibrate best=%u\n", bestBad);
+    printf(kNpuStrCal, bestBad);
     return false;
   }
 
@@ -825,7 +839,7 @@ void npuInitMain(void *, wait_result_t) {
   gCru = reinterpret_cast<volatile uint32_t *>(ml_io_map(kCruPhys, 0x4000));
   gDmaVirt = firefly_alloc_low4g_dma(kNpuDmaSize, 0x000000ffffe00000ULL, &gDmaPhysBase);
   if (!gBenchMutex || !gWorkerLock || !gPmu || !gCru || !gDmaVirt) {
-    printf("rk3588-npu: failed to map PMU/CRU/DMA carveout\n");
+    printf(kNpuStrFail);
     thread_terminate(current_thread());
     return;
   }
@@ -855,7 +869,7 @@ void npuInitMain(void *, wait_result_t) {
     thread_t wt = nullptr;
     if (kernel_thread_start(npuCoreWorkerMain, reinterpret_cast<void *>(static_cast<uintptr_t>(c)), &wt) == KERN_SUCCESS && wt) {
       char tname[24] = {};
-      snprintf(tname, sizeof(tname), "rk3588-npu-c%u", c);
+      snprintf(tname, sizeof(tname), kNpuStrCThr, c);
       thread_set_thread_name(wt, tname);
       thread_deallocate(wt);
     }
@@ -863,12 +877,12 @@ void npuInitMain(void *, wait_result_t) {
 
   firefly_npu_register_dev();
 
-  printf("rk3588-npu: 3-core RKNPU @ 0xfdab0000 ready=0x%x ver=[0x%08x,0x%08x,0x%08x] clk=%uMHz rail=%umV mmu=[0x%x,0x%x,0x%x,0x%x] mode=%s boot_selftest=%s (0x%x) axi=[rd:%u,wt:%u,wr:%u] /dev/rknpu major=%d\n",
+  printf(kNpuStrInit,
          gReadyMask, gHwVersion[0], gHwVersion[1], gHwVersion[2],
          gFreqMhz, gRailMv,
          gMmuStatus[0], gMmuStatus[1], gMmuStatus[2], gMmuStatus[3],
-         gSubmitMode == 1u ? "pc_dma" : "hw_mmio_dma",
-         bootOk ? "PASS" : "WARN", gBootPassMask,
+         gSubmitMode == 1u ? kNpuStrPc : kNpuStrMmio,
+         bootOk ? kNpuStrPass : kNpuStrWarn, gBootPassMask,
          gLastDtRd, gLastWtRd, gLastDtWr, gDevMajor);
 
   thread_terminate(current_thread());
@@ -882,7 +896,7 @@ extern "C" void firefly_npu_register_dev(void) {
   const int major = cdevsw_add(-24, &gRknpuCdevsw);
   if (major >= 0) {
     gDevMajor = major;
-    (void)devfs_make_node((major << 24) | 0, 0, 0, 0, 0666, "rknpu");
+    (void)devfs_make_node((major << 24) | 0, 0, 0, 0, 0666, kNpuStrDev);
   }
 }
 
@@ -890,11 +904,11 @@ extern "C" void firefly_npu_start(void) {
   static bool started = false;
   if (started) return;
   unsigned disable = 0;
-  if (PE_parse_boot_argn("firefly-no-npu", &disable, sizeof(disable)) && disable == 1) return;
+  if (PE_parse_boot_argn(kNpuStrBoot, &disable, sizeof(disable)) && disable == 1) return;
   started = true;
   thread_t t = nullptr;
   if (kernel_thread_start(npuInitMain, nullptr, &t) == KERN_SUCCESS && t) {
-    thread_set_thread_name(t, "rk3588-npu-init");
+    thread_set_thread_name(t, kNpuStrThr);
     thread_deallocate(t);
   }
 }
@@ -903,13 +917,11 @@ extern "C" size_t firefly_npu_format(char *buf, size_t cap) {
   if (!buf || cap < 64) return 0;
   int n = snprintf(
       buf, cap,
-      "ready_mask=0x%x version=[0x%08x,0x%08x,0x%08x] ver_num=[0x%x,0x%x,0x%x] freq_mhz=%u rail_mv=%u "
-      "mmu_status=[0x%x,0x%x,0x%x,0x%x] mode=%s boot_pass=0x%x total_jobs=%u axi_rd=%u axi_wt=%u axi_wr=%u "
-      "last_1core_gops=%u.%03u last_3core_gops=%u.%03u",
+      kNpuStrFmt,
       gReadyMask, gHwVersion[0], gHwVersion[1], gHwVersion[2],
       gHwVerNum[0], gHwVerNum[1], gHwVerNum[2], gFreqMhz, gRailMv,
       gMmuStatus[0], gMmuStatus[1], gMmuStatus[2], gMmuStatus[3],
-      gSubmitMode == 1u ? "pc_dma" : "hw_mmio_dma",
+      gSubmitMode == 1u ? kNpuStrPc : kNpuStrMmio,
       gBootPassMask, __atomic_load_n(&gTotalJobs, __ATOMIC_RELAXED),
       gLastDtRd, gLastWtRd, gLastDtWr,
       gLast1CoreGopsMilli / 1000u, gLast1CoreGopsMilli % 1000u,

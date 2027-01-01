@@ -690,10 +690,11 @@ public:
     void registerService(IOOptionBits options=0) override {
         unsigned enabled=0;PE_parse_boot_argn("offline-legacy-register",&enabled,sizeof(enabled));
         if(enabled!=1)native_legacy_backend_guard(84,this,__builtin_return_address(0));
-        // Nothing in the family publishes IOMFBDisplayRefresh (its platform subclass does), and without it the render server keeps its own
-        // 1/60 s heartbeat (int-210: refresh=0). Publish it before any client can find the display, only when vsync asks for more.
+        // Nothing in the family publishes IOMFBDisplayRefresh (its platform subclass does), and without it
+        // QuartzCore's AppleInternalDisplay cursor timer spins on a zero deadline ("Timer delayed by <uptime>s").
+        // Publish exact refresh properties for 60..240 Hz before any client can find the display.
         unsigned hz=native_legacy_refresh_hz();
-        if(primary && hz>60 && hz<=240)native_legacy_set_refresh_properties(this);
+        if(primary && hz>=60 && hz<=240)native_legacy_set_refresh_properties(this);
         IOService::registerService(options);native_legacy_registration_observed(this);
     }
     bool isMainDisplay() override {return primary;}
@@ -705,7 +706,7 @@ public:
     bool getRefreshAttributes(uint64_t *words,bool fixed) override {
         if(!IOMobileFramebufferLegacy::getRefreshAttributes(words,fixed) || !words)return false;
         unsigned hz=native_legacy_refresh_hz();
-        if(hz<=60 || hz>240)return true;
+        if(hz<60 || hz>240)return true;
         unsigned locked=0;PE_parse_boot_argn("vsync-fixed",&locked,sizeof(locked));
         const uint64_t interval=(1ull<<32)/hz;
         uint64_t machTime=0;nanoseconds_to_absolutetime(interval*1000000000ull>>32,&machTime);

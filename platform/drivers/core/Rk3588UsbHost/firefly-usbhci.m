@@ -252,10 +252,12 @@ static uint16_t gHubChange[EXT_ROOT_PORT_MAX + 1][8];
 static dispatch_source_t gExtMirrorTimer = nil;
 
 static size_t buildExtDeviceDescriptor(const FireflyWlExtEntry *e, uint8_t *dst) {
-    // Expose real VID/PID/bcdDevice/mps0/bcdUSB/strings as a flat metadata device
+    // Expose real VID/PID/bcdDevice/bcdUSB/strings as a flat metadata device
     // (bDeviceClass=0x00, interface 0xFF/0xFF/0xFF, 0 endpoints) so AppleUSBUserHCI never runs
     // multi-step AppleUSB20Hub startup into serviceState=0 races and Rk3588Wireless/FireflyHid keep I/O.
-    const uint8_t mps0 = e->mps0 ? e->mps0 : (e->speed == 1u ? 8u : 64u);
+    // Force mps0=8 on Full/Low-Speed metadata devices so macOS never triggers the 0x2b->0x29->0x28
+    // EP0 resize cycle that stalls AppleUSBUserHCI on devices like 040a:2814.
+    const uint8_t mps0 = (e->speed == 2u) ? (e->mps0 ? e->mps0 : 64u) : 8u;
     const uint16_t bcdUsb = (e->speed == 2u) ? 0x0200u : 0x0110u;
     const uint8_t desc[18] = {
         18, 0x01,
@@ -1612,9 +1614,7 @@ static void startWakeKeeper(void) {
                 if (kr != KERN_SUCCESS) {
                     usleep(50000);
                 } else if (extBusy) {
-                    if (kr != KERN_SUCCESS) usleep(50000);
-                    // Back-to-back UsbForcePower(3) only for the bounded 5-8s Port 3 attach/hub window
-                    // (matching Probe 531, which enumerated 214b:7260 and drained retain back to 50).
+                    usleep(1000);
                 } else if (gBtEvtCount < 25 && btMs < 60000ull) {
                     usleep(1000);
                 } else {
@@ -1822,7 +1822,7 @@ static void syncExtUsbMirror(IOUSBHostControllerInterface *controller) {
             if (gRootConnectMs[rp] != 0 && (nowMs() - gRootConnectMs[rp]) > 12000ull) {
                 gRootRetryCount[rp]++;
                 gRootConnectMs[rp] = nowMs();
-                setExtWakeWindow(6000ull);
+                setExtWakeWindow(10000ull);
                 markBtActivity();
                 if (psm) {
                     psm.connected = NO;
@@ -1852,7 +1852,7 @@ static void syncExtUsbMirror(IOUSBHostControllerInterface *controller) {
                 }
                 continue;
             }
-            setExtWakeWindow(6000ull);
+            setExtWakeWindow(10000ull);
             markBtActivity();
             psm.connected = YES;
             NSError *lsErr = nil;
@@ -2363,6 +2363,9 @@ int main(int argc, const char *argv[]) {
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 75LL * NSEC_PER_SEC), gCtrlQueue, ^{
             if (gEnumDone) {
                 clearRetryFileIfHealthy();
+                if (gBtEnumDone && gBtCmdCount >= 4 && gBtEvtCount == 0) {
+                    restartForRetryImpl("BT ep0x81 stalled with 0 events", 6, NO, YES);
+                }
                 return;
             }
             restartForRetry("enumeration incomplete after 75s", 12, YES);

@@ -119,6 +119,16 @@ constexpr uint32_t kHminOff      = 384u; // 3 * 64 * 2
 constexpr uint32_t kHvalOff      = 576u; // 384 + 2 * 96
 constexpr uint32_t kTableBufBytes = 960u; // 576 + 2 * 192
 
+const char __attribute__((section("__DATA_CONST,__const"))) kJpegdStrInit[] = "rk3588-jpegd: VDPU720 @ 0xfdb90000 ver=0x%x clk=%uMHz mmu=0x%x selftest=%s /dev/rkjpegd major=%d\n";
+const char __attribute__((section("__DATA_CONST,__const"))) kJpegdStrPass[] = "PASS";
+const char __attribute__((section("__DATA_CONST,__const"))) kJpegdStrWarn[] = "WARN";
+const char __attribute__((section("__DATA_CONST,__const"))) kJpegdStrFail[] = "rk3588-jpegd: failed to allocate buffers or map DMA carveout\n";
+const char __attribute__((section("__DATA_CONST,__const"))) kJpegdStrReg[]  = "rk3588-jpegd: /dev/rkjpegd registered (major=%d, lazy VDPU720 bring-up armed)\n";
+const char __attribute__((section("__DATA_CONST,__const"))) kJpegdStrDev[]  = "rkjpegd";
+const char __attribute__((section("__DATA_CONST,__const"))) kJpegdStrBoot[] = "firefly-no-jpegd";
+const char __attribute__((section("__DATA_CONST,__const"))) kJpegdStrThr[]  = "rk3588-jpegd-init";
+const char __attribute__((section("__DATA_CONST,__const"))) kJpegdStrFmt[]  = "ready=%u version=0x%x aclk_mhz=%u mmu_status=0x%x boot_pass=%u last_frame=%ux%u(mode=%u) axi_rd_b=%u axi_wr_b=%u hw_cycles=%u total_frames=%u last_fps=%u last_mpix_s=%u";
+
 const uint8_t __attribute__((section("__DATA_CONST,__const"))) kZigzag[64] = {
    0,  1,  8, 16,  9,  2,  3, 10,
   17, 24, 32, 25, 18, 11,  4,  5,
@@ -525,9 +535,9 @@ bool buildSideTables(const ParsedJpeg &p, uint8_t *tblScratch) {
   return true;
 }
 
-bool decodeStagedJpegLocked(uint32_t jpgLen, FireflyJpegdDecodeReq &res, bool copyOutToHeap) {
+bool decodeStagedJpegLocked(const uint8_t *srcBuf, uint32_t jpgLen, FireflyJpegdDecodeReq &res, bool copyOutToHeap) {
   ParsedJpeg pj;
-  if (!parseBaselineJpeg(gInHeap, jpgLen, pj)) return false;
+  if (!parseBaselineJpeg(srcBuf, jpgLen, pj)) return false;
   const int mode = jpegModeFromSof(pj);
   if (mode < 0) return false;
 
@@ -553,7 +563,7 @@ bool decodeStagedJpegLocked(uint32_t jpgLen, FireflyJpegdDecodeReq &res, bool co
   if (ecsLen == 0u || ecsLen + 16u > kStreamCap) return false;
   const uint32_t ecsAligned = (ecsLen + 15u) & ~15u;
   volatile uint32_t *dmaStrm = reinterpret_cast<volatile uint32_t *>(gDmaVirt + kOffStreamBuf);
-  const uint8_t *ecsPtr = gInHeap + pj.ecsOffset;
+  const uint8_t *ecsPtr = srcBuf + pj.ecsOffset;
   for (uint32_t b = 0; b < ecsAligned; b += 4u) {
     uint32_t word = 0u;
     for (uint32_t k = 0; k < 4u; ++k) {
@@ -716,20 +726,21 @@ bool ensureHardwareInitializedLocked() {
 
   if ((gMmuStatus & 1u) != 0u && gHwVersion != 0u) {
     gReady = 1u;
-    const uint32_t selfLen = buildNeutral64x64Jfif(gInHeap);
-    gStagedInLen = selfLen;
+    uint8_t selfBuf[704];
+    const uint32_t selfLen = buildNeutral64x64Jfif(selfBuf);
     FireflyJpegdDecodeReq req = {};
-    if (decodeStagedJpegLocked(selfLen, req, true) && req.out_nv12_bytes == 6144u) {
+    if (decodeStagedJpegLocked(selfBuf, selfLen, req, false) && req.out_nv12_bytes == 6144u) {
       bool pixelsOk = true;
+      const volatile uint8_t *dmaOut = gDmaVirt + kOffOutNv12;
       for (uint32_t i = 0; i < 6144u; ++i) {
-        if (gOutHeap[i] < 126u || gOutHeap[i] > 130u) { pixelsOk = false; break; }
+        if (dmaOut[i] < 126u || dmaOut[i] > 130u) { pixelsOk = false; break; }
       }
       if (pixelsOk) gBootPass = 1u;
     }
   }
   gHwInitDone = 1u;
-  printf("rk3588-jpegd: VDPU720 @ 0xfdb90000 ver=0x%x clk=%uMHz mmu=0x%x selftest=%s /dev/rkjpegd major=%d\n",
-         gHwVersion, gAclkMhz, gMmuStatus, gBootPass ? "PASS" : "WARN", gDevMajor);
+  printf(kJpegdStrInit,
+         gHwVersion, gAclkMhz, gMmuStatus, gBootPass ? kJpegdStrPass : kJpegdStrWarn, gDevMajor);
   return gReady == 1u;
 }
 
@@ -743,6 +754,7 @@ void rkjpegdStubStrategy(void *) {}
 int rkjpegdWrite(dev_t, struct uio *uio, int) {
   if (!uio || !gMutex || !gInHeap) return 6;
   IOLockLock(gMutex);
+  (void)ensureHardwareInitializedLocked();
   const off_t off = uio_offset(uio);
   const user_ssize_t resid = uio_resid(uio);
   if (off < 0 || resid <= 0 || static_cast<uint64_t>(off) + static_cast<uint64_t>(resid) > kStreamCap - 32u) {
@@ -827,7 +839,7 @@ int rkjpegdIoctl(dev_t, unsigned long cmd, char *data, int, struct proc *) {
     auto *req = reinterpret_cast<FireflyJpegdDecodeReq *>(data);
     const uint32_t inLen = (req->in_jpeg_bytes > 0u && req->in_jpeg_bytes <= gStagedInLen)
                            ? req->in_jpeg_bytes : gStagedInLen;
-    const bool ok = decodeStagedJpegLocked(inLen, *req, true);
+    const bool ok = decodeStagedJpegLocked(gInHeap, inLen, *req, true);
     IOLockUnlock(gMutex);
     return ok ? 0 : 5;
   }
@@ -849,7 +861,7 @@ int rkjpegdIoctl(dev_t, unsigned long cmd, char *data, int, struct proc *) {
     FireflyJpegdDecodeReq one = {};
     const uint64_t t0 = nowUs();
     for (uint32_t i = 0; i < iters; ++i) {
-      if (!decodeStagedJpegLocked(inLen, one, false)) {
+      if (!decodeStagedJpegLocked(gInHeap, inLen, one, false)) {
         ++errs;
         break;
       }
@@ -889,7 +901,7 @@ void jpegdInitMain(void *, wait_result_t) {
   gOutHeap = static_cast<uint8_t *>(IOMalloc(kOutNv12Cap));
   gDmaVirt = firefly_alloc_low4g_dma(kJpegdDmaSize, 0x000000ffffe00000ULL, &gDmaPhysBase);
   if (!gMutex || !gInHeap || !gOutHeap || !gDmaVirt) {
-    printf("rk3588-jpegd: failed to allocate buffers or map DMA carveout\n");
+    printf(kJpegdStrFail);
     thread_terminate(current_thread());
     return;
   }
@@ -897,7 +909,7 @@ void jpegdInitMain(void *, wait_result_t) {
   for (size_t z = 0; z < kOutNv12Cap / 8u; ++z) reinterpret_cast<uint64_t *>(gOutHeap)[z] = 0ULL;
 
   firefly_jpegd_register_dev();
-  printf("rk3588-jpegd: /dev/rkjpegd registered (major=%d, lazy VDPU720 bring-up armed)\n", gDevMajor);
+  printf(kJpegdStrReg, gDevMajor);
   thread_terminate(current_thread());
 }
 
@@ -909,7 +921,7 @@ extern "C" void firefly_jpegd_register_dev(void) {
   const int major = cdevsw_add(-27, &gRkjpegdCdevsw);
   if (major >= 0) {
     gDevMajor = major;
-    (void)devfs_make_node((major << 24) | 0, 0, 0, 0, 0666, "rkjpegd");
+    (void)devfs_make_node((major << 24) | 0, 0, 0, 0, 0666, kJpegdStrDev);
   }
 }
 
@@ -917,11 +929,11 @@ extern "C" void firefly_jpegd_start(void) {
   static bool started = false;
   if (started) return;
   unsigned disable = 0;
-  if (PE_parse_boot_argn("firefly-no-jpegd", &disable, sizeof(disable)) && disable == 1) return;
+  if (PE_parse_boot_argn(kJpegdStrBoot, &disable, sizeof(disable)) && disable == 1) return;
   started = true;
   thread_t t = nullptr;
   if (kernel_thread_start(jpegdInitMain, nullptr, &t) == KERN_SUCCESS && t) {
-    thread_set_thread_name(t, "rk3588-jpegd-init");
+    thread_set_thread_name(t, kJpegdStrThr);
     thread_deallocate(t);
   }
 }
@@ -930,9 +942,7 @@ extern "C" size_t firefly_jpegd_format(char *buf, size_t cap) {
   if (!buf || cap < 64) return 0;
   int n = snprintf(
       buf, cap,
-      "ready=%u version=0x%x aclk_mhz=%u mmu_status=0x%x boot_pass=%u "
-      "last_frame=%ux%u(mode=%u) axi_rd_b=%u axi_wr_b=%u hw_cycles=%u "
-      "total_frames=%u last_fps=%u last_mpix_s=%u",
+      kJpegdStrFmt,
       gReady, gHwVersion, gAclkMhz, gMmuStatus, gBootPass,
       gLastW, gLastH, gLastMode, gLastAxiRd, gLastAxiWr, gLastCycles,
       __atomic_load_n(&gTotalFrames, __ATOMIC_RELAXED),
