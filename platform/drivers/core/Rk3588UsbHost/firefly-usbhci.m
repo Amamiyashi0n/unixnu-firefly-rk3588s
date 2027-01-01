@@ -1605,7 +1605,7 @@ static void startWakeKeeper(void) {
                 } else if (kr != KERN_SUCCESS) {
                     usleep(50000);
                 } else {
-                    usleep(1000);
+                    usleep(4000);
                 }
             } else {
                 uint64_t act = gLastBtActivityMs;
@@ -1619,9 +1619,9 @@ static void startWakeKeeper(void) {
                 if (kr != KERN_SUCCESS) {
                     usleep(50000);
                 } else if (extBusy) {
-                    usleep(1000);
+                    usleep(5000);
                 } else if (gBtEvtCount < 25 && btMs < 60000ull) {
-                    usleep(1000);
+                    usleep(4000);
                 } else {
                     wakeSleepUs(initPhase ? 4000 : (active ? 12000 : 500000));
                 }

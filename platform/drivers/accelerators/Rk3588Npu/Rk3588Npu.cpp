@@ -132,11 +132,16 @@ constexpr uint32_t kOffCoreBase = 0x10000u; // 0x30490000 + core * 0x20000 (128 
 constexpr uint32_t kCoreStride  = 0x20000u;
 
 // Per-core offsets inside its 128 KiB slot
-constexpr uint32_t kSlotRegcmd  = 0x0000u; // 4 KiB
-constexpr uint32_t kSlotInput   = 0x1000u; // 8 KiB + 8 KiB zero slack for NVDLA E4 over-read
-constexpr uint32_t kSlotWeights = 0x5000u; // 2 KiB
-constexpr uint32_t kSlotBiases  = 0x6000u; // 256 B
-constexpr uint32_t kSlotOutput  = 0x8000u; // 8 KiB
+constexpr uint32_t kSlotRegcmd     = 0x00000u; // 4 KiB (single task template)
+constexpr uint32_t kSlotInput      = 0x01000u; // 8 KiB + 8 KiB zero slack for NVDLA E4 over-read
+constexpr uint32_t kSlotWeights    = 0x05000u; // 2 KiB
+constexpr uint32_t kSlotBiases     = 0x06000u; // 256 B
+constexpr uint32_t kSlotOutput     = 0x08000u; // 8 KiB (final task output, poisoned before bench)
+constexpr uint32_t kSlotChainBase  = 0x0a000u; // 64 * 1056 B = 67,584 B (0x0a000..0x1a7ff)
+constexpr uint32_t kSlotScratchOut = 0x1a800u; // 8 KiB (intermediate chained tasks 0..N-2)
+constexpr uint32_t kMaxChainTasks  = 64u;
+constexpr uint32_t kRegcmdBytes    = kRktMatmulRegcmdWords * static_cast<uint32_t>(sizeof(uint64_t));
+constexpr uint32_t kRegcmdAmount   = (kRktMatmulRegcmdWords + 1u) / 2u - 1u;
 
 // SYS_PMU offsets (0xfd8d8000)
 constexpr uint32_t kPmuReq    = 0x10c;
@@ -156,6 +161,7 @@ constexpr uint32_t kRegPcIntClear       = 0x0024;
 constexpr uint32_t kRegPcIntRawStatus   = 0x002c;
 constexpr uint32_t kRegPcTaskCon        = 0x0030;
 constexpr uint32_t kRegPcTaskDmaBase    = 0x0034;
+constexpr uint32_t kRegPcTaskStatus     = 0x003c;
 constexpr uint32_t kRegCnaSPointer      = 0x1004;
 constexpr uint32_t kRegCoreSPointer     = 0x3004;
 constexpr uint32_t kRegDpuSPointer      = 0x4004;
@@ -164,10 +170,10 @@ constexpr uint32_t kRegGlobalOpEnable   = 0xf008;
 
 constexpr uint64_t kMacsPerTask = 16ULL * 16ULL * 32ULL * 32ULL; // 262,144 MACs = 524,288 INT8 ops
 
-const char __attribute__((section("__DATA_CONST,__const"))) kNpuStrInit[] = "rk3588-npu: 3-core RKNPU @ 0xfdab0000 ready=0x%x ver=[0x%08x,0x%08x,0x%08x] clk=%uMHz rail=%umV mmu=[0x%x,0x%x,0x%x,0x%x] mode=%s boot_selftest=%s (0x%x) axi=[rd:%u,wt:%u,wr:%u] /dev/rknpu major=%d\n";
+const char __attribute__((section("__DATA_CONST,__const"))) kNpuStrInit[] = "rk3588-npu: 3-core RKNPU @ 0xfdab0000 ready=0x%x ver=[0x%08x,0x%08x,0x%08x] clk=%uMHz rail=%umV mmu=[0x%x,0x%x,0x%x,0x%x] mode=%s chain=%u(tcnt=%u,st=0x%x) boot_selftest=%s (0x%x) axi=[rd:%u,wt:%u,wr:%u] /dev/rknpu major=%d\n";
 const char __attribute__((section("__DATA_CONST,__const"))) kNpuStrFail[] = "rk3588-npu: failed to map PMU/CRU/DMA carveout\n";
 const char __attribute__((section("__DATA_CONST,__const"))) kNpuStrCal[]  = "rk3588-npu: calibrate best=%u\n";
-const char __attribute__((section("__DATA_CONST,__const"))) kNpuStrFmt[]  = "ready_mask=0x%x version=[0x%08x,0x%08x,0x%08x] ver_num=[0x%x,0x%x,0x%x] freq_mhz=%u rail_mv=%u mmu_status=[0x%x,0x%x,0x%x,0x%x] mode=%s boot_pass=0x%x total_jobs=%u axi_rd=%u axi_wt=%u axi_wr=%u last_1core_gops=%u.%03u last_3core_gops=%u.%03u";
+const char __attribute__((section("__DATA_CONST,__const"))) kNpuStrFmt[]  = "ready_mask=0x%x version=[0x%08x,0x%08x,0x%08x] ver_num=[0x%x,0x%x,0x%x] freq_mhz=%u rail_mv=%u mmu_status=[0x%x,0x%x,0x%x,0x%x] mode=%s chain=%u boot_pass=0x%x total_jobs=%u axi_rd=%u axi_wt=%u axi_wr=%u last_1core_gops=%u.%03u last_3core_gops=%u.%03u";
 const char __attribute__((section("__DATA_CONST,__const"))) kNpuStrDev[]  = "rknpu";
 const char __attribute__((section("__DATA_CONST,__const"))) kNpuStrBoot[] = "firefly-no-npu";
 const char __attribute__((section("__DATA_CONST,__const"))) kNpuStrThr[]  = "rk3588-npu-init";
@@ -195,6 +201,9 @@ volatile uint32_t gMmuStatus[4] = {};
 volatile uint32_t gRailMv = 0;
 volatile uint32_t gFreqMhz = 0;
 volatile uint32_t gSubmitMode = 1; // 1 = PC_DMA, 2 = HW_MMIO_DMA
+volatile uint32_t gChainEnabled = 0;
+volatile uint32_t gChainUsesTaskCount = 0;
+volatile uint32_t gChainProbeTaskSt = 0;
 volatile uint32_t gOutScaleCfg = 1;
 volatile uint32_t gOutShiftCfg = 0;
 volatile uint32_t gTotalJobs = 0;
@@ -219,6 +228,9 @@ struct CoreWork {
 
 inline void dsb() { __asm__ volatile("dsb sy" ::: "memory"); }
 inline uint32_t rd32(volatile uint32_t *b, uint32_t off) { return b[off / 4]; }
+inline void wr32Raw(volatile uint32_t *b, uint32_t off, uint32_t v) {
+  b[off / 4] = v;
+}
 inline void wr32(volatile uint32_t *b, uint32_t off, uint32_t v) {
   b[off / 4] = v;
   dsb();
@@ -517,6 +529,132 @@ void prepareCoreBuffers(unsigned core, uint32_t outScale, uint32_t outShift, uin
   dmaSync(slotVirt, 0xc000u);
 }
 
+void buildChainForCore(unsigned core, uint32_t batch) {
+  if (batch == 0u) return;
+  if (batch > kMaxChainTasks) batch = kMaxChainTasks;
+  uint8_t *slotVirt = gDmaVirt + kOffCoreBase + core * kCoreStride;
+  const uint32_t slotIova = gDmaPhysBase + kOffCoreBase + core * kCoreStride;
+  const uint32_t chainIova = slotIova + kSlotChainBase;
+  const uint32_t outIova = slotIova + kSlotOutput;
+  const uint32_t scratchIova = slotIova + kSlotScratchOut;
+  const volatile uint64_t *src = reinterpret_cast<const volatile uint64_t *>(slotVirt + kSlotRegcmd);
+  volatile uint64_t *chainBase = reinterpret_cast<volatile uint64_t *>(slotVirt + kSlotChainBase);
+
+  for (uint32_t t = 0; t < batch; ++t) {
+    volatile uint64_t *dst = chainBase + static_cast<size_t>(t) * kRktMatmulRegcmdWords;
+    const uint32_t dstIova = (t + 1u == batch) ? outIova : scratchIova;
+    for (unsigned i = 0; i < kRktMatmulRegcmdWords; ++i) {
+      uint64_t w = src[i];
+      if ((w & 0xffffULL) == 0x4020u) {
+        w = (w & 0xffff00000000ffffULL) | (static_cast<uint64_t>(dstIova) << 16);
+      }
+      dst[i] = w;
+    }
+    if (t + 1u < batch) {
+      const uint32_t nextIova = chainIova + (t + 1u) * kRegcmdBytes;
+      dst[kRktMatmulRegcmdWords - 4u] =
+          (0x0101ULL << 48) | (static_cast<uint64_t>(nextIova) << 16) | 0x0010ULL; // PC_BASE_ADDRESS
+      dst[kRktMatmulRegcmdWords - 3u] =
+          (0x0101ULL << 48) | (static_cast<uint64_t>(kRegcmdAmount) << 16) | 0x0014ULL; // PC_REGISTER_AMOUNTS
+    } else {
+      dst[kRktMatmulRegcmdWords - 4u] = 0x0000000000000000ULL; // TARGET_NONE chain seal
+      dst[kRktMatmulRegcmdWords - 3u] = 0x0101000000000014ULL;
+    }
+  }
+  dmaSync(const_cast<const uint64_t *>(chainBase), static_cast<size_t>(batch) * kRegcmdBytes);
+}
+
+bool runChainedPcDma(unsigned core, uint32_t batch, uint32_t *outTaskSt) {
+  volatile uint32_t *c = gCore[core];
+  if (!c || batch == 0u || batch > kMaxChainTasks) return false;
+  const uint32_t chainIova = gDmaPhysBase + kOffCoreBase + core * kCoreStride + kSlotChainBase;
+  const uint32_t extraBit = 0x10000000u * core;
+
+  wr32Raw(c, kRegPcOpEnable, 0u);
+  wr32Raw(c, kRegPcBaseAddress, 0x1u);
+  wr32Raw(c, kRegCnaSPointer, 0xeu | extraBit);
+  wr32Raw(c, kRegCoreSPointer, 0xeu | extraBit);
+  wr32Raw(c, kRegPcBaseAddress, chainIova);
+  wr32Raw(c, kRegPcRegAmounts, kRegcmdAmount);
+  wr32Raw(c, kRegPcIntMask, 0x300u);
+  wr32Raw(c, kRegPcIntClear, 0x1ffffu);
+  wr32Raw(c, kRegPcTaskCon, 0x7000u | batch);
+  wr32Raw(c, kRegPcTaskDmaBase, 0u);
+  dsb();
+  wr32Raw(c, kRegPcOpEnable, 1u);
+
+  uint64_t spanTicks = 0;
+  nanoseconds_to_absolutetime(200000000ULL, &spanTicks);
+  const uint64_t dl = mach_absolute_time() + spanTicks;
+  bool done = false;
+  uint32_t lastSt = 0;
+  const bool needCount = (gChainUsesTaskCount != 0u);
+  while (mach_absolute_time() < dl) {
+    const uint32_t raw = rd32(c, kRegPcIntRawStatus);
+    if (raw & 0x3000u) break;
+    if (raw & 0x300u) {
+      lastSt = rd32(c, kRegPcTaskStatus);
+      if (!needCount || (lastSt & 0xfffu) >= batch) {
+        done = true;
+        break;
+      }
+    }
+    __asm__ volatile("yield" ::: "memory");
+  }
+  wr32Raw(c, kRegPcOpEnable, 0u);
+  wr32Raw(c, kRegPcIntClear, 0x1ffffu);
+  dsb();
+  if (outTaskSt) *outTaskSt = lastSt;
+  return done;
+}
+
+bool runPcDmaHoistedBatch(unsigned core, uint32_t iters) {
+  volatile uint32_t *c = gCore[core];
+  if (!c) return false;
+  const uint32_t slotIova = gDmaPhysBase + kOffCoreBase + core * kCoreStride;
+  const uint32_t extraBit = 0x10000000u * core;
+
+  wr32Raw(c, kRegPcOpEnable, 0u);
+  wr32Raw(c, kRegPcBaseAddress, 0x1u);
+  wr32Raw(c, kRegCnaSPointer, 0xeu | extraBit);
+  wr32Raw(c, kRegCoreSPointer, 0xeu | extraBit);
+  wr32Raw(c, kRegPcBaseAddress, slotIova + kSlotRegcmd);
+  wr32Raw(c, kRegPcRegAmounts, kRegcmdAmount);
+  wr32Raw(c, kRegPcIntMask, 0x300u);
+  wr32Raw(c, kRegPcTaskDmaBase, 0u);
+  dsb();
+
+  uint64_t spanTicks = 0;
+  nanoseconds_to_absolutetime(50000000ULL, &spanTicks);
+  for (uint32_t i = 0; i < iters; ++i) {
+    wr32Raw(c, kRegPcIntClear, 0x1ffffu);
+    wr32Raw(c, kRegPcTaskCon, 0x7001u);
+    dsb();
+    wr32Raw(c, kRegPcOpEnable, 1u);
+    const uint64_t dl = mach_absolute_time() + spanTicks;
+    bool done = false;
+    while (mach_absolute_time() < dl) {
+      const uint32_t raw = rd32(c, kRegPcIntRawStatus);
+      if (raw & 0x300u) {
+        done = true;
+        break;
+      }
+      if (raw & 0x3000u) break;
+      __asm__ volatile("yield" ::: "memory");
+    }
+    if (!done) {
+      wr32Raw(c, kRegPcOpEnable, 0u);
+      wr32Raw(c, kRegPcIntClear, 0x1ffffu);
+      dsb();
+      return false;
+    }
+  }
+  wr32Raw(c, kRegPcOpEnable, 0u);
+  wr32Raw(c, kRegPcIntClear, 0x1ffffu);
+  dsb();
+  return true;
+}
+
 bool runSingleDispatch(unsigned core, uint32_t mode, uint32_t *dtRd, uint32_t *wtRd, uint32_t *dtWr) {
   volatile uint32_t *c = gCore[core];
   if (!c) return false;
@@ -643,6 +781,31 @@ bool calibrateAndSelfTest() {
     }
   }
   gBootPassMask = passMask;
+  if (passMask == 0x7u && gSubmitMode == 1u) {
+    uint8_t *out0 = gDmaVirt + kOffCoreBase + kSlotOutput;
+    dmaFill32(out0, 0x5a5a5a5au, 8192);
+    dmaSync(out0, 8192);
+    buildChainForCore(0u, 4u);
+    uint32_t st4 = 0;
+    gChainUsesTaskCount = 0u;
+    bool ch4Ok = runChainedPcDma(0u, 4u, &st4);
+    gChainProbeTaskSt = st4;
+    if (ch4Ok && countCoreMismatches(0u) == 0u) {
+      const uint32_t usesCnt = ((st4 & 0xfffu) >= 4u) ? 1u : 0u;
+      gChainUsesTaskCount = usesCnt;
+      dmaFill32(out0, 0x5a5a5a5au, 8192);
+      dmaSync(out0, 8192);
+      buildChainForCore(0u, kMaxChainTasks);
+      uint32_t st64 = 0;
+      if (runChainedPcDma(0u, kMaxChainTasks, &st64) && countCoreMismatches(0u) == 0u) {
+        gChainProbeTaskSt = st64;
+        gChainEnabled = 1u;
+      } else {
+        gChainUsesTaskCount = 0u;
+        gChainEnabled = 0u;
+      }
+    }
+  }
   return passMask == 0x7u;
 }
 
@@ -659,6 +822,12 @@ void npuCoreWorkerMain(void *arg, wait_result_t) {
     IOLockUnlock(gWorkerLock);
 
     uint8_t *outPtr = gDmaVirt + kOffCoreBase + core * kCoreStride + kSlotOutput;
+    const bool useChain = (gSubmitMode == 1u && gChainEnabled != 0u && iters >= 2u);
+    const uint32_t fullChunk = (iters >= kMaxChainTasks) ? kMaxChainTasks : iters;
+    const uint32_t tailChunk = (iters > kMaxChainTasks) ? (iters % kMaxChainTasks) : 0u;
+    if (useChain && tailChunk == 0u) {
+      buildChainForCore(core, fullChunk);
+    }
     dmaFill32(outPtr, 0x5a5a5a5au, 8192);
     dmaSync(outPtr, 8192);
 
@@ -666,14 +835,42 @@ void npuCoreWorkerMain(void *arg, wait_result_t) {
     uint32_t dr = 0, wr = 0, dw = 0;
     uint32_t sumDr = 0, sumWr = 0, sumDw = 0;
     bool allOk = true;
-    for (uint32_t i = 0; i < iters; ++i) {
-      if (!runSingleDispatch(core, gSubmitMode, &dr, &wr, &dw)) {
-        allOk = false;
-        break;
+    if (useChain) {
+      uint32_t rem = iters;
+      uint32_t lastBuilt = (tailChunk == 0u) ? fullChunk : 0u;
+      while (rem > 0u) {
+        const uint32_t chunk = (rem > kMaxChainTasks) ? kMaxChainTasks : rem;
+        if (chunk != lastBuilt) {
+          buildChainForCore(core, chunk);
+          lastBuilt = chunk;
+        }
+        uint32_t st = 0;
+        if (!runChainedPcDma(core, chunk, &st)) {
+          allOk = false;
+          break;
+        }
+        sumDr += 8192u * chunk;
+        sumWr += 1024u * chunk;
+        sumDw += 8192u * chunk;
+        rem -= chunk;
       }
-      sumDr += dr;
-      sumWr += wr;
-      sumDw += dw;
+    } else if (gSubmitMode == 1u) {
+      allOk = runPcDmaHoistedBatch(core, iters);
+      if (allOk) {
+        sumDr = 8192u * iters;
+        sumWr = 1024u * iters;
+        sumDw = 8192u * iters;
+      }
+    } else {
+      for (uint32_t i = 0; i < iters; ++i) {
+        if (!runSingleDispatch(core, gSubmitMode, &dr, &wr, &dw)) {
+          allOk = false;
+          break;
+        }
+        sumDr += dr;
+        sumWr += wr;
+        sumDw += dw;
+      }
     }
     dr = sumDr; wr = sumWr; dw = sumDw;
     const uint32_t us = static_cast<uint32_t>(nowUs() - t0);
@@ -882,6 +1079,7 @@ void npuInitMain(void *, wait_result_t) {
          gFreqMhz, gRailMv,
          gMmuStatus[0], gMmuStatus[1], gMmuStatus[2], gMmuStatus[3],
          gSubmitMode == 1u ? kNpuStrPc : kNpuStrMmio,
+         gChainEnabled, gChainUsesTaskCount, gChainProbeTaskSt,
          bootOk ? kNpuStrPass : kNpuStrWarn, gBootPassMask,
          gLastDtRd, gLastWtRd, gLastDtWr, gDevMajor);
 
@@ -922,6 +1120,7 @@ extern "C" size_t firefly_npu_format(char *buf, size_t cap) {
       gHwVerNum[0], gHwVerNum[1], gHwVerNum[2], gFreqMhz, gRailMv,
       gMmuStatus[0], gMmuStatus[1], gMmuStatus[2], gMmuStatus[3],
       gSubmitMode == 1u ? kNpuStrPc : kNpuStrMmio,
+      gChainEnabled,
       gBootPassMask, __atomic_load_n(&gTotalJobs, __ATOMIC_RELAXED),
       gLastDtRd, gLastWtRd, gLastDtWr,
       gLast1CoreGopsMilli / 1000u, gLast1CoreGopsMilli % 1000u,
